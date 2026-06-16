@@ -70,6 +70,20 @@ curl -X POST localhost:8080/api/sessions \
 
 `repo_url` accepts `owner/repo`, an HTTPS URL, or an SSH URL. `base_branch` is optional (defaults to the repo's default branch). Returns `202` with the session record; implementation happens asynchronously.
 
+**Per-session webhook.** Pass `"webhook_url"` to also receive *that session's* notifications at your own endpoint, in addition to any globally configured chat apps:
+
+```sh
+curl -X POST localhost:8080/api/sessions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "repo_url": "owner/repo",
+    "prompt": "Add a /metrics endpoint",
+    "webhook_url": "https://discord.com/api/webhooks/123/abc"
+  }'
+```
+
+The raw event JSON (the `session.Event` shape — `id`, `session_id`, `type`, `title`, `message`, `pr_url`, `created_at`) is POSTed to the URL as-is, with no per-provider formatting. The same default filter applies (PR opened / replied only, unless `NOTIFY_ALL_EVENTS` is set). Must be an `http(s)` URL or the request is rejected.
+
 Hosting is abstracted behind a `hosting.Provider` interface with a registry that resolves each repo URL to the provider that handles it, so sessions on different hosts can run side by side. GitHub is the first implementation; GitLab/Bitbucket are added by implementing the interface and registering them in `cmd/codey/main.go`. Bare `owner/repo` (no host) resolves to the first registered provider (GitHub). Each session records its provider, so routing survives restarts.
 
 ### Create a session for a brand-new repo
@@ -104,7 +118,7 @@ working -> watching <-> working -> merged | closed
 ```
 
 1. **working (initial)** — clone repo into `DATA_DIR/workspaces/{id}`, branch `codey/{id}`, run Claude Code (`claude -p`) with the prompt. The server commits, pushes, and opens the PR; Claude's final message becomes the PR description. The workspace is then deleted.
-2. **watching** — no workspace; a poller checks the PR every `POLL_INTERVAL` for merge/close, new feedback (conversation comments, inline review comments, review summaries — ignoring codey's own), and new commits (head SHA changed; codey's own commits are filtered out by committer identity).
+2. **watching** — no workspace; a poller checks the PR every `POLL_INTERVAL` for merge/close, new feedback (conversation comments, inline review comments, review summaries — ignoring codey's own, which it recognizes by a hidden `<!-- codey -->` marker stamped into every comment it posts, *not* by author — so you can run codey under your own account and it still picks up your comments), and new commits (head SHA changed; codey's own commits are filtered out by committer identity).
 3. **working (reopened)** — on new activity, the PR branch is re-cloned and the same Claude Code conversation is resumed via `claude --resume <session-id>`. Comments are addressed (with code changes pushed if needed); external commits are reviewed with feedback only. Claude's reply is posted as a single PR comment, cursors (comment timestamp + head SHA) advance, and the workspace is deleted again.
 4. **merged / closed** — the PR was merged or closed; the session ends.
 

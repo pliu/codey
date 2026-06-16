@@ -157,6 +157,34 @@ func (rw rewriteHost) RoundTrip(req *http.Request) (*http.Response, error) {
 	return rw.rt.RoundTrip(r2)
 }
 
+func TestWebhookPostsRawEventJSON(t *testing.T) {
+	srv, bodies, _ := captureServer(t)
+	NewWebhook(srv.URL).Notify(context.Background(), session.Event{
+		ID: "ev1", SessionID: "s1", Type: session.EventPROpened,
+		Title: "opened", Message: "msg", PRURL: "http://example/pr/1",
+	})
+	if len(*bodies) != 1 {
+		t.Fatalf("webhook posted %d times", len(*bodies))
+	}
+	b := (*bodies)[0]
+	if b["id"] != "ev1" || b["session_id"] != "s1" || b["type"] != "pr_opened" || b["pr_url"] != "http://example/pr/1" {
+		t.Fatalf("raw event JSON wrong: %v", b)
+	}
+}
+
+func TestValidWebhookURL(t *testing.T) {
+	for _, ok := range []string{"http://x.com/h", "https://x.com/h", "https://x.com:8443/a/b"} {
+		if !ValidWebhookURL(ok) {
+			t.Errorf("ValidWebhookURL(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{"", "ftp://x.com", "not a url", "/relative", "x.com/h"} {
+		if ValidWebhookURL(bad) {
+			t.Errorf("ValidWebhookURL(%q) = true, want false", bad)
+		}
+	}
+}
+
 func TestDeliveryFailureIsSwallowed(t *testing.T) {
 	// A server that always 500s must not panic the notifier.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

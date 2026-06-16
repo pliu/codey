@@ -91,6 +91,7 @@ func loadConfig() manager.Config {
 		PollInterval:         envDuration("POLL_INTERVAL", time.Minute),
 		ClaudeTimeout:        envDuration("CLAUDE_TIMEOUT", 30*time.Minute),
 		MaxConsecutiveErrors: envInt("MAX_CONSECUTIVE_ERRORS", 5),
+		NotifyAllEvents:      os.Getenv("NOTIFY_ALL_EVENTS") != "",
 	}
 }
 

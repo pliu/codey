@@ -21,7 +21,8 @@ type createSessionRequest struct {
 	Prompt     string `json:"prompt"`
 	BaseBranch string `json:"base_branch,omitempty"`
 	NewRepo    bool   `json:"new_repo,omitempty"`
-	Private    *bool  `json:"private,omitempty"` // new repos default to private
+	Private    *bool  `json:"private,omitempty"`     // new repos default to private
+	WebhookURL string `json:"webhook_url,omitempty"` // per-session notifications
 }
 
 // New builds the HTTP handler.
@@ -44,6 +45,7 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			BaseBranch: req.BaseBranch,
 			NewRepo:    req.NewRepo,
 			Private:    private,
+			WebhookURL: req.WebhookURL,
 		})
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())

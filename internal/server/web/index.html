@@ -90,6 +90,10 @@
         <label for="base">Base branch (optional)</label>
         <input type="text" id="base" placeholder="default branch" autocomplete="off" />
       </div>
+      <div>
+        <label for="webhook">Webhook URL for this session (optional)</label>
+        <input type="text" id="webhook" placeholder="https://your-endpoint.example/hook (receives raw event JSON)" autocomplete="off" />
+      </div>
       <div class="row">
         <span class="check"><input type="checkbox" id="new-repo" /> <label for="new-repo" style="color:var(--text)">Create new repo (design doc first)</label></span>
         <span class="check"><input type="checkbox" id="private" checked /> <label for="private" style="color:var(--text)">Private</label></span>
@@ -167,6 +171,7 @@ $("new-form").addEventListener("submit", async (e) => {
       repo_url: $("repo").value.trim(),
       prompt: $("prompt").value.trim(),
       base_branch: $("base").value.trim() || undefined,
+      webhook_url: $("webhook").value.trim() || undefined,
       new_repo: $("new-repo").checked,
       private: $("private").checked,
     };

@@ -31,6 +31,7 @@ type Session struct {
 	Repo              string    `json:"repo"`
 	NewRepo           bool      `json:"new_repo,omitempty"`
 	Private           bool      `json:"private,omitempty"`
+	WebhookURL        string    `json:"webhook_url,omitempty"` // per-session notification webhook
 	Prompt            string    `json:"prompt"`
 	BaseBranch        string    `json:"base_branch"`
 	Branch            string    `json:"branch"`

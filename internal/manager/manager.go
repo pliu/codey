@@ -38,6 +38,7 @@ type Config struct {
 	PollInterval         time.Duration
 	ClaudeTimeout        time.Duration
 	MaxConsecutiveErrors int
+	NotifyAllEvents      bool // deliver all events, not just "needs review"
 }
 
 type Manager struct {
@@ -63,9 +64,11 @@ func New(st store.Store, registry *hosting.Registry, notifier notify.Notifier, c
 	}
 }
 
-// emit builds, persists (via the notifier chain), and broadcasts an event.
+// emit delivers an event to the global notifier and, if the session has its
+// own webhook, to that too. The same "needs review only" policy (unless
+// NotifyAllEvents) applies to both.
 func (m *Manager) emit(ctx context.Context, s session.Session, typ session.EventType, title, message string) {
-	m.notifier.Notify(ctx, session.Event{
+	e := session.Event{
 		ID:        "ev_" + newID(),
 		SessionID: s.ID,
 		Type:      typ,
@@ -73,7 +76,11 @@ func (m *Manager) emit(ctx context.Context, s session.Session, typ session.Event
 		Message:   message,
 		PRURL:     s.PRURL,
 		CreatedAt: time.Now().UTC(),
-	})
+	}
+	m.notifier.Notify(ctx, e)
+	if s.WebhookURL != "" && (m.cfg.NotifyAllEvents || typ.NeedsReview()) {
+		notify.NewWebhook(s.WebhookURL).Notify(ctx, e)
+	}
 }
 
 // provider returns the hosting provider a session was created on.
@@ -90,8 +97,9 @@ type CreateParams struct {
 	RepoURL    string
 	Prompt     string
 	BaseBranch string
-	NewRepo    bool // create the repository (locally and on GitHub) first
-	Private    bool // visibility when NewRepo is set
+	NewRepo    bool   // create the repository (locally and on GitHub) first
+	Private    bool   // visibility when NewRepo is set
+	WebhookURL string // optional: deliver this session's events here too
 }
 
 func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
@@ -101,6 +109,9 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 	}
 	if strings.TrimSpace(p.Prompt) == "" {
 		return session.Session{}, errors.New("prompt is required")
+	}
+	if p.WebhookURL != "" && !notify.ValidWebhookURL(p.WebhookURL) {
+		return session.Session{}, errors.New("webhook_url must be an http(s) URL")
 	}
 	baseBranch := p.BaseBranch
 	if p.NewRepo && baseBranch == "" {
@@ -116,6 +127,7 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 		Repo:          repo,
 		NewRepo:       p.NewRepo,
 		Private:       p.Private,
+		WebhookURL:    p.WebhookURL,
 		Prompt:        p.Prompt,
 		BaseBranch:    baseBranch,
 		Branch:        "codey/" + id,
@@ -379,18 +391,17 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		return nil
 	}
 
-	// New comments since the cursor, excluding our own.
-	self, err := prov.SelfLogin(ctx)
-	if err != nil {
-		return err
-	}
+	// New comments since the cursor, excluding codey's own. We identify our
+	// own comments solely by the marker we stamp into every comment we post
+	// (not by author), so a user running codey under their own account still
+	// has their comments picked up.
 	all, err := prov.ListFeedbackSince(ctx, s.Owner, s.Repo, s.PRNumber, s.LastCheckedAt)
 	if err != nil {
 		return err
 	}
 	var feedback []session.Feedback
 	for _, f := range all {
-		if f.Author == self || strings.Contains(f.Body, commentMarker) {
+		if strings.Contains(f.Body, commentMarker) {
 			continue
 		}
 		feedback = append(feedback, f)

@@ -2,6 +2,10 @@ package manager
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -289,6 +293,38 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 	}
 }
 
+func TestCommentsFilteredByMarkerNotAuthor(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	at := time.Now().UTC().Add(time.Second)
+	// One comment from the SAME account codey's token uses (fakeProvider's
+	// SelfLogin is "codey-bot") — this must still be processed. One that
+	// carries codey's marker — this must be ignored.
+	fake.feedback = []session.Feedback{
+		{Kind: "comment", Author: "codey-bot", Body: "please add a test", CreatedAt: at},
+		{Kind: "comment", Author: "alice", Body: "earlier codey reply " + commentMarker, CreatedAt: at.Add(time.Millisecond)},
+	}
+	var gotPrompt string
+	m.runClaude = func(ctx context.Context, workdir, prompt, resume string) (*claude.Result, error) {
+		gotPrompt = prompt
+		return &claude.Result{SessionID: "cs-1", Result: "Added a test."}, nil
+	}
+
+	m.PollOnce()
+	waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if !strings.Contains(gotPrompt, "please add a test") {
+		t.Fatalf("same-account comment should be processed:\n%s", gotPrompt)
+	}
+	if strings.Contains(gotPrompt, commentMarker) {
+		t.Fatal("marker-stamped comment should be filtered out")
+	}
+}
+
 func TestExternalCommitsReviewedNotModified(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st := newTestManager(t, fake)
@@ -419,6 +455,60 @@ func TestEmitsLifecycleEvents(t *testing.T) {
 	// here we assert the events carry the PR URL for the UI to link).
 	if rec.events[0].PRURL == "" {
 		t.Fatal("pr_opened event should carry the PR URL")
+	}
+}
+
+func TestPerSessionWebhookReceivesEvents(t *testing.T) {
+	var mu sync.Mutex
+	var got []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		mu.Lock()
+		got = append(got, m)
+		mu.Unlock()
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	m.runClaude = claudeStub("Implemented.", map[string]string{"f.txt": "v1\n"})
+
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "feature", WebhookURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, st, s.ID, session.StatusWatching)
+
+	// The webhook POST happens synchronously in emit, but after the status is
+	// set to watching — poll for the delivery.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("per-session webhook received %d events, want 1", len(got))
+	}
+	if got[0]["type"] != "pr_opened" || got[0]["session_id"] != s.ID {
+		t.Fatalf("webhook payload = %v", got[0])
+	}
+}
+
+func TestRejectsInvalidWebhookURL(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, _ := newTestManager(t, fake)
+	if _, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "x", WebhookURL: "not-a-url"}); err == nil {
+		t.Fatal("expected an error for an invalid webhook_url")
 	}
 }
 
