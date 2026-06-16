@@ -1,0 +1,80 @@
+// Package hosting abstracts the git hosting provider (GitHub, GitLab,
+// Bitbucket, ...). A Registry holds the configured providers and resolves
+// repo URLs to the provider that handles them, so sessions on different
+// hosts can be watched side by side.
+package hosting
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"codey.pliu.github.com/internal/session"
+)
+
+// PR states returned by Provider.PRInfo.
+const (
+	PROpen   = "open"
+	PRMerged = "merged"
+	PRClosed = "closed"
+)
+
+// Provider is one git hosting service authenticated with one credential.
+type Provider interface {
+	// Name identifies the provider (e.g. "github"). It is persisted on
+	// sessions so their PR operations are routed correctly after restarts.
+	Name() string
+	// Match reports whether this provider handles the given repo URL and
+	// extracts owner and repo. Bare "owner/repo" (no host) is claimed by the
+	// first registered provider — see Registry.Resolve.
+	Match(repoURL string) (owner, repo string, ok bool)
+	// CloneURL returns a clone/push URL with credentials embedded.
+	CloneURL(owner, repo string) string
+	// SelfLogin returns the authenticated user's login, used to filter the
+	// server's own comments out of PR feedback.
+	SelfLogin(ctx context.Context) (string, error)
+	// EnsureRepo creates the repository if it doesn't exist yet (idempotent).
+	EnsureRepo(ctx context.Context, owner, repo string, private bool) error
+	CreatePR(ctx context.Context, owner, repo, title, body, head, base string) (number int, url string, err error)
+	// PRInfo returns the PR's state (PROpen/PRMerged/PRClosed) and its
+	// current head commit SHA.
+	PRInfo(ctx context.Context, owner, repo string, number int) (state, headSHA string, err error)
+	// ListFeedbackSince returns comments and reviews on a PR created strictly
+	// after since, oldest first.
+	ListFeedbackSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Feedback, error)
+	// CompareCommits returns the commits reachable from head but not from
+	// base, oldest first.
+	CompareCommits(ctx context.Context, owner, repo, base, head string) ([]session.Commit, error)
+	PostComment(ctx context.Context, owner, repo string, number int, body string) error
+}
+
+// Registry resolves repo URLs and provider names to configured providers.
+type Registry struct {
+	providers []Provider
+}
+
+func NewRegistry(providers ...Provider) *Registry {
+	return &Registry{providers: providers}
+}
+
+// Resolve finds the provider that handles repoURL. Providers are tried in
+// registration order, so the first one acts as the default for bare
+// "owner/repo" inputs.
+func (r *Registry) Resolve(repoURL string) (Provider, string, string, error) {
+	for _, p := range r.providers {
+		if owner, repo, ok := p.Match(repoURL); ok {
+			return p, owner, repo, nil
+		}
+	}
+	return nil, "", "", fmt.Errorf("no configured hosting provider recognizes %q", repoURL)
+}
+
+// Get returns the provider with the given name (as persisted on a session).
+func (r *Registry) Get(name string) (Provider, error) {
+	for _, p := range r.providers {
+		if p.Name() == name {
+			return p, nil
+		}
+	}
+	return nil, fmt.Errorf("hosting provider %q not configured", name)
+}

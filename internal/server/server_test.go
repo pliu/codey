@@ -1,0 +1,116 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"codey.pliu.github.com/internal/hosting"
+	"codey.pliu.github.com/internal/manager"
+	"codey.pliu.github.com/internal/session"
+	"codey.pliu.github.com/internal/store"
+)
+
+// Covers the routes that don't kick off a Claude run; the full create flow is
+// exercised in the manager package tests.
+func newTestServer(t *testing.T) (http.Handler, store.Store) {
+	t.Helper()
+	st, err := store.NewSQLite(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	m := manager.New(st, hosting.NewRegistry(hosting.NewGitHub("dummy")), nil, manager.Config{
+		DataDir: t.TempDir(), ClaudeTimeout: time.Minute, MaxConsecutiveErrors: 3,
+	})
+	return New(m, st), st
+}
+
+func do(t *testing.T, h http.Handler, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+func TestHealthz(t *testing.T) {
+	h, _ := newTestServer(t)
+	if w := do(t, h, "GET", "/healthz", ""); w.Code != http.StatusOK {
+		t.Fatalf("healthz = %d", w.Code)
+	}
+}
+
+func TestCreateSessionValidation(t *testing.T) {
+	h, _ := newTestServer(t)
+
+	if w := do(t, h, "POST", "/api/sessions", "{not json"); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid JSON = %d", w.Code)
+	}
+	if w := do(t, h, "POST", "/api/sessions", `{"repo_url":"???","prompt":"x"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad repo url = %d", w.Code)
+	}
+	if w := do(t, h, "POST", "/api/sessions", `{"repo_url":"o/r","prompt":"  "}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("empty prompt = %d", w.Code)
+	}
+}
+
+func TestGetAndListSessions(t *testing.T) {
+	h, st := newTestServer(t)
+
+	w := do(t, h, "GET", "/api/sessions", "")
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "null" && strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Fatalf("empty list = %d %q", w.Code, w.Body.String())
+	}
+
+	if err := st.Put(session.Session{ID: "abc", Prompt: "p", Status: session.StatusWatching, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+
+	w = do(t, h, "GET", "/api/sessions/abc", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("get = %d", w.Code)
+	}
+	var got session.Session
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.ID != "abc" {
+		t.Fatalf("get body: %v %q", err, w.Body.String())
+	}
+
+	if w := do(t, h, "GET", "/api/sessions/missing", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("get missing = %d", w.Code)
+	}
+}
+
+func TestDeleteSession(t *testing.T) {
+	h, st := newTestServer(t)
+	if err := st.Put(session.Session{ID: "del", Status: session.StatusWatching, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+
+	if w := do(t, h, "DELETE", "/api/sessions/del", ""); w.Code != http.StatusNoContent {
+		t.Fatalf("delete = %d", w.Code)
+	}
+	s, _, err := st.Get("del")
+	if err != nil || s.Status != session.StatusClosed {
+		t.Fatalf("after delete: %+v, %v", s, err)
+	}
+
+	if w := do(t, h, "DELETE", "/api/sessions/nope", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("delete missing = %d", w.Code)
+	}
+}
+
+func TestServesWebUI(t *testing.T) {
+	h, _ := newTestServer(t)
+	w := do(t, h, "GET", "/", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET / = %d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "<title>codey</title>") {
+		t.Fatal("root should serve the embedded index.html")
+	}
+}

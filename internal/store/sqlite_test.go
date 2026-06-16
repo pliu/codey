@@ -1,0 +1,110 @@
+package store
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+
+	"codey.pliu.github.com/internal/session"
+)
+
+func newTestStore(t *testing.T, path string) *SQLite {
+	t.Helper()
+	st, err := NewSQLite(path)
+	if err != nil {
+		t.Fatalf("NewSQLite: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+func TestSQLiteCRUD(t *testing.T) {
+	st := newTestStore(t, filepath.Join(t.TempDir(), "s.db"))
+
+	if _, ok, err := st.Get("missing"); err != nil || ok {
+		t.Fatalf("Get missing: ok=%v err=%v, want false, nil", ok, err)
+	}
+
+	now := time.Now().UTC()
+	a := session.Session{ID: "a", Prompt: "first", Status: session.StatusWorking, CreatedAt: now}
+	b := session.Session{ID: "b", Prompt: "second", Status: session.StatusWatching, CreatedAt: now.Add(time.Second)}
+	for _, s := range []session.Session{b, a} { // insert out of order
+		if err := st.Put(s); err != nil {
+			t.Fatalf("Put %s: %v", s.ID, err)
+		}
+	}
+
+	list, err := st.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(list) != 2 || list[0].ID != "a" || list[1].ID != "b" {
+		t.Fatalf("List = %+v, want [a b] oldest first", list)
+	}
+
+	got, ok, err := st.Get("a")
+	if err != nil || !ok {
+		t.Fatalf("Get a: ok=%v err=%v", ok, err)
+	}
+	if got.Prompt != "first" || got.Status != session.StatusWorking {
+		t.Fatalf("Get a = %+v", got)
+	}
+
+	// Put with the same ID replaces.
+	a.Prompt = "first-replaced"
+	if err := st.Put(a); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ = st.Get("a")
+	if got.Prompt != "first-replaced" {
+		t.Fatalf("Put replace: prompt = %q", got.Prompt)
+	}
+}
+
+func TestSQLiteUpdate(t *testing.T) {
+	st := newTestStore(t, filepath.Join(t.TempDir(), "s.db"))
+
+	s := session.Session{ID: "x", Status: session.StatusWorking, CreatedAt: time.Now().UTC()}
+	if err := st.Put(s); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.Update("x", func(s *session.Session) {
+		s.Status = session.StatusWatching
+		s.PRNumber = 42
+	}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	got, _, _ := st.Get("x")
+	if got.Status != session.StatusWatching || got.PRNumber != 42 {
+		t.Fatalf("after Update: %+v", got)
+	}
+	if got.UpdatedAt.IsZero() {
+		t.Fatal("Update should stamp UpdatedAt")
+	}
+
+	if err := st.Update("nope", func(*session.Session) {}); err == nil {
+		t.Fatal("Update of missing session should error")
+	}
+}
+
+func TestSQLitePersistsAcrossReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.db")
+	st := newTestStore(t, path)
+	if err := st.Put(session.Session{ID: "p", Prompt: "persist me", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st2 := newTestStore(t, path)
+	got, ok, err := st2.Get("p")
+	if err != nil || !ok {
+		t.Fatalf("Get after reopen: ok=%v err=%v", ok, err)
+	}
+	if got.Prompt != "persist me" {
+		t.Fatalf("after reopen: %+v", got)
+	}
+}

@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>codey</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --panel2: #1f232c; --border: #2a2f3a;
+    --text: #e6e8ee; --muted: #9aa3b2; --accent: #6ea8fe; --accent2: #8b5cf6;
+    --ok: #3fb950; --warn: #d29922; --err: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 14px 22px; border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; background: var(--bg); z-index: 5;
+  }
+  header h1 { font-size: 18px; margin: 0; letter-spacing: .5px; }
+  header h1 .dot { color: var(--accent); }
+  .muted { color: var(--muted); font-size: 13px; }
+  main { max-width: 760px; margin: 22px auto; padding: 0 22px; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; }
+  .panel + .panel { margin-top: 20px; }
+  .panel h2 {
+    font-size: 13px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted);
+    margin: 0; padding: 14px 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px;
+  }
+  .panel h2 button { margin-left: auto; }
+  form { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  label { font-size: 13px; color: var(--muted); }
+  input[type=text], textarea {
+    width: 100%; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 9px 11px; font: inherit; resize: vertical;
+  }
+  textarea { min-height: 80px; }
+  .row { display: flex; gap: 18px; flex-wrap: wrap; align-items: center; }
+  .check { display: flex; align-items: center; gap: 7px; color: var(--text); font-size: 14px; }
+  button {
+    background: var(--accent); color: #08101f; border: none; border-radius: 8px;
+    padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button.ghost { background: var(--panel2); color: var(--text); border: 1px solid var(--border); font-weight: 500; font-size: 12px; padding: 5px 10px; }
+  button:disabled { opacity: .5; cursor: default; }
+  .list { padding: 8px; display: flex; flex-direction: column; gap: 8px; max-height: 70vh; overflow: auto; }
+  .card { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .card .top { display: flex; align-items: center; gap: 10px; }
+  .repo { font-weight: 600; }
+  .status {
+    font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border);
+  }
+  .status.working { color: var(--accent); border-color: var(--accent); }
+  .status.watching { color: var(--ok); border-color: var(--ok); }
+  .status.merged { color: var(--accent2); border-color: var(--accent2); }
+  .status.closed { color: var(--muted); }
+  .status.error { color: var(--err); border-color: var(--err); }
+  .prompt { color: var(--muted); margin-top: 6px; font-size: 13px; white-space: pre-wrap; overflow: hidden; max-height: 3em; }
+  .meta { margin-top: 8px; display: flex; gap: 14px; align-items: center; font-size: 12px; color: var(--muted); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .empty { color: var(--muted); padding: 18px; text-align: center; font-size: 13px; }
+  .err-msg { color: var(--err); font-size: 13px; min-height: 18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>code<span class="dot">y</span></h1>
+  <span class="muted">session host · notifications go to your chat apps</span>
+</header>
+
+<main>
+  <div class="panel">
+    <h2>New session</h2>
+    <form id="new-form">
+      <div>
+        <label for="repo">Repository (owner/repo or URL)</label>
+        <input type="text" id="repo" placeholder="owner/repo" autocomplete="off" required />
+      </div>
+      <div>
+        <label for="prompt">Prompt</label>
+        <textarea id="prompt" placeholder="Add a /metrics endpoint exposing Prometheus counters" required></textarea>
+      </div>
+      <div>
+        <label for="base">Base branch (optional)</label>
+        <input type="text" id="base" placeholder="default branch" autocomplete="off" />
+      </div>
+      <div class="row">
+        <span class="check"><input type="checkbox" id="new-repo" /> <label for="new-repo" style="color:var(--text)">Create new repo (design doc first)</label></span>
+        <span class="check"><input type="checkbox" id="private" checked /> <label for="private" style="color:var(--text)">Private</label></span>
+      </div>
+      <div class="row">
+        <button type="submit" id="submit">Create session</button>
+        <span class="err-msg" id="form-err"></span>
+      </div>
+    </form>
+  </div>
+
+  <div class="panel">
+    <h2>Sessions <button class="ghost" id="refresh">Refresh</button></h2>
+    <div class="list" id="sessions"><div class="empty">Loading…</div></div>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+function timeAgo(iso) {
+  const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  if (s < 86400) return Math.floor(s / 3600) + "h ago";
+  return Math.floor(s / 86400) + "d ago";
+}
+const esc = (s) => (s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+async function loadSessions() {
+  try {
+    const r = await fetch("/api/sessions");
+    const list = (await r.json()) || [];
+    const el = $("sessions");
+    if (!list.length) { el.innerHTML = '<div class="empty">No sessions yet. Create one above.</div>'; return; }
+    list.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+    el.innerHTML = list.map(renderSession).join("");
+  } catch (e) { /* keep last view */ }
+}
+
+function renderSession(s) {
+  const pr = s.pr_url ? `<a href="${esc(s.pr_url)}" target="_blank" rel="noopener">PR #${s.pr_number}</a>` : "";
+  const cost = s.total_cost_usd ? `$${s.total_cost_usd.toFixed(3)}` : "";
+  const del = (s.status === "watching" || s.status === "working")
+    ? `<a href="#" data-del="${esc(s.id)}">close</a>` : "";
+  const errLine = s.status === "error" && s.error ? `<div class="prompt" style="color:var(--err)">${esc(s.error)}</div>` : "";
+  return `<div class="card">
+    <div class="top">
+      <span class="repo">${esc(s.owner)}/${esc(s.repo)}</span>
+      <span class="status ${esc(s.status)}">${esc(s.status)}</span>
+    </div>
+    <div class="prompt">${esc(s.prompt)}</div>
+    ${errLine}
+    <div class="meta">${pr}${cost ? `<span>${cost}</span>` : ""}${del}<span>${timeAgo(s.created_at)}</span></div>
+  </div>`;
+}
+
+$("sessions").addEventListener("click", async (e) => {
+  const id = e.target.getAttribute("data-del");
+  if (!id) return;
+  e.preventDefault();
+  if (!confirm("Close this session?")) return;
+  await fetch("/api/sessions/" + id, { method: "DELETE" });
+  loadSessions();
+});
+
+$("refresh").addEventListener("click", loadSessions);
+
+$("new-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("form-err").textContent = "";
+  $("submit").disabled = true;
+  try {
+    const body = {
+      repo_url: $("repo").value.trim(),
+      prompt: $("prompt").value.trim(),
+      base_branch: $("base").value.trim() || undefined,
+      new_repo: $("new-repo").checked,
+      private: $("private").checked,
+    };
+    const r = await fetch("/api/sessions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || ("HTTP " + r.status)); }
+    $("prompt").value = "";
+    loadSessions();
+  } catch (err) {
+    $("form-err").textContent = err.message;
+  } finally {
+    $("submit").disabled = false;
+  }
+});
+
+loadSessions();
+setInterval(loadSessions, 10000); // reflect status changes
+</script>
+</body>
+</html>

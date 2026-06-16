@@ -1,0 +1,105 @@
+// Package session defines the core domain types: the persistent record of a
+// hosted Claude Code session and the PR feedback it responds to.
+package session
+
+import "time"
+
+// Status is the lifecycle state of a hosted Claude Code session.
+type Status string
+
+const (
+	// StatusWorking: a workspace exists and Claude is running (initial
+	// implementation or a follow-up work unit).
+	StatusWorking Status = "working"
+	// StatusWatching: no workspace; just stored state plus a poller watching
+	// the PR for new comments, new commits, and merge/close.
+	StatusWatching Status = "watching"
+	// StatusMerged: PR merged; session done.
+	StatusMerged Status = "merged"
+	// StatusClosed: PR closed without merge, or session manually closed.
+	StatusClosed Status = "closed"
+	// StatusError: gave up after repeated failures; see Error field.
+	StatusError Status = "error"
+)
+
+// Session is the persistent record of one feature request -> PR lifecycle.
+type Session struct {
+	ID                string    `json:"id"`
+	RepoURL           string    `json:"repo_url"`
+	Provider          string    `json:"provider"` // hosting provider name, e.g. "github"
+	Owner             string    `json:"owner"`
+	Repo              string    `json:"repo"`
+	NewRepo           bool      `json:"new_repo,omitempty"`
+	Private           bool      `json:"private,omitempty"`
+	Prompt            string    `json:"prompt"`
+	BaseBranch        string    `json:"base_branch"`
+	Branch            string    `json:"branch"`
+	Workspace         string    `json:"workspace"`
+	ClaudeSessionID   string    `json:"claude_session_id,omitempty"`
+	PRNumber          int       `json:"pr_number,omitempty"`
+	PRURL             string    `json:"pr_url,omitempty"`
+	Status            Status    `json:"status"`
+	LastCheckedAt     time.Time `json:"last_checked_at"`
+	LastHeadSHA       string    `json:"last_head_sha,omitempty"`
+	ConsecutiveErrors int       `json:"consecutive_errors"`
+	Error             string    `json:"error,omitempty"`
+	TotalCostUSD      float64   `json:"total_cost_usd"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+// EventType classifies a notification about a session's progress.
+type EventType string
+
+const (
+	// EventPROpened: a pull request was created. Ready for review.
+	EventPROpened EventType = "pr_opened"
+	// EventReplied: codey pushed changes and/or posted a comment/review on the
+	// PR in response to activity. Ready for another look.
+	EventReplied EventType = "replied"
+	// EventMerged: the PR was merged and the session finished.
+	EventMerged EventType = "merged"
+	// EventClosed: the PR was closed without merge, or the session was closed.
+	EventClosed EventType = "closed"
+	// EventError: the session failed.
+	EventError EventType = "error"
+)
+
+// NeedsReview reports whether an event of this type means the PR is waiting on
+// the user (a fresh PR or a new codey reply).
+func (t EventType) NeedsReview() bool {
+	return t == EventPROpened || t == EventReplied
+}
+
+// Event is a notification about something that happened to a session. The
+// manager emits one at each lifecycle transition; the notify package delivers
+// it to the configured chat apps.
+type Event struct {
+	ID        string    `json:"id"`
+	SessionID string    `json:"session_id"`
+	Type      EventType `json:"type"`
+	Title     string    `json:"title"`
+	Message   string    `json:"message"`
+	PRURL     string    `json:"pr_url,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Commit is a commit pushed to the PR branch by someone other than codey,
+// which Claude should review.
+type Commit struct {
+	SHA       string
+	Author    string
+	Committer string
+	Subject   string
+}
+
+// Feedback is one piece of PR feedback Claude should address.
+type Feedback struct {
+	Kind      string // "comment", "review_comment", "review"
+	Author    string
+	Body      string
+	CreatedAt time.Time
+	Path      string // review_comment only
+	Line      int    // review_comment only
+	State     string // review only: APPROVED, CHANGES_REQUESTED, COMMENTED
+}

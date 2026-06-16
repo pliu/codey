@@ -30,3 +30,9 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# codey
+/data/
+
+# local launch script with credentials
+/launch.sh
