@@ -6,96 +6,159 @@
 <title>codey</title>
 <style>
   :root {
-    --bg: #0f1115; --panel: #171a21; --panel2: #1f232c; --border: #2a2f3a;
-    --text: #e6e8ee; --muted: #9aa3b2; --accent: #6ea8fe; --accent2: #8b5cf6;
-    --ok: #3fb950; --warn: #d29922; --err: #f85149;
+    --bg: #08090d;
+    --panel: rgba(22, 25, 33, 0.7);
+    --panel2: #14171f;
+    --field: #0f1218;
+    --border: #232834;
+    --border-soft: #1a1f29;
+    --text: #eceef4;
+    --muted: #868fa3;
+    --accent: #6d8bff;
+    --accent-ink: #060912;
+    --violet: #b08cff;
+    --ok: #46d07f;
+    --warn: #e3b341;
+    --err: #ff6b6b;
+    --radius: 14px;
+    --shadow: 0 1px 0 rgba(255,255,255,0.03) inset, 0 12px 32px -16px rgba(0,0,0,0.7);
   }
   * { box-sizing: border-box; }
+  html { color-scheme: dark; }
   body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    margin: 0; min-height: 100vh; color: var(--text);
+    font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background:
+      radial-gradient(900px 500px at 12% -10%, rgba(109,139,255,0.10), transparent 60%),
+      radial-gradient(800px 480px at 100% 0%, rgba(176,140,255,0.08), transparent 55%),
+      var(--bg);
+    background-attachment: fixed;
+    -webkit-font-smoothing: antialiased;
   }
   header {
     display: flex; align-items: center; gap: 12px;
-    padding: 14px 22px; border-bottom: 1px solid var(--border);
-    position: sticky; top: 0; background: var(--bg); z-index: 5;
+    padding: 16px 24px; position: sticky; top: 0; z-index: 5;
+    background: rgba(8,9,13,0.72);
+    backdrop-filter: saturate(140%) blur(10px);
+    border-bottom: 1px solid var(--border-soft);
   }
-  header h1 { font-size: 18px; margin: 0; letter-spacing: .5px; }
-  header h1 .dot { color: var(--accent); }
+  header h1 {
+    font-size: 20px; margin: 0; font-weight: 700; letter-spacing: -0.02em;
+    display: flex; align-items: center; gap: 9px;
+  }
+  .logo {
+    width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center;
+    font-size: 15px; font-weight: 800; color: var(--accent-ink);
+    background: linear-gradient(135deg, var(--accent), var(--violet));
+    box-shadow: 0 6px 18px -8px rgba(109,139,255,0.8);
+  }
   .muted { color: var(--muted); font-size: 13px; }
-  main { max-width: 760px; margin: 22px auto; padding: 0 22px; }
-  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; }
-  .panel + .panel { margin-top: 20px; }
+  main { max-width: 780px; margin: 28px auto 56px; padding: 0 24px; }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    backdrop-filter: blur(6px);
+  }
+  .panel + .panel { margin-top: 22px; }
   .panel h2 {
-    font-size: 13px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted);
-    margin: 0; padding: 14px 16px; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; gap: 8px;
+    font-size: 12px; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted);
+    margin: 0; padding: 15px 18px; border-bottom: 1px solid var(--border-soft);
+    display: flex; align-items: center; gap: 8px; font-weight: 600;
   }
   .panel h2 button { margin-left: auto; }
-  form { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
-  label { font-size: 13px; color: var(--muted); }
+  form { padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  label { font-size: 12.5px; color: var(--muted); font-weight: 500; }
   input[type=text], textarea, select {
-    width: 100%; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
-    border-radius: 8px; padding: 9px 11px; font: inherit; resize: vertical;
+    width: 100%; background: var(--field); border: 1px solid var(--border);
+    color: var(--text); border-radius: 10px; padding: 10px 12px; font: inherit;
+    resize: vertical; transition: border-color .15s, box-shadow .15s, background .15s;
   }
-  select { max-width: 220px; }
-  textarea { min-height: 80px; }
-  .row { display: flex; gap: 18px; flex-wrap: wrap; align-items: center; }
-  .check { display: flex; align-items: center; gap: 7px; color: var(--text); font-size: 14px; }
+  input::placeholder, textarea::placeholder { color: #5b6475; }
+  input[type=text]:focus, textarea:focus, select:focus {
+    outline: none; border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(109,139,255,0.18);
+    background: #0c0f15;
+  }
+  select { max-width: 240px; cursor: pointer; }
+  textarea { min-height: 92px; }
+  .row { display: flex; gap: 20px; flex-wrap: wrap; align-items: center; }
+  .check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 14px; cursor: pointer; }
+  .check input { accent-color: var(--accent); width: 15px; height: 15px; }
   button {
-    background: var(--accent); color: #08101f; border: none; border-radius: 8px;
-    padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer;
+    background: linear-gradient(180deg, var(--accent), #5b7bf5);
+    color: var(--accent-ink); border: none; border-radius: 10px;
+    padding: 10px 18px; font: inherit; font-weight: 650; cursor: pointer;
+    box-shadow: 0 8px 20px -10px rgba(109,139,255,0.9);
+    transition: transform .12s ease, filter .12s ease, box-shadow .12s ease;
   }
-  button.ghost { background: var(--panel2); color: var(--text); border: 1px solid var(--border); font-weight: 500; font-size: 12px; padding: 5px 10px; }
-  button:disabled { opacity: .5; cursor: default; }
-  .list { padding: 8px; display: flex; flex-direction: column; gap: 8px; max-height: 70vh; overflow: auto; }
-  .card { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  button:hover { filter: brightness(1.07); transform: translateY(-1px); }
+  button:active { transform: translateY(0); }
+  button.ghost {
+    background: rgba(255,255,255,0.04); color: var(--text);
+    border: 1px solid var(--border); font-weight: 500; font-size: 12px; padding: 6px 12px;
+    box-shadow: none;
+  }
+  button.ghost:hover { background: rgba(255,255,255,0.08); transform: none; filter: none; }
+  button:disabled { opacity: .5; cursor: default; transform: none; filter: none; }
+  .list { padding: 10px; display: flex; flex-direction: column; gap: 10px; max-height: 72vh; overflow: auto; }
+  .card {
+    background: linear-gradient(180deg, rgba(255,255,255,0.025), rgba(255,255,255,0));
+    background-color: var(--panel2);
+    border: 1px solid var(--border-soft); border-radius: 12px; padding: 14px 16px;
+    transition: border-color .15s, transform .15s, background-color .15s;
+  }
+  .card:hover { border-color: var(--border); transform: translateY(-1px); }
   .card .top { display: flex; align-items: center; gap: 10px; }
-  .repo { font-weight: 600; }
+  .repo { font-weight: 650; letter-spacing: -0.01em; }
   .status {
-    font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px;
-    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border);
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+    padding: 3px 9px; border-radius: 999px; border: 1px solid transparent;
   }
-  .status.working { color: var(--accent); border-color: var(--accent); }
-  .status.watching { color: var(--ok); border-color: var(--ok); }
-  .status.merged { color: var(--accent2); border-color: var(--accent2); }
-  .status.closed { color: var(--muted); }
-  .status.error { color: var(--err); border-color: var(--err); }
-  .prompt { color: var(--muted); margin-top: 6px; font-size: 13px; white-space: pre-wrap; overflow: hidden; max-height: 3em; }
-  .meta { margin-top: 8px; display: flex; gap: 14px; align-items: center; font-size: 12px; color: var(--muted); }
+  .status.working { color: var(--accent); background: rgba(109,139,255,0.12); border-color: rgba(109,139,255,0.3); }
+  .status.watching { color: var(--ok); background: rgba(70,208,127,0.12); border-color: rgba(70,208,127,0.3); }
+  .status.merged { color: var(--violet); background: rgba(176,140,255,0.12); border-color: rgba(176,140,255,0.3); }
+  .status.closed { color: var(--muted); background: rgba(134,143,163,0.1); border-color: rgba(134,143,163,0.22); }
+  .status.error { color: var(--err); background: rgba(255,107,107,0.12); border-color: rgba(255,107,107,0.3); }
+  .prompt { color: var(--muted); margin-top: 8px; font-size: 13px; white-space: pre-wrap; overflow: hidden; max-height: 3.1em; }
+  .meta { margin-top: 10px; display: flex; gap: 14px; align-items: center; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .empty { color: var(--muted); padding: 18px; text-align: center; font-size: 13px; }
+  .empty { color: var(--muted); padding: 22px; text-align: center; font-size: 13px; }
   .err-msg { color: var(--err); font-size: 13px; min-height: 18px; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: #2a3140; border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
+  ::-webkit-scrollbar-thumb:hover { background: #36405288; background-clip: padding-box; }
 </style>
 </head>
 <body>
 <header>
-  <h1>code<span class="dot">y</span></h1>
-  <span class="muted">session host · notifications go to your chat apps</span>
+  <h1><span class="logo">c</span> codey</h1>
 </header>
 
 <main>
   <div class="panel">
     <h2>New session</h2>
     <form id="new-form">
-      <div>
+      <div class="field">
         <label for="repo">Repository (owner/repo or URL)</label>
         <input type="text" id="repo" placeholder="owner/repo" autocomplete="off" required />
       </div>
-      <div>
+      <div class="field">
         <label for="prompt">Prompt</label>
         <textarea id="prompt" placeholder="Add a /metrics endpoint exposing Prometheus counters" required></textarea>
       </div>
-      <div>
+      <div class="field">
         <label for="base">Base branch (optional)</label>
         <input type="text" id="base" placeholder="default branch" autocomplete="off" />
       </div>
-      <div>
+      <div class="field">
         <label for="webhook">Webhook URL for this session (optional)</label>
         <input type="text" id="webhook" placeholder="https://your-endpoint.example/hook (receives raw event JSON)" autocomplete="off" />
       </div>
-      <div>
+      <div class="field">
         <label for="agent">Coding agent</label>
         <select id="agent"></select>
       </div>
