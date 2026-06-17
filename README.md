@@ -1,11 +1,13 @@
 # codey
 
-A server that hosts Claude Code sessions, with a web UI and notifications. Give it a GitHub repo and a prompt — through the website or the API — and it clones the repo, runs a Claude Code session to implement the feature, and opens a pull request. It then watches the PR and reopens the session when there is new activity:
+A server that hosts coding-agent sessions, with a web UI and notifications. Give it a GitHub repo and a prompt — through the website or the API — and it clones the repo, runs a coding agent to implement the feature, and opens a pull request. It then watches the PR and reopens the session when there is new activity:
 
-- **New comments** are fed back into the *same* Claude Code session (full prior context); code changes are pushed and a reply is posted.
+- **New comments** are fed back into the *same* agent session (full prior context); code changes are pushed and a reply is posted.
 - **New commits by someone else** are code-reviewed by the session, which posts feedback and suggestions (review only — it doesn't rewrite other people's code).
 
-When the PR is merged (or closed), the session ends. Between work units a session is just stored state — workspaces are created on demand and deleted afterwards. Sessions are persisted to disk, so restarting the server resumes them, including the underlying Claude Code conversations, which Claude Code itself persists and which codey resumes by session ID.
+The coding agent is pluggable: **Claude Code** and **OpenAI Codex** are built in, selectable per session (default configurable via `DEFAULT_AGENT`). Adding another is one `agent.Agent` implementation in `internal/agent`.
+
+When the PR is merged (or closed), the session ends. Between work units a session is just stored state — workspaces are created on demand and deleted afterwards. Sessions are persisted to disk, so restarting the server resumes them, including the underlying agent conversations, which the agent CLI persists and which codey resumes by session id.
 
 ## Web UI
 
@@ -13,18 +15,20 @@ Open `http://localhost:8080/` in a browser to view sessions and create new ones.
 
 ## Notifications (chat apps)
 
-Whenever a session reaches a point worth a look — a pull request opened, or a reply/review posted on an existing PR — codey sends a notification to your configured chat apps. Delivery is fire-and-forget (failures are logged, not retried or stored). Notification channels implement the `notify.Notifier` interface; two are built in:
+Whenever a session reaches a point worth a look — a pull request opened, or a reply/review posted on an existing PR — codey sends a notification to your configured chat apps. Delivery is fire-and-forget (failures are logged, not retried or stored). Notification channels implement the `notify.Notifier` interface; one is built in:
 
-- **Discord** — set `DISCORD_WEBHOOK_URL` to a channel's incoming webhook URL (Server Settings → Integrations → Webhooks).
-- **WhatsApp** — set `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, and `WHATSAPP_RECIPIENT` (recipient in E.164 digits, no `+`, e.g. `15551234567`). Uses the WhatsApp Business Cloud API (`WHATSAPP_API_VERSION` defaults to `v21.0`). Note: free-form text only reaches a recipient inside the 24-hour window after they last messaged your number; proactively notifying outside that window requires an approved message template (not yet implemented). For a personal stream, message your own number to keep the window open.
+- **Discord** — set `DISCORD_WEBHOOK_URL` to a channel's incoming webhook URL (Server Settings → Integrations → Webhooks → New Webhook → Copy Webhook URL). No tokens, windows, or approvals — codey just POSTs each notification to the URL.
 
-Enable either, both, or neither. By default only "needs review" events (PR opened / replied) are delivered; set `NOTIFY_ALL_EVENTS=1` to also receive merged/closed/error. Adding another channel (Slack, Telegram, email, …) is a new `notify.Notifier` implementation registered in `cmd/codey/main.go`.
+By default only "needs review" events (PR opened / replied) are delivered; set `NOTIFY_ALL_EVENTS=1` to also receive merged/closed/error. Adding another channel (Slack, Telegram, email, …) is a new `notify.Notifier` implementation registered in `cmd/codey/main.go`.
 
 ## Requirements
 
 - Go 1.22+
 - `git` on PATH
-- [Claude Code CLI](https://code.claude.com) on PATH, authenticated (`claude login` or `ANTHROPIC_API_KEY`)
+- At least one coding-agent CLI on PATH, authenticated:
+  - [Claude Code](https://code.claude.com) — `claude` (`claude login` or `ANTHROPIC_API_KEY`)
+  - [OpenAI Codex](https://developers.openai.com/codex) — `codex` (`codex login` or `OPENAI_API_KEY`)
+  - Only the agents you actually use need to be installed; a session fails with a clear error if its agent's CLI is missing.
 - `GITHUB_TOKEN` — a GitHub token with **Contents: read & write** and **Pull requests: read & write** on the target repos (plus **Administration: write** / repo-creation permission if you use `new_repo`)
 
 ## Run
@@ -43,13 +47,11 @@ Configuration (env vars):
 | `PORT` | `8080` | HTTP port |
 | `DATA_DIR` | `data` | Holds `sessions.db` (SQLite) and per-session workspaces |
 | `POLL_INTERVAL` | `1m` | How often to check PRs for comments/merge |
-| `CLAUDE_TIMEOUT` | `30m` | Max wall time for a single Claude Code run |
+| `AGENT_TIMEOUT` | `30m` | Max wall time for a single coding-agent run |
+| `DEFAULT_AGENT` | `claude` | Agent for sessions that don't specify one (`claude` or `codex`) |
+| `CODEX_MODEL` | *(codex default)* | Optional model override for Codex |
 | `MAX_CONSECUTIVE_ERRORS` | `5` | Poll failures before a session is marked `error` |
-| `DISCORD_WEBHOOK_URL` | *(none)* | Discord channel webhook for notifications |
-| `WHATSAPP_ACCESS_TOKEN` | *(none)* | WhatsApp Cloud API token (with `_PHONE_NUMBER_ID` + `_RECIPIENT`) |
-| `WHATSAPP_PHONE_NUMBER_ID` | *(none)* | WhatsApp sender's phone number ID |
-| `WHATSAPP_RECIPIENT` | *(none)* | Recipient, E.164 digits without `+` |
-| `WHATSAPP_API_VERSION` | `v21.0` | Graph API version |
+| `DISCORD_WEBHOOK_URL` | *(none)* | Discord channel incoming-webhook URL for notifications |
 | `NOTIFY_ALL_EVENTS` | *(unset)* | If set, deliver all events, not just "needs review" |
 
 ## API
@@ -70,6 +72,8 @@ curl -X POST localhost:8080/api/sessions \
 
 `repo_url` accepts `owner/repo`, an HTTPS URL, or an SSH URL. `base_branch` is optional (defaults to the repo's default branch). Returns `202` with the session record; implementation happens asynchronously.
 
+**Choosing the agent.** Pass `"agent"` (`"claude"` or `"codex"`) to pick the coding agent for the session; omit it to use `DEFAULT_AGENT`. An unknown agent is rejected. `GET /api/agents` returns the available agents and the default (the web UI uses it to populate the agent dropdown).
+
 **Per-session webhook.** Pass `"webhook_url"` to also receive *that session's* notifications at your own endpoint, in addition to any globally configured chat apps:
 
 ```sh
@@ -78,7 +82,7 @@ curl -X POST localhost:8080/api/sessions \
   -d '{
     "repo_url": "owner/repo",
     "prompt": "Add a /metrics endpoint",
-    "webhook_url": "https://discord.com/api/webhooks/123/abc"
+    "webhook_url": "https://your-endpoint.example/hook"
   }'
 ```
 
@@ -117,7 +121,7 @@ working -> watching <-> working -> merged | closed
     \_____________________________-> error
 ```
 
-1. **working (initial)** — clone repo into `DATA_DIR/workspaces/{id}`, branch `codey/{id}`, run Claude Code (`claude -p`) with the prompt. The server commits, pushes, and opens the PR; Claude's final message becomes the PR description. The workspace is then deleted.
+1. **working (initial)** — clone repo into `DATA_DIR/workspaces/{id}`, branch `codey/{id}`, run the session's coding agent (`claude -p` or `codex exec`) with the prompt. The server commits, pushes, and opens the PR; the agent's final message becomes the PR description. The workspace is then deleted.
 2. **watching** — no workspace; a poller checks the PR every `POLL_INTERVAL` for merge/close, new feedback (conversation comments, inline review comments, review summaries — ignoring codey's own, which it recognizes by a hidden `<!-- codey -->` marker stamped into every comment it posts, *not* by author — so you can run codey under your own account and it still picks up your comments), and new commits (head SHA changed; codey's own commits are filtered out by committer identity).
 3. **working (reopened)** — on new activity, the PR branch is re-cloned and the same Claude Code conversation is resumed via `claude --resume <session-id>`. Comments are addressed (with code changes pushed if needed); external commits are reviewed with feedback only. Claude's reply is posted as a single PR comment, cursors (comment timestamp + head SHA) advance, and the workspace is deleted again.
 4. **merged / closed** — the PR was merged or closed; the session ends.
@@ -138,8 +142,8 @@ internal/session/   domain types (Session, Status, Feedback, Event)
 internal/store/     Store interface + SQLite implementation
 internal/gitops/    git clone/branch/commit/push (token-redacting)
 internal/hosting/   Provider interface + registry; GitHub implementation
-internal/claude/    headless Claude Code runs (claude -p / --resume)
-internal/notify/    Notifier interface + Discord & WhatsApp channels
+internal/agent/     Agent interface + registry; Claude Code & Codex
+internal/notify/    Notifier interface + Discord channel; generic webhook
 internal/manager/   session lifecycle orchestration; emits events
 internal/server/    HTTP API + embedded web UI (internal/server/web/)
 ```

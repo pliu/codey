@@ -74,8 +74,7 @@ func captureServer(t *testing.T) (*httptest.Server, *[]map[string]any, *[]http.H
 
 func TestDiscordPostsContent(t *testing.T) {
 	srv, bodies, _ := captureServer(t)
-	d := NewDiscord(srv.URL)
-	d.Notify(context.Background(), session.Event{
+	NewDiscord(srv.URL).Notify(context.Background(), session.Event{
 		ID: "e1", Type: session.EventPROpened, Title: "Pull request opened: o/r #1",
 		Message: "Add a feature", PRURL: "http://example/pr/1",
 	})
@@ -99,62 +98,6 @@ func TestDiscordTruncatesLongContent(t *testing.T) {
 	if len([]rune(content)) > discordContentLimit {
 		t.Fatalf("content not truncated: %d runes", len([]rune(content)))
 	}
-}
-
-func TestWhatsAppPayloadAndAuth(t *testing.T) {
-	srv, bodies, headers := captureServer(t)
-	// Point the client at the test server by overriding the base via a custom
-	// API version path is not enough; NewWhatsApp builds graph.facebook.com.
-	// Instead, construct directly and swap the client's transport.
-	w := NewWhatsApp("tok123", "PNID", "15551234567", "")
-	// Redirect graph.facebook.com to the test server, keeping the path.
-	w.client.Transport = rewriteHost{to: srv.URL, rt: http.DefaultTransport}
-
-	w.Notify(context.Background(), session.Event{
-		Type: session.EventReplied, Title: "Replied on o/r #2", Message: "Addressed 1 comment.",
-	})
-
-	if len(*bodies) != 1 {
-		t.Fatalf("whatsapp posted %d times", len(*bodies))
-	}
-	body := (*bodies)[0]
-	if body["messaging_product"] != "whatsapp" || body["to"] != "15551234567" || body["type"] != "text" {
-		t.Fatalf("whatsapp envelope wrong: %v", body)
-	}
-	text, _ := body["text"].(map[string]any)
-	if s, _ := text["body"].(string); !strings.Contains(s, "Replied on o/r #2") {
-		t.Fatalf("whatsapp text wrong: %v", text)
-	}
-	if got := (*headers)[0].Get("Authorization"); got != "Bearer tok123" {
-		t.Fatalf("whatsapp auth header = %q", got)
-	}
-}
-
-func TestWhatsAppDefaultAPIVersion(t *testing.T) {
-	if w := NewWhatsApp("t", "p", "r", ""); w.apiVersion != defaultWhatsAppAPIVer {
-		t.Fatalf("default api version = %q", w.apiVersion)
-	}
-	if w := NewWhatsApp("t", "p", "r", "v20.0"); w.apiVersion != "v20.0" {
-		t.Fatalf("explicit api version = %q", w.apiVersion)
-	}
-}
-
-// rewriteHost sends every request to a fixed base URL (the test server),
-// preserving the original path so we can assert the Graph API path shape.
-type rewriteHost struct {
-	to string
-	rt http.RoundTripper
-}
-
-func (rw rewriteHost) RoundTrip(req *http.Request) (*http.Response, error) {
-	u := req.URL
-	target := rw.to + u.Path
-	r2, err := http.NewRequestWithContext(req.Context(), req.Method, target, req.Body)
-	if err != nil {
-		return nil, err
-	}
-	r2.Header = req.Header
-	return rw.rt.RoundTrip(r2)
 }
 
 func TestWebhookPostsRawEventJSON(t *testing.T) {
@@ -191,5 +134,5 @@ func TestDeliveryFailureIsSwallowed(t *testing.T) {
 		http.Error(w, "boom", 500)
 	}))
 	defer srv.Close()
-	NewDiscord(srv.URL).Notify(context.Background(), session.Event{Type: session.EventError, Title: "x"})
+	NewWebhook(srv.URL).Notify(context.Background(), session.Event{Type: session.EventError, Title: "x"})
 }

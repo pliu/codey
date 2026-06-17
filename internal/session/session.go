@@ -27,6 +27,7 @@ type Session struct {
 	ID                string    `json:"id"`
 	RepoURL           string    `json:"repo_url"`
 	Provider          string    `json:"provider"` // hosting provider name, e.g. "github"
+	Agent             string    `json:"agent"`    // coding agent name, e.g. "claude" or "codex"
 	Owner             string    `json:"owner"`
 	Repo              string    `json:"repo"`
 	NewRepo           bool      `json:"new_repo,omitempty"`
@@ -36,7 +37,7 @@ type Session struct {
 	BaseBranch        string    `json:"base_branch"`
 	Branch            string    `json:"branch"`
 	Workspace         string    `json:"workspace"`
-	ClaudeSessionID   string    `json:"claude_session_id,omitempty"`
+	AgentSessionID    string    `json:"agent_session_id,omitempty"`
 	PRNumber          int       `json:"pr_number,omitempty"`
 	PRURL             string    `json:"pr_url,omitempty"`
 	Status            Status    `json:"status"`

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"codey.pliu.github.com/internal/agent"
 	"codey.pliu.github.com/internal/hosting"
 	"codey.pliu.github.com/internal/manager"
 	"codey.pliu.github.com/internal/session"
@@ -24,8 +25,9 @@ func newTestServer(t *testing.T) (http.Handler, store.Store) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	m := manager.New(st, hosting.NewRegistry(hosting.NewGitHub("dummy")), nil, manager.Config{
-		DataDir: t.TempDir(), ClaudeTimeout: time.Minute, MaxConsecutiveErrors: 3,
+	agents := agent.NewRegistry("claude", agent.ClaudeCode{}, agent.Codex{})
+	m := manager.New(st, hosting.NewRegistry(hosting.NewGitHub("dummy")), agents, nil, manager.Config{
+		DataDir: t.TempDir(), AgentTimeout: time.Minute, MaxConsecutiveErrors: 3,
 	})
 	return New(m, st), st
 }
@@ -101,6 +103,24 @@ func TestDeleteSession(t *testing.T) {
 
 	if w := do(t, h, "DELETE", "/api/sessions/nope", ""); w.Code != http.StatusNotFound {
 		t.Fatalf("delete missing = %d", w.Code)
+	}
+}
+
+func TestListAgents(t *testing.T) {
+	h, _ := newTestServer(t)
+	w := do(t, h, "GET", "/api/agents", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/agents = %d", w.Code)
+	}
+	var resp struct {
+		Agents  []string `json:"agents"`
+		Default string   `json:"default"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Default != "claude" || len(resp.Agents) != 2 {
+		t.Fatalf("agents response = %+v", resp)
 	}
 }
 

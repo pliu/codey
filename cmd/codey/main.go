@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"codey.pliu.github.com/internal/agent"
 	"codey.pliu.github.com/internal/hosting"
 	"codey.pliu.github.com/internal/manager"
 	"codey.pliu.github.com/internal/notify"
@@ -31,7 +32,21 @@ func main() {
 	// further hosting.Provider implementations land.
 	registry := hosting.NewRegistry(hosting.NewGitHub(cfg.GitHubToken))
 
-	mgr := manager.New(st, registry, buildNotifier(), cfg)
+	// Coding agents. Both are always registered; whether the CLI is installed
+	// is discovered when a session runs. DEFAULT_AGENT picks the default for
+	// sessions that don't specify one; CODEX_MODEL optionally overrides Codex's
+	// model.
+	defaultAgent := envOr("DEFAULT_AGENT", "claude")
+	agents := agent.NewRegistry(defaultAgent,
+		agent.ClaudeCode{},
+		agent.Codex{Model: os.Getenv("CODEX_MODEL")},
+	)
+	if _, err := agents.Get(defaultAgent); err != nil {
+		log.Fatalf("DEFAULT_AGENT: %v", err)
+	}
+	log.Printf("agents: %v (default %q)", agents.Names(), agents.Default())
+
+	mgr := manager.New(st, registry, agents, buildNotifier(), cfg)
 
 	if err := mgr.RecoverOnStartup(); err != nil {
 		log.Fatalf("recover sessions: %v", err)
@@ -62,13 +77,9 @@ func buildNotifier() notify.Notifier {
 		chans = append(chans, notify.NewDiscord(url))
 		log.Printf("notifications: Discord enabled")
 	}
-	if tok, pnid, to := os.Getenv("WHATSAPP_ACCESS_TOKEN"), os.Getenv("WHATSAPP_PHONE_NUMBER_ID"), os.Getenv("WHATSAPP_RECIPIENT"); tok != "" && pnid != "" && to != "" {
-		chans = append(chans, notify.NewWhatsApp(tok, pnid, to, os.Getenv("WHATSAPP_API_VERSION")))
-		log.Printf("notifications: WhatsApp enabled")
-	}
 
 	if len(chans) == 0 {
-		log.Printf("notifications: no chat channels configured (set DISCORD_WEBHOOK_URL and/or WHATSAPP_* env vars)")
+		log.Printf("notifications: no chat channels configured (set DISCORD_WEBHOOK_URL)")
 		return notify.Nop{}
 	}
 
@@ -89,7 +100,7 @@ func loadConfig() manager.Config {
 		GitHubToken:          token,
 		DataDir:              envOr("DATA_DIR", "data"),
 		PollInterval:         envDuration("POLL_INTERVAL", time.Minute),
-		ClaudeTimeout:        envDuration("CLAUDE_TIMEOUT", 30*time.Minute),
+		AgentTimeout:         envDuration("AGENT_TIMEOUT", 30*time.Minute),
 		MaxConsecutiveErrors: envInt("MAX_CONSECUTIVE_ERRORS", 5),
 		NotifyAllEvents:      os.Getenv("NOTIFY_ALL_EVENTS") != "",
 	}

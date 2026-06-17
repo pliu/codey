@@ -13,7 +13,7 @@ import (
 const discordContentLimit = 2000
 
 // Discord posts events to a Discord channel via an incoming webhook URL
-// (Server Settings → Integrations → Webhooks → Copy Webhook URL).
+// (Server Settings → Integrations → Webhooks → New Webhook → Copy URL).
 type Discord struct {
 	url    string
 	client *http.Client

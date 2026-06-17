@@ -1,4 +1,4 @@
-// Package notify delivers session events to chat apps (Discord, WhatsApp).
+// Package notify delivers session events to chat apps (Discord).
 // Implementations satisfy Notifier; Multi fans an event out to several, and
 // OnlyNeedsReview filters down to the "ready for review" events.
 package notify

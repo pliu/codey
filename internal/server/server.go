@@ -23,6 +23,7 @@ type createSessionRequest struct {
 	NewRepo    bool   `json:"new_repo,omitempty"`
 	Private    *bool  `json:"private,omitempty"`     // new repos default to private
 	WebhookURL string `json:"webhook_url,omitempty"` // per-session notifications
+	Agent      string `json:"agent,omitempty"`       // coding agent; empty = default
 }
 
 // New builds the HTTP handler.
@@ -46,6 +47,7 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			NewRepo:    req.NewRepo,
 			Private:    private,
 			WebhookURL: req.WebhookURL,
+			Agent:      req.Agent,
 		})
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -82,6 +84,13 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("GET /api/agents", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"agents":  m.AgentNames(),
+			"default": m.DefaultAgentName(),
+		})
 	})
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {

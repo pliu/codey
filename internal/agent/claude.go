@@ -1,5 +1,4 @@
-// Package claude runs headless Claude Code sessions via the claude CLI.
-package claude
+package agent
 
 import (
 	"bytes"
@@ -9,25 +8,29 @@ import (
 	"os/exec"
 )
 
-// Result is the JSON the Claude Code CLI prints with --output-format json.
-type Result struct {
-	Type         string  `json:"type"`
+// ClaudeCode drives the Claude Code CLI (`claude -p`).
+type ClaudeCode struct{}
+
+var _ Agent = ClaudeCode{}
+
+func (ClaudeCode) Name() string { return "claude" }
+
+// claudeResult is the JSON the Claude Code CLI prints with --output-format json.
+type claudeResult struct {
 	Subtype      string  `json:"subtype"`
 	IsError      bool    `json:"is_error"`
 	SessionID    string  `json:"session_id"`
 	Result       string  `json:"result"`
-	NumTurns     int     `json:"num_turns"`
 	TotalCostUSD float64 `json:"total_cost_usd"`
 }
 
-// Run executes one Claude Code turn in workdir. If resumeSessionID is
-// non-empty, the existing session is resumed with full prior context; Claude
-// Code persists sessions on disk itself, so resume works across server
-// restarts. Permission checks are bypassed because this runs unattended.
-func Run(ctx context.Context, workdir, prompt, resumeSessionID string) (*Result, error) {
+// Run executes one Claude Code turn. Claude Code persists sessions on disk
+// itself, so --resume works across server restarts. Permission checks are
+// bypassed because this runs unattended.
+func (ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID string) (*Result, error) {
 	args := []string{"-p", "--output-format", "json", "--dangerously-skip-permissions"}
-	if resumeSessionID != "" {
-		args = append(args, "--resume", resumeSessionID)
+	if resumeID != "" {
+		args = append(args, "--resume", resumeID)
 	}
 	args = append(args, prompt)
 
@@ -41,7 +44,7 @@ func Run(ctx context.Context, workdir, prompt, resumeSessionID string) (*Result,
 		return nil, fmt.Errorf("claude failed: %w: %s", err, truncate(stderr.String(), 2000))
 	}
 
-	var res Result
+	var res claudeResult
 	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
 		return nil, fmt.Errorf("parse claude output: %w: %s", err, truncate(stdout.String(), 2000))
 	}
@@ -51,7 +54,7 @@ func Run(ctx context.Context, workdir, prompt, resumeSessionID string) (*Result,
 	if res.SessionID == "" {
 		return nil, fmt.Errorf("claude output missing session_id")
 	}
-	return &res, nil
+	return &Result{SessionID: res.SessionID, Result: res.Result, CostUSD: res.TotalCostUSD}, nil
 }
 
 func truncate(s string, n int) string {

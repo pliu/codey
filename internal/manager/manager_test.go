@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"codey.pliu.github.com/internal/claude"
+	"codey.pliu.github.com/internal/agent"
 	"codey.pliu.github.com/internal/gitops"
 	"codey.pliu.github.com/internal/hosting"
 	"codey.pliu.github.com/internal/session"
@@ -156,24 +157,42 @@ func newTestManagerN(t *testing.T, fake *fakeProvider) (*Manager, store.Store, *
 	t.Cleanup(func() { st.Close() })
 	cfg := Config{
 		DataDir:              t.TempDir(),
-		ClaudeTimeout:        time.Minute,
+		AgentTimeout:         time.Minute,
 		MaxConsecutiveErrors: 3,
 	}
 	rec := &recordingNotifier{}
-	return New(st, hosting.NewRegistry(fake), rec, cfg), st, rec
+	// Register stub agents so CreateSession validation passes; lifecycle tests
+	// drive behavior via runAgentOverride, the dispatch test via these fns.
+	agents := agent.NewRegistry("claude", &stubAgent{name: "claude"}, &stubAgent{name: "codex"})
+	return New(st, hosting.NewRegistry(fake), agents, rec, cfg), st, rec
 }
 
-// claudeStub returns a runClaude stub that writes the given files into the
-// workspace and reports done with the given result text.
-func claudeStub(result string, files map[string]string) func(context.Context, string, string, string) (*claude.Result, error) {
-	return func(ctx context.Context, workdir, prompt, resume string) (*claude.Result, error) {
+// agentStub returns a runAgentOverride stub that writes the given files into
+// the workspace and reports done with the given result text.
+func agentStub(result string, files map[string]string) func(context.Context, string, string, string) (*agent.Result, error) {
+	return func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
 		for name, content := range files {
 			if err := os.WriteFile(filepath.Join(workdir, name), []byte(content), 0o644); err != nil {
 				return nil, err
 			}
 		}
-		return &claude.Result{SessionID: "cs-1", Result: result, TotalCostUSD: 0.01}, nil
+		return &agent.Result{SessionID: "cs-1", Result: result, CostUSD: 0.01}, nil
 	}
+}
+
+// stubAgent is a fake agent.Agent for exercising real per-session dispatch
+// (when runAgentOverride is not set).
+type stubAgent struct {
+	name string
+	fn   func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error)
+}
+
+func (s *stubAgent) Name() string { return s.name }
+func (s *stubAgent) Run(ctx context.Context, wd, p, r string) (*agent.Result, error) {
+	if s.fn == nil {
+		return nil, fmt.Errorf("stubAgent %q has no behavior set", s.name)
+	}
+	return s.fn(ctx, wd, p, r)
 }
 
 func waitStatus(t *testing.T, st store.Store, id string, want session.Status) session.Session {
@@ -200,7 +219,7 @@ func waitStatus(t *testing.T, st store.Store, id string, want session.Status) se
 // returns the watching session — shared setup for the work-unit tests.
 func startSession(t *testing.T, m *Manager, st store.Store) session.Session {
 	t.Helper()
-	m.runClaude = claudeStub("Implemented the feature.", map[string]string{"feature.txt": "v1\n"})
+	m.runAgentOverride = agentStub("Implemented the feature.", map[string]string{"feature.txt": "v1\n"})
 	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
 	if err != nil {
 		t.Fatal(err)
@@ -219,8 +238,8 @@ func TestInitialTaskOpensPR(t *testing.T) {
 	if s.PRNumber != 1 || s.PRURL != "http://fake/pr/1" {
 		t.Fatalf("PR not recorded: %+v", s)
 	}
-	if s.ClaudeSessionID != "cs-1" {
-		t.Fatalf("claude session id = %q", s.ClaudeSessionID)
+	if s.AgentSessionID != "cs-1" {
+		t.Fatalf("claude session id = %q", s.AgentSessionID)
 	}
 	if s.BaseBranch != "main" {
 		t.Fatalf("base branch = %q", s.BaseBranch)
@@ -247,12 +266,12 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 		{Kind: "comment", Author: "alice", Body: "please rename the file", CreatedAt: commentAt},
 	}
 	var gotPrompt, gotResume string
-	m.runClaude = func(ctx context.Context, workdir, prompt, resume string) (*claude.Result, error) {
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
 		gotPrompt, gotResume = prompt, resume
 		if err := os.WriteFile(filepath.Join(workdir, "feature.txt"), []byte("v2\n"), 0o644); err != nil {
 			return nil, err
 		}
-		return &claude.Result{SessionID: "cs-1", Result: "Renamed as requested."}, nil
+		return &agent.Result{SessionID: "cs-1", Result: "Renamed as requested."}, nil
 	}
 
 	m.PollOnce()
@@ -282,7 +301,7 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 
 	// Same feedback again: now filtered by the cursor, no new work.
 	called := false
-	m.runClaude = func(context.Context, string, string, string) (*claude.Result, error) {
+	m.runAgentOverride = func(context.Context, string, string, string) (*agent.Result, error) {
 		called = true
 		return nil, nil
 	}
@@ -309,9 +328,9 @@ func TestCommentsFilteredByMarkerNotAuthor(t *testing.T) {
 		{Kind: "comment", Author: "alice", Body: "earlier codey reply " + commentMarker, CreatedAt: at.Add(time.Millisecond)},
 	}
 	var gotPrompt string
-	m.runClaude = func(ctx context.Context, workdir, prompt, resume string) (*claude.Result, error) {
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
 		gotPrompt = prompt
-		return &claude.Result{SessionID: "cs-1", Result: "Added a test."}, nil
+		return &agent.Result{SessionID: "cs-1", Result: "Added a test."}, nil
 	}
 
 	m.PollOnce()
@@ -347,10 +366,10 @@ func TestExternalCommitsReviewedNotModified(t *testing.T) {
 		{SHA: aliceSHA, Author: "Alice", Committer: "Alice", Subject: "Add extra file"},
 	}
 	var gotPrompt string
-	m.runClaude = func(ctx context.Context, workdir, prompt, resume string) (*claude.Result, error) {
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
 		gotPrompt = prompt
 		// Review only: no file modifications.
-		return &claude.Result{SessionID: "cs-1", Result: "Looks fine; one suggestion about naming."}, nil
+		return &agent.Result{SessionID: "cs-1", Result: "Looks fine; one suggestion about naming."}, nil
 	}
 
 	m.PollOnce()
@@ -384,7 +403,7 @@ func TestOwnCommitsNotReviewed(t *testing.T) {
 		{SHA: fake.headSHA, Author: gitops.CommitterName, Committer: gitops.CommitterName, Subject: "Address PR feedback"},
 	}
 	called := false
-	m.runClaude = func(context.Context, string, string, string) (*claude.Result, error) {
+	m.runAgentOverride = func(context.Context, string, string, string) (*agent.Result, error) {
 		called = true
 		return nil, nil
 	}
@@ -418,7 +437,7 @@ func TestEmitsLifecycleEvents(t *testing.T) {
 	m, st, rec := newTestManagerN(t, fake)
 
 	// Open PR.
-	m.runClaude = claudeStub("Implemented.", map[string]string{"f.txt": "v1\n"})
+	m.runAgentOverride = agentStub("Implemented.", map[string]string{"f.txt": "v1\n"})
 	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "feature"})
 	if err != nil {
 		t.Fatal(err)
@@ -429,7 +448,7 @@ func TestEmitsLifecycleEvents(t *testing.T) {
 	fake.state = hosting.PROpen
 	fake.headSHA = s.LastHeadSHA
 	fake.feedback = []session.Feedback{{Kind: "comment", Author: "alice", Body: "tweak", CreatedAt: time.Now().UTC().Add(time.Second)}}
-	m.runClaude = claudeStub("Tweaked.", map[string]string{"f.txt": "v2\n"})
+	m.runAgentOverride = agentStub("Tweaked.", map[string]string{"f.txt": "v2\n"})
 	m.PollOnce()
 	s = waitStatus(t, st, s.ID, session.StatusWatching)
 
@@ -474,7 +493,7 @@ func TestPerSessionWebhookReceivesEvents(t *testing.T) {
 
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st := newTestManager(t, fake)
-	m.runClaude = claudeStub("Implemented.", map[string]string{"f.txt": "v1\n"})
+	m.runAgentOverride = agentStub("Implemented.", map[string]string{"f.txt": "v1\n"})
 
 	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "feature", WebhookURL: srv.URL})
 	if err != nil {
@@ -512,6 +531,53 @@ func TestRejectsInvalidWebhookURL(t *testing.T) {
 	}
 }
 
+func TestRejectsUnknownAgent(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, _ := newTestManager(t, fake)
+	if _, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "x", Agent: "nope"}); err == nil {
+		t.Fatal("expected an error for an unknown agent")
+	}
+}
+
+// TestDispatchesToSelectedAgent exercises real per-session agent dispatch (no
+// runAgentOverride): the session's chosen agent is the one that runs.
+func TestDispatchesToSelectedAgent(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake)
+
+	var ran string
+	impl := func(name string) func(context.Context, string, string, string) (*agent.Result, error) {
+		return func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+			ran = name
+			if err := os.WriteFile(filepath.Join(workdir, "f.txt"), []byte("x\n"), 0o644); err != nil {
+				return nil, err
+			}
+			return &agent.Result{SessionID: name + "-1", Result: "done by " + name}, nil
+		}
+	}
+	// Point the registered stubs at instrumented implementations.
+	cl, _ := m.agents.Get("claude")
+	cx, _ := m.agents.Get("codex")
+	cl.(*stubAgent).fn = impl("claude")
+	cx.(*stubAgent).fn = impl("codex")
+
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "feature", Agent: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if s.Agent != "codex" {
+		t.Fatalf("session agent = %q, want codex", s.Agent)
+	}
+	if ran != "codex" {
+		t.Fatalf("ran agent = %q, want codex", ran)
+	}
+	if s.AgentSessionID != "codex-1" {
+		t.Fatalf("agent session id = %q, want codex-1", s.AgentSessionID)
+	}
+}
+
 func TestEmitsErrorEvent(t *testing.T) {
 	// No bare repo and EnsureRepo not applicable: clone of a nonexistent path
 	// fails, driving the session into error.
@@ -532,7 +598,7 @@ func TestEmitsErrorEvent(t *testing.T) {
 // newTestManagerEmitError starts a session whose initial clone fails.
 func newTestManagerEmitError(t *testing.T, fake *fakeProvider) (*Manager, store.Store, *recordingNotifier) {
 	m, st, rec := newTestManagerN(t, fake)
-	m.runClaude = claudeStub("unused", nil)
+	m.runAgentOverride = agentStub("unused", nil)
 	if _, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "x"}); err != nil {
 		t.Fatal(err)
 	}
@@ -545,12 +611,12 @@ func TestNewRepoDesignFlow(t *testing.T) {
 	m, st := newTestManager(t, fake)
 
 	var gotPrompt string
-	m.runClaude = func(ctx context.Context, workdir, prompt, resume string) (*claude.Result, error) {
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
 		gotPrompt = prompt
 		if err := os.WriteFile(filepath.Join(workdir, "DESIGN.md"), []byte("# Design\n"), 0o644); err != nil {
 			return nil, err
 		}
-		return &claude.Result{SessionID: "cs-1", Result: "Proposed design with 3 open questions."}, nil
+		return &agent.Result{SessionID: "cs-1", Result: "Proposed design with 3 open questions."}, nil
 	}
 	s, err := m.CreateSession(CreateParams{
 		RepoURL: "owner/newproj",
@@ -597,7 +663,7 @@ func TestRecoverOnStartupRestartsImplementation(t *testing.T) {
 	if err := st.Put(dead); err != nil {
 		t.Fatal(err)
 	}
-	m.runClaude = claudeStub("Done after restart.", map[string]string{"late.txt": "ok\n"})
+	m.runAgentOverride = agentStub("Done after restart.", map[string]string{"late.txt": "ok\n"})
 
 	if err := m.RecoverOnStartup(); err != nil {
 		t.Fatal(err)

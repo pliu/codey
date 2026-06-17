@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"codey.pliu.github.com/internal/claude"
+	"codey.pliu.github.com/internal/agent"
 	"codey.pliu.github.com/internal/gitops"
 	"codey.pliu.github.com/internal/hosting"
 	"codey.pliu.github.com/internal/notify"
@@ -36,7 +36,7 @@ type Config struct {
 	GitHubToken          string
 	DataDir              string
 	PollInterval         time.Duration
-	ClaudeTimeout        time.Duration
+	AgentTimeout         time.Duration
 	MaxConsecutiveErrors int
 	NotifyAllEvents      bool // deliver all events, not just "needs review"
 }
@@ -44,25 +44,44 @@ type Config struct {
 type Manager struct {
 	store    store.Store
 	registry *hosting.Registry
+	agents   *agent.Registry
 	notifier notify.Notifier
 	cfg      Config
 	polling  atomic.Bool
-	// runClaude executes one Claude Code turn; a field so tests can stub it.
-	runClaude func(ctx context.Context, workdir, prompt, resumeSessionID string) (*claude.Result, error)
+	// runAgentOverride, when non-nil, replaces real agent dispatch — a test
+	// seam so tests can stub the coding agent without spawning a CLI.
+	runAgentOverride func(ctx context.Context, workdir, prompt, resumeID string) (*agent.Result, error)
 }
 
-func New(st store.Store, registry *hosting.Registry, notifier notify.Notifier, cfg Config) *Manager {
+func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, notifier notify.Notifier, cfg Config) *Manager {
 	if notifier == nil {
 		notifier = notify.Nop{}
 	}
 	return &Manager{
-		store:     st,
-		registry:  registry,
-		notifier:  notifier,
-		cfg:       cfg,
-		runClaude: claude.Run,
+		store:    st,
+		registry: registry,
+		agents:   agents,
+		notifier: notifier,
+		cfg:      cfg,
 	}
 }
+
+// runAgent runs one turn of the session's coding agent (or the test override).
+func (m *Manager) runAgent(ctx context.Context, s session.Session, workdir, prompt, resumeID string) (*agent.Result, error) {
+	if m.runAgentOverride != nil {
+		return m.runAgentOverride(ctx, workdir, prompt, resumeID)
+	}
+	ag, err := m.agents.Get(s.Agent)
+	if err != nil {
+		return nil, err
+	}
+	return ag.Run(ctx, workdir, prompt, resumeID)
+}
+
+// AgentNames returns the configured agent names. DefaultAgentName returns the
+// default. Both back the GET /api/agents endpoint.
+func (m *Manager) AgentNames() []string     { return m.agents.Names() }
+func (m *Manager) DefaultAgentName() string { return m.agents.Default() }
 
 // emit delivers an event to the global notifier and, if the session has its
 // own webhook, to that too. The same "needs review only" policy (unless
@@ -100,6 +119,7 @@ type CreateParams struct {
 	NewRepo    bool   // create the repository (locally and on GitHub) first
 	Private    bool   // visibility when NewRepo is set
 	WebhookURL string // optional: deliver this session's events here too
+	Agent      string // coding agent name; empty uses the default
 }
 
 func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
@@ -113,6 +133,10 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 	if p.WebhookURL != "" && !notify.ValidWebhookURL(p.WebhookURL) {
 		return session.Session{}, errors.New("webhook_url must be an http(s) URL")
 	}
+	ag, err := m.agents.Get(p.Agent)
+	if err != nil {
+		return session.Session{}, err
+	}
 	baseBranch := p.BaseBranch
 	if p.NewRepo && baseBranch == "" {
 		baseBranch = "main"
@@ -123,6 +147,7 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 		ID:            id,
 		RepoURL:       p.RepoURL,
 		Provider:      prov.Name(),
+		Agent:         ag.Name(),
 		Owner:         owner,
 		Repo:          repo,
 		NewRepo:       p.NewRepo,
@@ -241,16 +266,16 @@ func (m *Manager) runInitialTask(id string) {
 	if s.NewRepo {
 		prompt = designPrompt(s.Prompt, s.Owner+"/"+s.Repo, s.Branch)
 	}
-	cctx, cancel := context.WithTimeout(ctx, m.cfg.ClaudeTimeout)
+	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
-	res, err := m.runClaude(cctx, s.Workspace, prompt, "")
+	res, err := m.runAgent(cctx, s, s.Workspace, prompt, "")
 	if err != nil {
 		fail(err)
 		return
 	}
 	_ = m.store.Update(id, func(x *session.Session) {
-		x.ClaudeSessionID = res.SessionID
-		x.TotalCostUSD += res.TotalCostUSD
+		x.AgentSessionID = res.SessionID
+		x.TotalCostUSD += res.CostUSD
 	})
 
 	title := titleFromPrompt(s.Prompt)
@@ -458,16 +483,16 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		return err
 	}
 
-	cctx, cancel := context.WithTimeout(ctx, m.cfg.ClaudeTimeout)
+	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
-	res, err := m.runClaude(cctx, s.Workspace, workPrompt(feedback, newCommits, s.LastHeadSHA, headSHA), s.ClaudeSessionID)
+	res, err := m.runAgent(cctx, s, s.Workspace, workPrompt(feedback, newCommits, s.LastHeadSHA, headSHA), s.AgentSessionID)
 	if err != nil {
 		revert()
 		return err
 	}
 	_ = m.store.Update(s.ID, func(x *session.Session) {
-		x.ClaudeSessionID = res.SessionID
-		x.TotalCostUSD += res.TotalCostUSD
+		x.AgentSessionID = res.SessionID
+		x.TotalCostUSD += res.CostUSD
 	})
 
 	changed, err := gitops.HasChanges(s.Workspace)

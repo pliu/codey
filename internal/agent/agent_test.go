@@ -1,0 +1,118 @@
+package agent
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// stubBin puts a fake executable named `name` on PATH that runs `script`.
+func stubBin(t *testing.T, name, script string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestRegistry(t *testing.T) {
+	r := NewRegistry("claude", ClaudeCode{}, Codex{})
+	if got := r.Default(); got != "claude" {
+		t.Fatalf("default = %q", got)
+	}
+	if names := r.Names(); len(names) != 2 || names[0] != "claude" || names[1] != "codex" {
+		t.Fatalf("names = %v (want sorted [claude codex])", names)
+	}
+	if a, err := r.Get(""); err != nil || a.Name() != "claude" {
+		t.Fatalf("Get(\"\") = %v, %v (want default claude)", a, err)
+	}
+	if a, err := r.Get("codex"); err != nil || a.Name() != "codex" {
+		t.Fatalf("Get(codex) = %v, %v", a, err)
+	}
+	if _, err := r.Get("nope"); err == nil {
+		t.Fatal("Get(nope) should error")
+	}
+}
+
+func TestClaudeRun(t *testing.T) {
+	stubBin(t, "claude", `printf '{"type":"result","subtype":"success","session_id":"sess-1","result":"args: %s","total_cost_usd":0.25}' "$*"`)
+	res, err := ClaudeCode{}.Run(context.Background(), t.TempDir(), "do it", "prev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SessionID != "sess-1" || res.CostUSD != 0.25 {
+		t.Fatalf("result = %+v", res)
+	}
+	for _, want := range []string{"-p", "--output-format json", "--resume prev", "do it"} {
+		if !strings.Contains(res.Result, want) {
+			t.Errorf("claude args missing %q: %s", want, res.Result)
+		}
+	}
+}
+
+func TestCodexRunParsesJSONL(t *testing.T) {
+	// Emit a representative JSONL stream and echo args into an agent_message.
+	stubBin(t, "codex", `
+printf '{"type":"thread.started","thread_id":"th-42"}\n'
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"args: %s"}}\n' "$*"
+printf '{"type":"turn.completed"}\n'`)
+	res, err := Codex{}.Run(context.Background(), t.TempDir(), "build it", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SessionID != "th-42" {
+		t.Fatalf("session id = %q, want th-42", res.SessionID)
+	}
+	for _, want := range []string{"exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "build it"} {
+		if !strings.Contains(res.Result, want) {
+			t.Errorf("codex args missing %q: %s", want, res.Result)
+		}
+	}
+}
+
+func TestCodexResumeUsesResumeSubcommandAndKeepsID(t *testing.T) {
+	stubBin(t, "codex", `
+printf '{"type":"thread.started","thread_id":"ignored-new-id"}\n'
+printf '{"type":"agent_message","text":"args: %s"}\n' "$*"`)
+	res, err := Codex{Model: "o4-mini"}.Run(context.Background(), t.TempDir(), "fix it", "th-99")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Resuming keeps the original id, not whatever the stream reports.
+	if res.SessionID != "th-99" {
+		t.Fatalf("session id = %q, want th-99 (resume id preserved)", res.SessionID)
+	}
+	for _, want := range []string{"exec resume th-99", "--model o4-mini", "fix it"} {
+		if !strings.Contains(res.Result, want) {
+			t.Errorf("codex resume args missing %q: %s", want, res.Result)
+		}
+	}
+}
+
+func TestCodexReportsError(t *testing.T) {
+	stubBin(t, "codex", `printf '{"type":"error","message":"boom"}\n'`)
+	if _, err := (Codex{}).Run(context.Background(), t.TempDir(), "x", ""); err == nil {
+		t.Fatal("codex error event should surface as an error")
+	} else if !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error should include the message: %v", err)
+	}
+}
+
+func TestCodexMissingThreadID(t *testing.T) {
+	stubBin(t, "codex", `printf '{"type":"agent_message","text":"hi"}\n'`)
+	if _, err := (Codex{}).Run(context.Background(), t.TempDir(), "x", ""); err == nil {
+		t.Fatal("missing thread id should error")
+	}
+}
+
+func TestCodexNonZeroExit(t *testing.T) {
+	stubBin(t, "codex", `echo "fatal: nope" >&2; exit 1`)
+	if _, err := (Codex{}).Run(context.Background(), t.TempDir(), "x", ""); err == nil {
+		t.Fatal("non-zero exit should error")
+	} else if !strings.Contains(err.Error(), "nope") {
+		t.Fatalf("error should include stderr: %v", err)
+	}
+}
