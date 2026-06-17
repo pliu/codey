@@ -40,12 +40,12 @@ func TestInitialTaskRetriesAfterLimit(t *testing.T) {
 	// Wait for the limit to register as a pause on the claude agent.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, paused := m.gate.pausedUntil("claude"); paused {
+		if _, paused := m.gateFor("claude").paused(); paused {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if _, paused := m.gate.pausedUntil("claude"); !paused {
+	if _, paused := m.gateFor("claude").paused(); !paused {
 		t.Fatal("claude should be paused after the limit")
 	}
 	// The session must still be pending (not failed) and have no PR yet.
@@ -86,7 +86,7 @@ func TestPausedAgentSkipsPolling(t *testing.T) {
 	}
 
 	// Pause the agent; the comment must be ignored while paused.
-	m.gate.pause("claude", time.Now().Add(80*time.Millisecond))
+	m.gateFor("claude").pause(time.Now().Add(80 * time.Millisecond))
 	called := false
 	m.runAgentOverride = func(context.Context, string, string, string) (*agent.Result, error) {
 		called = true

@@ -70,7 +70,7 @@ Configuration (env vars):
 | `CODEX_MODEL` | *(codex default)* | Optional model override for Codex |
 | `ISSUE_LABEL` | `codey` | Label that makes codey pick up an issue (empty disables issue watching) |
 | `MAX_CONSECUTIVE_ERRORS` | `5` | Poll failures before a session is marked `error` |
-| `MAX_CONCURRENCY` | `2` | Max sessions running a coding agent at once (`0` = unlimited) |
+| `MAX_CONCURRENCY` | `1` | Max sessions per agent running at once (`0` = unlimited) |
 | `LIMIT_COOLDOWN` | `1h` | How long to pause an agent after a usage limit when no reset time is reported |
 | `DISCORD_WEBHOOK_URL` | *(none)* | Discord channel incoming-webhook URL for notifications |
 | `NOTIFY_ALL_EVENTS` | *(unset)* | If set, deliver all events, not just "needs review" |
@@ -159,8 +159,8 @@ Sessions are persisted through a `store.Store` interface; the concrete implement
 
 Coding agents share a provider token/usage budget, so two things are guarded:
 
-- **Usage limits.** When an agent (Claude Code, Codex) fails because it hit a usage/rate/token limit — as opposed to a genuine error — codey recognizes it and *pauses every session on that agent* instead of marking them failed. The pause lasts until the limit is expected to refresh: the reset time the agent reports when it has one (Claude Code prints a trailing reset timestamp), otherwise `LIMIT_COOLDOWN`. While an agent is paused, its watched sessions aren't polled and its pending initial tasks aren't started; once the pause lifts they retry automatically (cursors only advance on success, so the same work is rediscovered). Limit hits don't count toward `MAX_CONSECUTIVE_ERRORS`.
-- **Concurrency.** `MAX_CONCURRENCY` caps how many sessions run a coding agent at once, so a shared budget isn't split across more sessions than can complete (which would make them all fail). Work that can't get a slot waits and is picked up on a later poll. Set it to `0` for no limit.
+- **Usage limits.** When an agent (Claude Code, Codex) fails because it hit a usage/rate/token limit — as opposed to a genuine error — codey recognizes it and *pauses every session on that agent* instead of marking them failed. The pause lasts until the limit is expected to refresh: the reset time the agent reports when it has one (Claude Code prints a reset time, e.g. `resets 7:30pm (America/New_York)`, which is parsed to the next occurrence of that time), otherwise `LIMIT_COOLDOWN`. While an agent is paused, its watched sessions aren't polled and its pending initial tasks aren't started; once the pause lifts they retry automatically (cursors only advance on success, so the same work is rediscovered). Limit hits don't count toward `MAX_CONSECUTIVE_ERRORS`.
+- **Concurrency.** `MAX_CONCURRENCY` caps how many sessions run *per agent* at once, so a single agent's shared token budget isn't split across more sessions than can complete (which would make them all fail). Each agent has its own cap and its own pause, since their budgets are independent. Work that can't get a slot waits and is picked up on a later poll. Set it to `0` for no limit.
 
 A new agent gets this for free by returning `*agent.LimitError` from `Run` when it detects a limit (see `internal/agent/limit.go`); the manager handles the pause/retry centrally.
 

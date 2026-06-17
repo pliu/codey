@@ -41,6 +41,29 @@ func TestLimitErrorParsesResetTime(t *testing.T) {
 	}
 }
 
+func TestLimitErrorParsesClockResetTime(t *testing.T) {
+	// Claude Code's actual notice format, with a wall-clock reset time + zone.
+	le := limitErrorFor("claude", "You've hit your session limit · resets 7:30pm (America/New_York)")
+	if le == nil {
+		t.Fatal("expected a limit error for the session-limit notice")
+	}
+	if le.RetryAt.IsZero() {
+		t.Fatal("expected a reset time parsed from the wall-clock notice")
+	}
+	// The reset must land at 19:30 New York time, in the future.
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("tz database unavailable: %v", err)
+	}
+	got := le.RetryAt.In(ny)
+	if got.Hour() != 19 || got.Minute() != 30 {
+		t.Fatalf("reset = %v, want 19:30 America/New_York", got)
+	}
+	if !le.RetryAt.After(time.Now()) {
+		t.Fatalf("reset %v should be in the future", le.RetryAt)
+	}
+}
+
 func TestClaudeReturnsLimitError(t *testing.T) {
 	// A non-zero exit whose output names a usage limit surfaces as *LimitError.
 	stubBin(t, "claude", `echo "Claude AI usage limit reached|1700000000" >&2; exit 1`)

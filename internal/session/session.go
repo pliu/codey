@@ -52,6 +52,15 @@ type Session struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
+// AgentName returns the coding agent the session runs on, falling back to
+// defaultAgent for sessions stored before the agent field existed.
+func (s Session) AgentName(defaultAgent string) string {
+	if s.Agent != "" {
+		return s.Agent
+	}
+	return defaultAgent
+}
+
 // EventType classifies a notification about a session's progress.
 type EventType string
 
