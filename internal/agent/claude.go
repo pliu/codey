@@ -41,6 +41,9 @@ func (ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID string) (*R
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		if le := limitErrorFor("claude", stderr.String()+"\n"+stdout.String()); le != nil {
+			return nil, le
+		}
 		return nil, fmt.Errorf("claude failed: %w: %s", err, truncate(stderr.String(), 2000))
 	}
 
@@ -49,6 +52,9 @@ func (ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID string) (*R
 		return nil, fmt.Errorf("parse claude output: %w: %s", err, truncate(stdout.String(), 2000))
 	}
 	if res.IsError || (res.Subtype != "" && res.Subtype != "success") {
+		if le := limitErrorFor("claude", res.Result+" "+res.Subtype); le != nil {
+			return nil, le
+		}
 		return nil, fmt.Errorf("claude run ended with %q: %s", res.Subtype, truncate(res.Result, 2000))
 	}
 	if res.SessionID == "" {

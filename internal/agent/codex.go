@@ -66,9 +66,15 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID string) (*Resu
 		if detail == "" {
 			detail = truncate(stderr.String(), 2000)
 		}
+		if le := limitErrorFor("codex", codexErr+"\n"+stderr.String()); le != nil {
+			return nil, le
+		}
 		return nil, fmt.Errorf("codex failed: %w: %s", runErr, detail)
 	}
 	if codexErr != "" {
+		if le := limitErrorFor("codex", codexErr); le != nil {
+			return nil, le
+		}
 		return nil, fmt.Errorf("codex run reported an error: %s", truncate(codexErr, 2000))
 	}
 	if sessionID == "" {
