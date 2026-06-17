@@ -45,8 +45,27 @@ type Provider interface {
 	// CompareCommits returns the commits reachable from head but not from
 	// base, oldest first.
 	CompareCommits(ctx context.Context, owner, repo, base, head string) ([]session.Commit, error)
+	// PostComment posts a comment on an issue or PR (same endpoint).
 	PostComment(ctx context.Context, owner, repo string, number int, body string) error
+
+	// SearchOpenIssuesByLabel returns open issues (not PRs) carrying the given
+	// label across repositories the authenticated account owns or belongs to.
+	SearchOpenIssuesByLabel(ctx context.Context, label string) ([]session.Issue, error)
+	// IssueState returns "open" or "closed" for an issue.
+	IssueState(ctx context.Context, owner, repo string, number int) (string, error)
+	// ListIssueCommentsSince returns issue comments created strictly after
+	// since, oldest first.
+	ListIssueCommentsSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Feedback, error)
+	// RemoveLabel removes a label from an issue. Removing a label that isn't
+	// present is not an error.
+	RemoveLabel(ctx context.Context, owner, repo string, number int, label string) error
 }
+
+// Issue state values returned by IssueState.
+const (
+	IssueOpen   = "open"
+	IssueClosed = "closed"
+)
 
 // Registry resolves repo URLs and provider names to configured providers.
 type Registry struct {
@@ -68,6 +87,9 @@ func (r *Registry) Resolve(repoURL string) (Provider, string, string, error) {
 	}
 	return nil, "", "", fmt.Errorf("no configured hosting provider recognizes %q", repoURL)
 }
+
+// All returns every configured provider (used to scan for labeled issues).
+func (r *Registry) All() []Provider { return r.providers }
 
 // Get returns the provider with the given name (as persisted on a session).
 func (r *Registry) Get(name string) (Provider, error) {

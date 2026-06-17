@@ -40,6 +40,8 @@ type Session struct {
 	AgentSessionID    string    `json:"agent_session_id,omitempty"`
 	PRNumber          int       `json:"pr_number,omitempty"`
 	PRURL             string    `json:"pr_url,omitempty"`
+	IssueNumber       int       `json:"issue_number,omitempty"` // issue that triggered the session (0 = prompt-driven)
+	IssueURL          string    `json:"issue_url,omitempty"`
 	Status            Status    `json:"status"`
 	LastCheckedAt     time.Time `json:"last_checked_at"`
 	LastHeadSHA       string    `json:"last_head_sha,omitempty"`
@@ -84,6 +86,16 @@ type Event struct {
 	Message   string    `json:"message"`
 	PRURL     string    `json:"pr_url,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// Issue is a GitHub issue codey has been asked to act on (via a label).
+type Issue struct {
+	Owner   string
+	Repo    string
+	Number  int
+	Title   string
+	Body    string
+	HTMLURL string
 }
 
 // Commit is a commit pushed to the PR branch by someone other than codey,

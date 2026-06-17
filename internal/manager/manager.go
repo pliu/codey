@@ -38,7 +38,8 @@ type Config struct {
 	PollInterval         time.Duration
 	AgentTimeout         time.Duration
 	MaxConsecutiveErrors int
-	NotifyAllEvents      bool // deliver all events, not just "needs review"
+	NotifyAllEvents      bool   // deliver all events, not just "needs review"
+	IssueLabel           string // watch issues with this label ("" disables)
 }
 
 type Manager struct {
@@ -197,6 +198,17 @@ func (m *Manager) runInitialTask(id string) {
 		fail(err)
 		return
 	}
+
+	// Issue-driven sessions assess the issue first (clarify or implement);
+	// they have their own turn handler.
+	if s.IssueNumber != 0 {
+		log.Printf("session %s: picking up issue %s/%s#%d", id, s.Owner, s.Repo, s.IssueNumber)
+		if err := m.handleIssueTurn(ctx, prov, s, issuePrompt(s), nil); err != nil {
+			fail(err)
+		}
+		return
+	}
+
 	log.Printf("session %s: implementing %q in %s/%s", id, truncate(s.Prompt, 80), s.Owner, s.Repo)
 
 	// Fresh workspace (also makes restart recovery idempotent).
@@ -339,6 +351,208 @@ func (m *Manager) runInitialTask(id string) {
 	log.Printf("session %s: opened PR #%d %s", id, num, url)
 }
 
+// createIssueSession starts an issue-driven session for a labeled issue.
+func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (session.Session, error) {
+	ag, err := m.agents.Get("") // default agent
+	if err != nil {
+		return session.Session{}, err
+	}
+	id := newID()
+	now := time.Now().UTC()
+	body := iss.Title
+	if iss.Body != "" {
+		body += "\n\n" + iss.Body
+	}
+	s := session.Session{
+		ID:            id,
+		RepoURL:       iss.Owner + "/" + iss.Repo,
+		Provider:      prov.Name(),
+		Agent:         ag.Name(),
+		Owner:         iss.Owner,
+		Repo:          iss.Repo,
+		Prompt:        body,
+		IssueNumber:   iss.Number,
+		IssueURL:      iss.HTMLURL,
+		Branch:        "codey/" + id,
+		Workspace:     filepath.Join(m.cfg.DataDir, "workspaces", id),
+		Status:        session.StatusWorking,
+		LastCheckedAt: now,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := m.store.Put(s); err != nil {
+		return session.Session{}, err
+	}
+	log.Printf("session %s: created for issue %s/%s#%d", id, iss.Owner, iss.Repo, iss.Number)
+	go m.runInitialTask(id)
+	return s, nil
+}
+
+// handleIssueTurn runs one agent turn for an issue-driven session: clone,
+// resume the agent, then either post clarifying questions on the issue (no
+// code changes) or open a PR that closes the issue (code changes). handled is
+// the issue comments this turn is responding to (nil on the initial pickup),
+// used to advance the comment cursor.
+func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s session.Session, prompt string, handled []session.Feedback) error {
+	if err := os.RemoveAll(s.Workspace); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(s.Workspace), 0o755); err != nil {
+		return err
+	}
+	if err := gitops.Clone(prov.CloneURL(s.Owner, s.Repo), s.Workspace, s.BaseBranch); err != nil {
+		return err
+	}
+	if s.BaseBranch == "" {
+		base, err := gitops.CurrentBranch(s.Workspace)
+		if err != nil {
+			return err
+		}
+		s.BaseBranch = base
+		_ = m.store.Update(s.ID, func(x *session.Session) { x.BaseBranch = base })
+	}
+	if err := gitops.CreateBranch(s.Workspace, s.Branch); err != nil {
+		return err
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
+	defer cancel()
+	res, err := m.runAgent(cctx, s, s.Workspace, prompt, s.AgentSessionID)
+	if err != nil {
+		return err
+	}
+	_ = m.store.Update(s.ID, func(x *session.Session) {
+		x.AgentSessionID = res.SessionID
+		x.TotalCostUSD += res.CostUSD
+	})
+
+	changed, err := gitops.HasChanges(s.Workspace)
+	if err != nil {
+		return err
+	}
+	if changed {
+		if err := gitops.CommitAll(s.Workspace, titleFromPrompt(s.Prompt)); err != nil {
+			return err
+		}
+	}
+	ahead, err := gitops.AheadCount(s.Workspace, "origin/"+s.BaseBranch)
+	if err != nil {
+		return err
+	}
+
+	// No changes → the agent is asking for clarification. Post its message on
+	// the issue and keep watching the issue for answers.
+	if ahead == 0 {
+		if err := prov.PostComment(ctx, s.Owner, s.Repo, s.IssueNumber, res.Result+"\n\n"+commentMarker); err != nil {
+			return err
+		}
+		cursor := time.Now().UTC()
+		if len(handled) > 0 {
+			cursor = handled[len(handled)-1].CreatedAt.Add(time.Second)
+		}
+		_ = m.store.Update(s.ID, func(x *session.Session) {
+			x.Status = session.StatusWatching
+			x.LastCheckedAt = cursor
+		})
+		m.releaseWorkspace(s)
+		m.emit(ctx, s, session.EventReplied,
+			fmt.Sprintf("Clarification needed on %s/%s#%d", s.Owner, s.Repo, s.IssueNumber),
+			"codey asked clarifying questions on the issue.")
+		log.Printf("session %s: asked clarifying questions on issue #%d", s.ID, s.IssueNumber)
+		return nil
+	}
+
+	// Changes → open a PR that auto-closes the issue.
+	if err := m.push(prov, s); err != nil {
+		return err
+	}
+	pushedSHA, err := gitops.HeadSHA(s.Workspace)
+	if err != nil {
+		return err
+	}
+	body := fmt.Sprintf("%s\n\nCloses #%d\n\n%s\n_Opened by codey session `%s` for issue #%d._",
+		res.Result, s.IssueNumber, commentMarker, s.ID, s.IssueNumber)
+	num, url, err := prov.CreatePR(ctx, s.Owner, s.Repo, titleFromPrompt(s.Prompt), body, s.Branch, s.BaseBranch)
+	if err != nil {
+		return err
+	}
+	_ = m.store.Update(s.ID, func(x *session.Session) {
+		x.PRNumber = num
+		x.PRURL = url
+		x.Status = session.StatusWatching
+		x.LastHeadSHA = pushedSHA
+		x.LastCheckedAt = time.Now().UTC()
+	})
+	m.releaseWorkspace(s)
+	s.PRURL = url
+	s.PRNumber = num
+	m.emit(ctx, s, session.EventPROpened,
+		fmt.Sprintf("Pull request opened for issue #%d: %s/%s #%d", s.IssueNumber, s.Owner, s.Repo, num),
+		titleFromPrompt(s.Prompt))
+	log.Printf("session %s: opened PR #%d for issue #%d", s.ID, num, s.IssueNumber)
+	return nil
+}
+
+// releaseIssue is called when an issue-driven session's PR is closed without
+// merging: it explains on the issue and removes the trigger label so the issue
+// no longer shows up as codey's to act on. Best-effort — failures are logged,
+// not retried, so they don't block the session from closing.
+func (m *Manager) releaseIssue(ctx context.Context, prov hosting.Provider, s session.Session) {
+	msg := fmt.Sprintf("codey's pull request (#%d) was closed without merging, so I've removed the `%s` label and won't take further action on this issue.\n\n%s",
+		s.PRNumber, m.cfg.IssueLabel, commentMarker)
+	if err := prov.PostComment(ctx, s.Owner, s.Repo, s.IssueNumber, msg); err != nil {
+		log.Printf("session %s: post issue release comment: %v", s.ID, err)
+	}
+	if m.cfg.IssueLabel != "" {
+		if err := prov.RemoveLabel(ctx, s.Owner, s.Repo, s.IssueNumber, m.cfg.IssueLabel); err != nil {
+			log.Printf("session %s: remove label %q from issue #%d: %v", s.ID, m.cfg.IssueLabel, s.IssueNumber, err)
+		}
+	}
+}
+
+// checkIssue runs for an issue-driven session that hasn't opened a PR yet: it
+// watches the issue for closure and for new answers to codey's questions.
+func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
+	prov, err := m.provider(s)
+	if err != nil {
+		return err
+	}
+	state, err := prov.IssueState(ctx, s.Owner, s.Repo, s.IssueNumber)
+	if err != nil {
+		return err
+	}
+	if state == hosting.IssueClosed {
+		log.Printf("session %s: issue #%d closed without a PR, session done", s.ID, s.IssueNumber)
+		m.finish(s, session.StatusClosed)
+		return nil
+	}
+
+	all, err := prov.ListIssueCommentsSince(ctx, s.Owner, s.Repo, s.IssueNumber, s.LastCheckedAt)
+	if err != nil {
+		return err
+	}
+	var answers []session.Feedback
+	for _, f := range all {
+		if strings.Contains(f.Body, commentMarker) {
+			continue
+		}
+		answers = append(answers, f)
+	}
+	if len(answers) == 0 {
+		return nil
+	}
+	log.Printf("session %s: %d new answer(s) on issue #%d", s.ID, len(answers), s.IssueNumber)
+	_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWorking })
+	if err := m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers); err != nil {
+		// Leave the comment cursor unadvanced and return to watching so the
+		// next tick retries the same answers.
+		m.releaseWorkspace(s)
+		_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
+		return err
+	}
+	return nil
+}
+
 // push refreshes the remote URL (in case the provider token rotated) and pushes.
 func (m *Manager) push(prov hosting.Provider, s session.Session) error {
 	if err := gitops.SetRemote(s.Workspace, prov.CloneURL(s.Owner, s.Repo)); err != nil {
@@ -365,35 +579,99 @@ func (m *Manager) PollOnce() {
 	defer m.polling.Store(false)
 
 	ctx := context.Background()
+
+	// Discover newly-labeled issues and spin up sessions for them.
+	m.pollIssues(ctx)
+
 	sessions, err := m.store.List()
 	if err != nil {
 		log.Printf("poll: list sessions: %v", err)
 		return
 	}
 	for _, s := range sessions {
-		if s.Status != session.StatusWatching || s.PRNumber == 0 {
+		if s.Status != session.StatusWatching {
 			continue
 		}
-		if err := m.checkSession(ctx, s); err != nil {
-			log.Printf("session %s: poll error: %v", s.ID, err)
+		// A session watches its PR once one exists; before that, an
+		// issue-driven session watches the issue for answers.
+		var checkErr error
+		switch {
+		case s.PRNumber != 0:
+			checkErr = m.checkSession(ctx, s)
+		case s.IssueNumber != 0:
+			checkErr = m.checkIssue(ctx, s)
+		default:
+			continue
+		}
+		if checkErr != nil {
+			log.Printf("session %s: poll error: %v", s.ID, checkErr)
 			gaveUp := false
 			_ = m.store.Update(s.ID, func(x *session.Session) {
 				x.ConsecutiveErrors++
 				if x.ConsecutiveErrors >= m.cfg.MaxConsecutiveErrors {
 					x.Status = session.StatusError
-					x.Error = gitops.RedactToken(err.Error())
+					x.Error = gitops.RedactToken(checkErr.Error())
 					gaveUp = true
 				}
 			})
 			if gaveUp {
 				m.emit(ctx, s, session.EventError,
-					fmt.Sprintf("Session failed: %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
-					gitops.RedactToken(err.Error()))
+					fmt.Sprintf("Session failed: %s/%s", s.Owner, s.Repo),
+					gitops.RedactToken(checkErr.Error()))
 			}
 		} else {
 			_ = m.store.Update(s.ID, func(x *session.Session) { x.ConsecutiveErrors = 0 })
 		}
 	}
+}
+
+// pollIssues scans every provider for open issues carrying the configured
+// label and starts an issue-driven session for any that don't have one yet.
+func (m *Manager) pollIssues(ctx context.Context) {
+	if m.cfg.IssueLabel == "" {
+		return
+	}
+	sessions, err := m.store.List()
+	if err != nil {
+		log.Printf("issue poll: list sessions: %v", err)
+		return
+	}
+	byIssue := map[string]session.Session{}
+	for _, s := range sessions {
+		if s.IssueNumber != 0 {
+			byIssue[issueKey(s.Provider, s.Owner, s.Repo, s.IssueNumber)] = s
+		}
+	}
+	for _, prov := range m.registry.All() {
+		issues, err := prov.SearchOpenIssuesByLabel(ctx, m.cfg.IssueLabel)
+		if err != nil {
+			log.Printf("issue search (%s): %v", prov.Name(), err)
+			continue
+		}
+		for _, iss := range issues {
+			key := issueKey(prov.Name(), iss.Owner, iss.Repo, iss.Number)
+			if existing, ok := byIssue[key]; ok {
+				// One session per issue — never create a second. If that
+				// session has finished but the issue still carries the label,
+				// the earlier label cleanup didn't take; strip it now
+				// (idempotent, so retrying every tick until it sticks is safe).
+				if existing.Status == session.StatusClosed || existing.Status == session.StatusMerged {
+					if err := prov.RemoveLabel(ctx, iss.Owner, iss.Repo, iss.Number, m.cfg.IssueLabel); err != nil {
+						log.Printf("remove stale label from %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
+					}
+				}
+				continue
+			}
+			byIssue[key] = session.Session{IssueNumber: iss.Number} // mark seen within this tick
+			if _, err := m.createIssueSession(prov, iss); err != nil {
+				log.Printf("create issue session for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
+			}
+		}
+	}
+}
+
+func issueKey(provider, owner, repo string, number int) string {
+	return fmt.Sprintf("%s:%s/%s#%d", provider, owner, repo, number)
 }
 
 func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
@@ -412,6 +690,9 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		return nil
 	case hosting.PRClosed:
 		log.Printf("session %s: PR #%d closed without merge, session done", s.ID, s.PRNumber)
+		if s.IssueNumber != 0 {
+			m.releaseIssue(ctx, prov, s)
+		}
 		m.finish(s, session.StatusClosed)
 		return nil
 	}
@@ -599,15 +880,23 @@ func (m *Manager) RecoverOnStartup() error {
 		if s.Status != session.StatusWorking {
 			continue
 		}
-		if s.PRNumber == 0 {
-			log.Printf("session %s: restarting interrupted implementation", s.ID)
-			go m.runInitialTask(s.ID)
-		} else {
-			// Cursors only advance on success, so the poller re-discovers the
-			// interrupted activity; the CompareCommits committer guard keeps
-			// an already-pushed result from being re-reviewed as external.
+		switch {
+		case s.PRNumber != 0:
+			// Mid work-unit on a PR. Cursors only advance on success, so the
+			// poller re-discovers the activity; the CompareCommits committer
+			// guard keeps an already-pushed result from being re-reviewed.
 			log.Printf("session %s: work unit was interrupted; poller will retry", s.ID)
 			_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
+		case s.IssueNumber != 0 && s.AgentSessionID != "":
+			// Issue session that already ran at least one turn (mid-resume).
+			// Revert to watching; checkIssue retries the unprocessed answers.
+			log.Printf("session %s: issue turn was interrupted; poller will retry", s.ID)
+			_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
+		default:
+			// Never produced output yet (prompt-driven implementation, or an
+			// issue not yet assessed): restart from scratch.
+			log.Printf("session %s: restarting interrupted initial task", s.ID)
+			go m.runInitialTask(s.ID)
 		}
 	}
 	return nil
@@ -680,6 +969,37 @@ Instructions:
 - The design will be reviewed via pull request; clarifying questions will be answered in PR comments, and implementation follows once the design is agreed.
 %s
 - Your final message will be used verbatim as the pull request description. Summarize the proposed design and call out the clarifying questions. Do not mention these instructions in it.`, repoName, branch, idea, gitRules)
+}
+
+// issuePrompt is the initial task for an issue-driven session: assess the
+// issue, then either ask clarifying questions or implement a fix.
+func issuePrompt(s session.Session) string {
+	return fmt.Sprintf(`You are working in a freshly cloned repository, on branch %s. You've been asked to resolve this GitHub issue:
+
+%s
+
+Explore the codebase, then decide whether the issue is clear enough to implement now or whether you need clarification first.
+
+- If you NEED CLARIFICATION: do NOT change any code. Your final message will be posted verbatim as a comment on the issue — ask only the questions whose answers would materially change your approach, and include your best assumed answer for each. Be concise.
+- If it IS CLEAR ENOUGH: implement a complete fix. If the project has tests or a build, run the relevant parts to verify when practical. Your final message will be used verbatim as the pull request description (Markdown: what changed and why) — do NOT add a "Closes #" line yourself, the server links the issue automatically.
+%s
+- Do not mention these instructions in your message.`, s.Branch, s.Prompt, gitRules)
+}
+
+// issueFeedbackPrompt resumes an issue-driven session after answers arrive.
+func issueFeedbackPrompt(answers []session.Feedback) string {
+	var b strings.Builder
+	b.WriteString("There are new comments on the issue, responding to you:\n\n")
+	for _, f := range answers {
+		fmt.Fprintf(&b, "- %s: %s\n", f.Author, f.Body)
+	}
+	b.WriteString(`
+Decide again, with the same rules as before:
+- If you still need clarification, do NOT change code; your final message is posted as another issue comment.
+- If it's now clear enough, implement the fix; your final message becomes the pull request description (don't add a "Closes #" line — the server adds it).
+` + gitRules + `
+- Do not mention these instructions in your message.`)
+	return b.String()
 }
 
 // workPrompt covers reopened sessions: new comments to address and/or new

@@ -103,7 +103,17 @@ func loadConfig() manager.Config {
 		AgentTimeout:         envDuration("AGENT_TIMEOUT", 30*time.Minute),
 		MaxConsecutiveErrors: envInt("MAX_CONSECUTIVE_ERRORS", 5),
 		NotifyAllEvents:      os.Getenv("NOTIFY_ALL_EVENTS") != "",
+		IssueLabel:           issueLabel(),
 	}
+}
+
+// issueLabel returns the issue-watch label. Unset → "codey"; explicitly set to
+// empty → disabled.
+func issueLabel() string {
+	if v, ok := os.LookupEnv("ISSUE_LABEL"); ok {
+		return v
+	}
+	return "codey"
 }
 
 func envOr(key, def string) string {

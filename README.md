@@ -7,6 +7,8 @@ A server that hosts coding-agent sessions, with a web UI and notifications. Give
 
 The coding agent is pluggable: **Claude Code** and **OpenAI Codex** are built in, selectable per session (default configurable via `DEFAULT_AGENT`). Adding another is one `agent.Agent` implementation in `internal/agent`.
 
+codey also **watches your repositories for labeled issues**: label an issue `codey` and it starts an issue-driven session that either asks clarifying questions on the issue or opens a PR that auto-closes it (`Closes #N`). See [Issue watching](#issue-watching).
+
 When the PR is merged (or closed), the session ends. Between work units a session is just stored state — workspaces are created on demand and deleted afterwards. Sessions are persisted to disk, so restarting the server resumes them, including the underlying agent conversations, which the agent CLI persists and which codey resumes by session id.
 
 ## Web UI
@@ -20,6 +22,22 @@ Whenever a session reaches a point worth a look — a pull request opened, or a 
 - **Discord** — set `DISCORD_WEBHOOK_URL` to a channel's incoming webhook URL (Server Settings → Integrations → Webhooks → New Webhook → Copy Webhook URL). No tokens, windows, or approvals — codey just POSTs each notification to the URL.
 
 By default only "needs review" events (PR opened / replied) are delivered; set `NOTIFY_ALL_EVENTS=1` to also receive merged/closed/error. Adding another channel (Slack, Telegram, email, …) is a new `notify.Notifier` implementation registered in `cmd/codey/main.go`.
+
+## Issue watching
+
+Every poll tick (same cadence as PR polling, `POLL_INTERVAL`), codey searches GitHub for **open issues labeled `codey`** across the repositories your token owns or belongs to (via the Search API — one query, scoped with `user:`/`org:` qualifiers, so it doesn't act on unrelated repos). For each such issue it hasn't already picked up, it starts an **issue-driven session**:
+
+1. Clones the repo and has the agent assess the issue.
+2. **If the issue is ambiguous**, the agent posts its clarifying questions as a comment on the issue (no code changes) and the session watches the issue for your replies — answer in a comment and it resumes, exactly like the PR feedback loop.
+3. **If the issue is clear enough**, the agent implements a fix and opens a PR whose body contains `Closes #N`, so GitHub auto-links the PR to the issue and closes the issue when the PR merges. From there it's a normal PR session (comments, reviews, merge).
+
+If that PR is **closed without merging**, codey posts a comment on the issue saying so and **removes the trigger label**, releasing the issue (GitHub does not auto-close an issue on PR-close, only on merge).
+
+Notes:
+- The trigger label is configurable with `ISSUE_LABEL` (default `codey`); set it to something else to change the opt-in, or leave it — only labeled issues are ever touched.
+- One session per issue: once codey has picked up an issue, it won't start another session for it (even after the PR merges or closes).
+- Scope is repos you **own or are an org member of** (the search qualifiers). Repos where you're only an outside collaborator aren't covered yet.
+- Requires the token to have issues read access (the classic `repo` scope covers it).
 
 ## Requirements
 
@@ -50,6 +68,7 @@ Configuration (env vars):
 | `AGENT_TIMEOUT` | `30m` | Max wall time for a single coding-agent run |
 | `DEFAULT_AGENT` | `claude` | Agent for sessions that don't specify one (`claude` or `codex`) |
 | `CODEX_MODEL` | *(codex default)* | Optional model override for Codex |
+| `ISSUE_LABEL` | `codey` | Label that makes codey pick up an issue (empty disables issue watching) |
 | `MAX_CONSECUTIVE_ERRORS` | `5` | Poll failures before a session is marked `error` |
 | `DISCORD_WEBHOOK_URL` | *(none)* | Discord channel incoming-webhook URL for notifications |
 | `NOTIFY_ALL_EVENTS` | *(unset)* | If set, deliver all events, not just "needs review" |
@@ -141,7 +160,7 @@ cmd/codey/          entrypoint: config loading, wiring, poll loop
 internal/session/   domain types (Session, Status, Feedback, Event)
 internal/store/     Store interface + SQLite implementation
 internal/gitops/    git clone/branch/commit/push (token-redacting)
-internal/hosting/   Provider interface + registry; GitHub implementation
+internal/hosting/   Provider interface + registry; GitHub (PRs + issue search)
 internal/agent/     Agent interface + registry; Claude Code & Codex
 internal/notify/    Notifier interface + Discord channel; generic webhook
 internal/manager/   session lifecycle orchestration; emits events

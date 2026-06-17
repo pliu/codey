@@ -3,6 +3,7 @@ package hosting
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"regexp"
 	"sort"
 	"strings"
@@ -21,6 +22,7 @@ type GitHub struct {
 
 	mu    sync.Mutex
 	login string
+	scope string // cached `user:/org:` qualifier for issue search
 }
 
 var _ Provider = (*GitHub)(nil)
@@ -242,6 +244,134 @@ func (c *GitHub) CompareCommits(ctx context.Context, owner, repo, base, head str
 		opts.Page = resp.NextPage
 	}
 	return out, nil
+}
+
+// SearchOpenIssuesByLabel finds open issues (not PRs) labeled `label` in
+// repositories the authenticated account owns or belongs to (scoped via
+// `user:`/`org:` qualifiers so the search doesn't match unrelated repos).
+func (c *GitHub) SearchOpenIssuesByLabel(ctx context.Context, label string) ([]session.Issue, error) {
+	scope, err := c.searchScope(ctx)
+	if err != nil {
+		return nil, err
+	}
+	q := fmt.Sprintf(`is:issue is:open label:%q %s`, label, scope)
+
+	var out []session.Issue
+	opts := &github.SearchOptions{ListOptions: github.ListOptions{PerPage: 100}}
+	for {
+		res, resp, err := c.gh.Search.Issues(ctx, q, opts)
+		if err != nil {
+			return nil, fmt.Errorf("search issues: %w", err)
+		}
+		for _, iss := range res.Issues {
+			if iss.IsPullRequest() {
+				continue
+			}
+			owner, repo := ownerRepoFromURL(iss.GetRepositoryURL())
+			if owner == "" {
+				continue
+			}
+			out = append(out, session.Issue{
+				Owner:   owner,
+				Repo:    repo,
+				Number:  iss.GetNumber(),
+				Title:   iss.GetTitle(),
+				Body:    iss.GetBody(),
+				HTMLURL: iss.GetHTMLURL(),
+			})
+		}
+		if resp.NextPage == 0 {
+			break
+		}
+		opts.Page = resp.NextPage
+	}
+	return out, nil
+}
+
+// searchScope builds (and caches) the `user:/org:` qualifier list limiting
+// issue search to the authenticated account's own and organization repos.
+func (c *GitHub) searchScope(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.scope != "" {
+		return c.scope, nil
+	}
+	user, _, err := c.gh.Users.Get(ctx, "")
+	if err != nil {
+		return "", fmt.Errorf("get authenticated user: %w", err)
+	}
+	parts := []string{"user:" + user.GetLogin()}
+	orgs, _, err := c.gh.Organizations.List(ctx, "", &github.ListOptions{PerPage: 100})
+	if err == nil {
+		for _, o := range orgs {
+			parts = append(parts, "org:"+o.GetLogin())
+		}
+	}
+	c.scope = strings.Join(parts, " ")
+	return c.scope, nil
+}
+
+func ownerRepoFromURL(repoURL string) (owner, repo string) {
+	// repoURL looks like https://api.github.com/repos/OWNER/REPO
+	parts := strings.Split(strings.TrimRight(repoURL, "/"), "/")
+	if len(parts) < 2 {
+		return "", ""
+	}
+	return parts[len(parts)-2], parts[len(parts)-1]
+}
+
+func (c *GitHub) IssueState(ctx context.Context, owner, repo string, number int) (string, error) {
+	iss, _, err := c.gh.Issues.Get(ctx, owner, repo, number)
+	if err != nil {
+		return "", fmt.Errorf("get issue #%d: %w", number, err)
+	}
+	if iss.GetState() == "closed" {
+		return IssueClosed, nil
+	}
+	return IssueOpen, nil
+}
+
+func (c *GitHub) ListIssueCommentsSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Feedback, error) {
+	var out []session.Feedback
+	opts := &github.IssueListCommentsOptions{
+		Since:       github.Ptr(since),
+		ListOptions: github.ListOptions{PerPage: 100},
+	}
+	for {
+		comments, resp, err := c.gh.Issues.ListComments(ctx, owner, repo, number, opts)
+		if err != nil {
+			return nil, fmt.Errorf("list issue comments: %w", err)
+		}
+		for _, cm := range comments {
+			if !cm.GetCreatedAt().Time.After(since) {
+				continue
+			}
+			out = append(out, session.Feedback{
+				Kind:      "comment",
+				Author:    cm.GetUser().GetLogin(),
+				Body:      cm.GetBody(),
+				CreatedAt: cm.GetCreatedAt().Time,
+			})
+		}
+		if resp.NextPage == 0 {
+			break
+		}
+		opts.Page = resp.NextPage
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (c *GitHub) RemoveLabel(ctx context.Context, owner, repo string, number int, label string) error {
+	resp, err := c.gh.Issues.RemoveLabelForIssue(ctx, owner, repo, number, label)
+	if err != nil {
+		// The label may already be gone; treat 404 as success.
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return nil
+		}
+		return fmt.Errorf("remove label %q from issue #%d: %w", label, number, err)
+	}
+	return nil
 }
 
 func (c *GitHub) PostComment(ctx context.Context, owner, repo string, number int, body string) error {
