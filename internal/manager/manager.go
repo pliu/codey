@@ -93,6 +93,30 @@ func (m *Manager) gateFor(agentName string) *gate {
 	return g
 }
 
+// agentName resolves the agent a session runs on, falling back to the default
+// for older sessions stored before the field existed.
+func (m *Manager) agentName(s session.Session) string {
+	if s.Agent != "" {
+		return s.Agent
+	}
+	return m.agents.Default()
+}
+
+// pauseForLimit holds every session on the agent until its usage limit is
+// expected to refresh (the reported reset time, or now + LimitCooldown when the
+// agent didn't report one). The paused sessions are retried automatically: the
+// poll loop relaunches pending initial tasks and rediscovers watched-PR work
+// once the pause lifts.
+func (m *Manager) pauseForLimit(le *agent.LimitError, sessionID, agentName string) {
+	until := le.RetryAt
+	if until.IsZero() {
+		until = time.Now().Add(m.cfg.LimitCooldown)
+	}
+	m.gateFor(agentName).pause(until)
+	log.Printf("session %s: agent %q hit a usage limit; pausing its sessions until %s",
+		sessionID, agentName, until.UTC().Format(time.RFC3339))
+}
+
 // runAgent runs one turn of the session's coding agent (or the test override).
 func (m *Manager) runAgent(ctx context.Context, s session.Session, workdir, prompt, resumeID string) (*agent.Result, error) {
 	if m.runAgentOverride != nil {
@@ -207,7 +231,7 @@ func (m *Manager) startInitial(id string) {
 	if err != nil || !ok {
 		return
 	}
-	g := m.gateFor(s.AgentName(m.agents.Default()))
+	g := m.gateFor(m.agentName(s))
 	m.initialMu.Lock()
 	if m.initialInflight[id] {
 		m.initialMu.Unlock()
@@ -367,10 +391,10 @@ func (m *Manager) runInitialTask(id string) {
 	defer cancel()
 	res, err := m.runAgent(cctx, s, s.Workspace, prompt, "")
 	if err != nil {
-		if le := asLimit(err); le != nil {
+		if le := agent.AsLimit(err); le != nil {
 			// Leave the session pending (working, no PR); the poll loop retries
 			// the initial task once the agent's pause lifts.
-			m.pauseForLimit(le, id, s.AgentName(m.agents.Default()))
+			m.pauseForLimit(le, id, m.agentName(s))
 			return
 		}
 		fail(err)
@@ -694,7 +718,7 @@ func (m *Manager) PollOnce() {
 		// Don't poll the host for sessions whose agent is paused on a usage
 		// limit; the work is rediscovered (cursors don't advance) once the
 		// pause lifts.
-		if _, paused := m.gateFor(s.AgentName(m.agents.Default())).paused(); paused {
+		if _, paused := m.gateFor(m.agentName(s)).paused(); paused {
 			continue
 		}
 		// A session watches its PR once one exists; before that, an
@@ -835,14 +859,14 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	// advance on success) when no concurrency slot is free or the agent is
 	// paused for a usage limit. The work unit runs inline, so it counts against
 	// the cap alongside any initial tasks running in goroutines.
-	agentName := s.AgentName(m.agents.Default())
+	agentName := m.agentName(s)
 	g := m.gateFor(agentName)
 	if !g.acquire() {
 		return nil
 	}
 	defer g.release()
 	if err := m.runWorkUnit(ctx, prov, s, feedback, newCommits, headSHA); err != nil {
-		if le := asLimit(err); le != nil {
+		if le := agent.AsLimit(err); le != nil {
 			// Not a real failure: hold this agent and retry once it refreshes.
 			m.pauseForLimit(le, s.ID, agentName)
 			return nil

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -12,10 +13,13 @@ func TestLimitErrorFor(t *testing.T) {
 		text  string
 		match bool
 	}{
-		{"Claude AI usage limit reached", true},
-		{"Error: 429 Too Many Requests", true},
-		{"rate_limit_exceeded", true},
-		{"You have exceeded your quota", true},
+		{"You've hit your session limit · resets 7:30pm (America/New_York)", true},
+		{"SESSION LIMIT reached", true}, // case-insensitive
+		// Phrases we haven't confirmed for a real agent are intentionally not
+		// matched yet (added per-agent once their real message is known).
+		{"Claude AI usage limit reached", false},
+		{"Error: 429 Too Many Requests", false},
+		{"rate_limit_exceeded", false},
 		{"normal failure: file not found", false},
 		{"", false},
 	}
@@ -24,20 +28,6 @@ func TestLimitErrorFor(t *testing.T) {
 		if (got != nil) != c.match {
 			t.Errorf("limitErrorFor(%q) matched=%v, want %v", c.text, got != nil, c.match)
 		}
-	}
-}
-
-func TestLimitErrorParsesResetTime(t *testing.T) {
-	le := limitErrorFor("claude", "Claude AI usage limit reached|1700000000")
-	if le == nil {
-		t.Fatal("expected a limit error")
-	}
-	if want := time.Unix(1700000000, 0).UTC(); !le.RetryAt.Equal(want) {
-		t.Fatalf("RetryAt = %v, want %v", le.RetryAt, want)
-	}
-	// No trailing timestamp: RetryAt stays zero so the manager applies a cooldown.
-	if le := limitErrorFor("codex", "rate limit exceeded"); le == nil || !le.RetryAt.IsZero() {
-		t.Fatalf("expected limit error with zero RetryAt, got %+v", le)
 	}
 }
 
@@ -64,9 +54,28 @@ func TestLimitErrorParsesClockResetTime(t *testing.T) {
 	}
 }
 
+func TestLimitErrorWithoutResetTime(t *testing.T) {
+	// A session-limit message with no parseable reset: RetryAt stays zero so the
+	// manager applies its cooldown.
+	le := limitErrorFor("claude", "you've hit your session limit")
+	if le == nil || !le.RetryAt.IsZero() {
+		t.Fatalf("expected a limit error with zero RetryAt, got %+v", le)
+	}
+}
+
+func TestAsLimit(t *testing.T) {
+	wrapped := fmt.Errorf("claude failed: %w", &LimitError{Agent: "claude"})
+	if le := AsLimit(wrapped); le == nil || le.Agent != "claude" {
+		t.Fatalf("AsLimit should unwrap the limit error, got %+v", le)
+	}
+	if AsLimit(errors.New("ordinary error")) != nil {
+		t.Fatal("AsLimit should return nil for a non-limit error")
+	}
+}
+
 func TestClaudeReturnsLimitError(t *testing.T) {
-	// A non-zero exit whose output names a usage limit surfaces as *LimitError.
-	stubBin(t, "claude", `echo "Claude AI usage limit reached|1700000000" >&2; exit 1`)
+	// A non-zero exit whose output names the session limit surfaces as *LimitError.
+	stubBin(t, "claude", `echo "You've hit your session limit · resets 7:30pm (America/New_York)" >&2; exit 1`)
 	_, err := ClaudeCode{}.Run(context.Background(), t.TempDir(), "do it", "")
 	var le *LimitError
 	if !errors.As(err, &le) {
@@ -74,17 +83,5 @@ func TestClaudeReturnsLimitError(t *testing.T) {
 	}
 	if le.Agent != "claude" || le.RetryAt.IsZero() {
 		t.Fatalf("limit error not populated: %+v", le)
-	}
-}
-
-func TestCodexReturnsLimitError(t *testing.T) {
-	stubBin(t, "codex", `printf '{"type":"error","message":"rate limit exceeded, try again later"}\n'`)
-	_, err := Codex{}.Run(context.Background(), t.TempDir(), "x", "")
-	var le *LimitError
-	if !errors.As(err, &le) {
-		t.Fatalf("expected *LimitError, got %v", err)
-	}
-	if le.Agent != "codex" {
-		t.Fatalf("limit error agent = %q", le.Agent)
 	}
 }

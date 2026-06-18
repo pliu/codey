@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"regexp"
 	"strconv"
 	"strings"
@@ -13,7 +14,7 @@ import (
 // expected to refresh, then retrying — instead of marking the session failed.
 //
 // RetryAt is the reset time when the agent reports one (Claude Code prints a
-// trailing unix timestamp); it is the zero time when unknown, in which case the
+// wall-clock reset time); it is the zero time when unknown, in which case the
 // manager applies a default cooldown.
 type LimitError struct {
 	Agent   string    // agent name, e.g. "claude" or "codex"
@@ -35,23 +36,26 @@ func (e *LimitError) Error() string {
 	return msg
 }
 
-// limitPhrases are substrings (matched case-insensitively) that mark a usage or
-// rate-limit failure in a coding-agent CLI's output.
-var limitPhrases = []string{
-	"usage limit",
-	"session limit", // Claude Code: "You've hit your session limit · resets 7:30pm (...)"
-	"rate limit",
-	"rate_limit",
-	"rate-limit",
-	"too many requests",
-	"resource_exhausted",
-	"quota",
-	"429",
+// AsLimit reports whether err (or anything it wraps) is a usage/token-limit
+// failure, returning the typed error if so.
+func AsLimit(err error) *LimitError {
+	var le *LimitError
+	if errors.As(err, &le) {
+		return le
+	}
+	return nil
 }
 
-// limitErrorFor returns a *LimitError if text looks like a usage/rate-limit
-// failure for the named agent, otherwise nil. When the message carries a reset
-// time it is extracted onto the error.
+// limitPhrases are substrings (matched case-insensitively) that mark a usage
+// limit in a coding-agent CLI's output. Kept deliberately to only confirmed
+// strings; add an agent's phrase once its real limit message is known.
+var limitPhrases = []string{
+	"session limit", // Claude Code: "You've hit your session limit · resets 7:30pm (...)"
+}
+
+// limitErrorFor returns a *LimitError if text looks like a usage-limit failure
+// for the named agent, otherwise nil. When the message carries a reset time it
+// is extracted onto the error.
 func limitErrorFor(agent, text string) *LimitError {
 	low := strings.ToLower(text)
 	matched := false
@@ -76,46 +80,40 @@ func limitErrorFor(agent, text string) *LimitError {
 var resetClockRe = regexp.MustCompile(`(?i)resets?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*\(([^)]+)\)`)
 
 // limitReset extracts a reset time from a limit message so the pause lasts
-// exactly until the limit refreshes. Two formats are understood:
-//   - a trailing unix timestamp after a pipe ("...limit reached|1700000000"); and
-//   - a wall-clock notice ("...resets 7:30pm (America/New_York)"), resolved to
-//     the next occurrence of that local time in the named zone.
+// exactly until the limit refreshes. It understands Claude Code's wall-clock
+// notice ("...resets 7:30pm (America/New_York)"), resolved to the next
+// occurrence of that local time in the named zone.
 func limitReset(text string) (time.Time, bool) {
-	if i := strings.LastIndexByte(text, '|'); i >= 0 {
-		field := strings.TrimSpace(text[i+1:])
-		if n, err := strconv.ParseInt(field, 10, 64); err == nil && n > 1_000_000_000 {
-			return time.Unix(n, 0).UTC(), true
+	m := resetClockRe.FindStringSubmatch(text)
+	if m == nil {
+		return time.Time{}, false
+	}
+	hour, _ := strconv.Atoi(m[1])
+	minute := 0
+	if m[2] != "" {
+		minute, _ = strconv.Atoi(m[2])
+	}
+	switch strings.ToLower(m[3]) {
+	case "pm":
+		if hour != 12 {
+			hour += 12
+		}
+	case "am":
+		if hour == 12 {
+			hour = 0
 		}
 	}
-	if m := resetClockRe.FindStringSubmatch(text); m != nil {
-		hour, _ := strconv.Atoi(m[1])
-		minute := 0
-		if m[2] != "" {
-			minute, _ = strconv.Atoi(m[2])
-		}
-		switch strings.ToLower(m[3]) {
-		case "pm":
-			if hour != 12 {
-				hour += 12
-			}
-		case "am":
-			if hour == 12 {
-				hour = 0
-			}
-		}
-		if hour > 23 || minute > 59 {
-			return time.Time{}, false
-		}
-		loc, err := time.LoadLocation(strings.TrimSpace(m[4]))
-		if err != nil {
-			loc = time.UTC
-		}
-		now := time.Now().In(loc)
-		reset := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, loc)
-		if !reset.After(now) {
-			reset = reset.Add(24 * time.Hour) // already passed today -> tomorrow
-		}
-		return reset.UTC(), true
+	if hour > 23 || minute > 59 {
+		return time.Time{}, false
 	}
-	return time.Time{}, false
+	loc, err := time.LoadLocation(strings.TrimSpace(m[4]))
+	if err != nil {
+		loc = time.UTC
+	}
+	now := time.Now().In(loc)
+	reset := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, loc)
+	if !reset.After(now) {
+		reset = reset.Add(24 * time.Hour) // already passed today -> tomorrow
+	}
+	return reset.UTC(), true
 }
