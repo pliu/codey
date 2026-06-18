@@ -313,6 +313,12 @@ func (m *Manager) runInitialTask(id string) {
 	if s.IssueNumber != 0 {
 		log.Printf("session %s: picking up issue %s/%s#%d", id, s.Owner, s.Repo, s.IssueNumber)
 		if err := m.handleIssueTurn(ctx, prov, s, issuePrompt(s), nil); err != nil {
+			if le := agent.AsLimit(err); le != nil {
+				// Leave the session pending (working, no PR); the poll loop
+				// retries the initial turn once the agent's pause lifts.
+				m.pauseForLimit(le, id, m.agentName(s))
+				return
+			}
 			fail(err)
 		}
 		return
@@ -656,6 +662,17 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 	if len(answers) == 0 {
 		return nil
 	}
+
+	// Gate the turn like a PR work unit: skip (and retry on a later poll, since
+	// the comment cursor only advances on success) when no concurrency slot is
+	// free or the agent is paused for a usage limit.
+	agentName := m.agentName(s)
+	g := m.gateFor(agentName)
+	if !g.acquire() {
+		return nil
+	}
+	defer g.release()
+
 	log.Printf("session %s: %d new answer(s) on issue #%d", s.ID, len(answers), s.IssueNumber)
 	_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWorking })
 	if err := m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers); err != nil {
@@ -663,6 +680,11 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 		// next tick retries the same answers.
 		m.releaseWorkspace(s)
 		_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
+		if le := agent.AsLimit(err); le != nil {
+			// Not a real failure: hold this agent and retry once it refreshes.
+			m.pauseForLimit(le, s.ID, agentName)
+			return nil
+		}
 		return err
 	}
 	return nil

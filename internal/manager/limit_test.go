@@ -111,3 +111,64 @@ func TestPausedAgentSkipsPolling(t *testing.T) {
 	}
 	waitStatus(t, st, s.ID, session.StatusWatching)
 }
+
+// TestIssueSessionRetriesAfterLimit: an issue-driven session that hits a usage
+// limit on its initial turn is not failed — it stays pending, the agent is
+// paused, and a later poll retries and opens the PR (the issue's analog of
+// TestInitialTaskRetriesAfterLimit, guarding the issue-launch path).
+func TestIssueSessionRetriesAfterLimit(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake)
+	m.cfg.IssueLabel = "codey"
+	m.cfg.LimitCooldown = 50 * time.Millisecond
+	fake.searchIssues = []session.Issue{
+		{Owner: "owner", Repo: "repo", Number: 11, Title: "Fix the bug", HTMLURL: "http://issue/11"},
+	}
+
+	var calls int32
+	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			return nil, &agent.LimitError{Agent: "claude"}
+		}
+		if err := os.WriteFile(filepath.Join(wd, "fix.txt"), []byte("fixed\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-1", Result: "Fixed it."}, nil
+	}
+
+	m.PollOnce()
+	s := waitForIssueSession(t, st, 11)
+
+	// The limit must register as a pause, not a failure.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, paused := m.gateFor("claude").paused(); paused {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, paused := m.gateFor("claude").paused(); !paused {
+		t.Fatal("claude should be paused after the issue turn hit a limit")
+	}
+	cur, _, _ := st.Get(s.ID)
+	if cur.Status != session.StatusWorking || cur.PRNumber != 0 {
+		t.Fatalf("issue session should stay pending after a limit, got status=%s pr=%d", cur.Status, cur.PRNumber)
+	}
+
+	// Drive polls until the cooldown elapses and the retry opens the PR.
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		m.PollOnce()
+		if cur, ok, _ := st.Get(s.ID); ok && cur.Status == session.StatusWatching {
+			if cur.PRNumber == 0 {
+				t.Fatal("retried issue session should have opened a PR")
+			}
+			if atomic.LoadInt32(&calls) < 2 {
+				t.Fatalf("agent should have been retried, calls=%d", calls)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("issue session never recovered after the usage limit lifted")
+}
