@@ -400,41 +400,34 @@ func TestReviewCommentsBatchedUntilQuiet(t *testing.T) {
 	}
 }
 
-func TestRegularCommentDoesNotBypassReviewBatch(t *testing.T) {
-	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
-	m, st := newTestManager(t, fake)
-	s := startSession(t, m, st)
-	s = rewindCursor(t, st, s.ID, time.Hour)
-
-	fake.state = hosting.PROpen
-	fake.headSHA = s.LastHeadSHA
-	called := false
-	m.runAgentOverride = func(ctx context.Context, wd, p, r string) (*agent.Result, error) {
-		called = true
-		return &agent.Result{SessionID: "cs-1", Result: "Done."}, nil
+// TestReviewBatchWait covers the batch-window decision matrix directly;
+// TestReviewCommentsBatchedUntilQuiet proves checkSession actually wires it in.
+func TestReviewBatchWait(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	at := func(min int) time.Time { return now.Add(time.Duration(min) * time.Minute) }
+	fb := func(kind string, min int) session.Feedback {
+		return session.Feedback{Kind: kind, CreatedAt: at(min)}
 	}
-
-	// A regular comment alongside a recent inline comment is still held: the
-	// window keys off the inline comment, and the regular one is swept up later.
-	now := time.Now().UTC()
-	fake.feedback = []session.Feedback{
-		{Kind: "comment", Author: "alice", Body: "looks good overall", CreatedAt: now.Add(-2 * time.Minute)},
-		{Kind: "review_comment", Author: "alice", Body: "nit here", CreatedAt: now.Add(-1 * time.Minute)},
+	tests := []struct {
+		name     string
+		feedback []session.Feedback
+		wantHold bool
+	}{
+		{"empty", nil, false},
+		{"regular comment only", []session.Feedback{fb(session.KindComment, -1)}, false},
+		{"review summary only", []session.Feedback{fb(session.KindReview, -1)}, false},
+		{"recent inline held", []session.Feedback{fb(session.KindReviewComment, -5)}, true},
+		{"aged inline runs", []session.Feedback{fb(session.KindReviewComment, -20)}, false},
+		{"regular does not bypass recent inline", []session.Feedback{fb(session.KindComment, -1), fb(session.KindReviewComment, -2)}, true},
+		{"keys off newest inline", []session.Feedback{fb(session.KindReviewComment, -20), fb(session.KindReviewComment, -3)}, true},
+		{"all inline aged runs", []session.Feedback{fb(session.KindReviewComment, -20), fb(session.KindReviewComment, -16)}, false},
 	}
-	m.PollOnce()
-	if called {
-		t.Fatal("a regular comment must not bypass the inline-comment batch window")
-	}
-
-	// A regular comment with no pending inline comment runs immediately, even
-	// though it is recent.
-	fake.feedback = []session.Feedback{
-		{Kind: "comment", Author: "alice", Body: "please fix", CreatedAt: time.Now().UTC().Add(-1 * time.Minute)},
-	}
-	m.PollOnce()
-	waitStatus(t, st, s.ID, session.StatusWatching)
-	if !called {
-		t.Fatal("a regular comment with no inline comments should run immediately")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if hold := reviewBatchWait(tt.feedback, now) > 0; hold != tt.wantHold {
+				t.Fatalf("hold = %v, want %v", hold, tt.wantHold)
+			}
+		})
 	}
 }
 

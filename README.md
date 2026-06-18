@@ -2,7 +2,7 @@
 
 A server that hosts coding-agent sessions, with a web UI and notifications. Give it a GitHub repo and a prompt — through the website or the API — and it clones the repo, runs a coding agent to implement the feature, and opens a pull request. It then watches the PR and reopens the session when there is new activity:
 
-- **New comments** are fed back into the *same* agent session (full prior context); code changes are pushed and a reply is posted.
+- **New comments** are fed back into the *same* agent session (full prior context); code changes are pushed and a reply is posted. A burst of inline review comments is batched into a single pass — codey waits for a brief lull before acting, rather than reopening once per line.
 - **New commits by someone else** are code-reviewed by the session, which posts feedback and suggestions (review only — it doesn't rewrite other people's code).
 
 The coding agent is pluggable: **Claude Code** and **OpenAI Codex** are built in, selectable per session (default configurable via `DEFAULT_AGENT`). Adding another is one `agent.Agent` implementation in `internal/agent`.
@@ -143,7 +143,7 @@ working -> watching <-> working -> merged | closed
 ```
 
 1. **working (initial)** — clone repo into `DATA_DIR/workspaces/{id}`, branch `codey/{id}`, run the session's coding agent (`claude -p` or `codex exec`) with the prompt. The server commits, pushes, and opens the PR; the agent's final message becomes the PR description. The workspace is then deleted.
-2. **watching** — no workspace; a poller checks the PR every `POLL_INTERVAL` for merge/close, new feedback (conversation comments, inline review comments, review summaries — ignoring codey's own, which it recognizes by a hidden `<!-- codey -->` marker stamped into every comment it posts, *not* by author — so you can run codey under your own account and it still picks up your comments), and new commits (head SHA changed; codey's own commits are filtered out by committer identity).
+2. **watching** — no workspace; a poller checks the PR every `POLL_INTERVAL` for merge/close, new feedback (conversation comments, inline review comments, review summaries — ignoring codey's own, which it recognizes by a hidden `<!-- codey -->` marker stamped into every comment it posts, *not* by author — so you can run codey under your own account and it still picks up your comments), and new commits (head SHA changed; codey's own commits are filtered out by committer identity). To avoid reopening once per line of a review, **inline review comments are debounced**: while any are pending, the work unit waits until they've been quiet for 15 minutes (each new inline comment resets the timer), then handles the whole batch — sweeping up any conversation comments or commits that arrived in the meantime — in a single pass. A lone conversation comment or new commit, with no inline comments pending, is acted on at the next poll as before.
 3. **working (reopened)** — on new activity, the PR branch is re-cloned and the same Claude Code conversation is resumed via `claude --resume <session-id>`. Comments are addressed (with code changes pushed if needed); external commits are reviewed with feedback only. Claude's reply is posted as a single PR comment, cursors (comment timestamp + head SHA) advance, and the workspace is deleted again.
 4. **merged / closed** — the PR was merged or closed; the session ends.
 

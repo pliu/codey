@@ -765,7 +765,9 @@ func (m *Manager) PollOnce() {
 		if checkErr != nil {
 			log.Printf("session %s: poll error: %v", s.ID, checkErr)
 			m.noteError(s, checkErr)
-		} else {
+		} else if s.ConsecutiveErrors != 0 {
+			// Only write when there's actually a counter to reset, so a healthy
+			// session isn't re-serialized (and its UpdatedAt bumped) every tick.
 			m.clearErrors(s.ID)
 		}
 	}
@@ -885,19 +887,14 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		return nil
 	}
 
-	// Batch inline review comments: when there are unprocessed inline comments,
-	// hold off until reviewCommentBatchWindow has passed since the newest one so
-	// a burst is addressed in a single run. This applies even when regular
-	// comments or commits are also pending — they're swept up with the batch
-	// once the window elapses. Cursors only advance on a completed work unit, so
-	// returning here just defers: the same feedback is re-fetched on each poll
+	// Batch inline review comments: hold while a burst is still arriving (see
+	// reviewBatchWait). Cursors only advance on a completed work unit, so
+	// returning here just defers — the same feedback is re-fetched on each poll
 	// until the window passes.
-	if newest, ok := newestReviewCommentAt(feedback); ok {
-		if wait := reviewCommentBatchWindow - time.Since(newest); wait > 0 {
-			log.Printf("session %s: PR #%d holding %s after newest inline comment to batch review feedback",
-				s.ID, s.PRNumber, wait.Round(time.Second))
-			return nil
-		}
+	if wait := reviewBatchWait(feedback, time.Now()); wait > 0 {
+		log.Printf("session %s: PR #%d holding %s after newest inline comment to batch review feedback",
+			s.ID, s.PRNumber, wait.Round(time.Second))
+		return nil
 	}
 
 	// Gate the work unit: skip (and retry on a later poll, since cursors only
@@ -1004,23 +1001,24 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	return nil
 }
 
-// newestReviewCommentAt returns the timestamp of the most recent inline review
-// comment (Kind "review_comment") in feedback, and whether any was present.
-// feedback isn't ordered by kind, so we scan for the max rather than assuming
-// the last element is the newest inline comment. See checkSession.
-func newestReviewCommentAt(feedback []session.Feedback) (time.Time, bool) {
+// reviewBatchWait returns how much longer a PR's pending feedback should be
+// held before working on it, to batch a burst of inline review comments into a
+// single run. It is the time left in reviewCommentBatchWindow measured from the
+// newest inline (KindReviewComment) comment; a value <= 0 means proceed now.
+// Feedback with no inline comments is never held, so regular comments and
+// commits are unaffected — though any pending inline comment holds the whole
+// batch, sweeping them up once the window elapses.
+func reviewBatchWait(feedback []session.Feedback, now time.Time) time.Duration {
 	var newest time.Time
-	var found bool
 	for _, f := range feedback {
-		if f.Kind != "review_comment" {
-			continue
-		}
-		found = true
-		if f.CreatedAt.After(newest) {
+		if f.Kind == session.KindReviewComment && f.CreatedAt.After(newest) {
 			newest = f.CreatedAt
 		}
 	}
-	return newest, found
+	if newest.IsZero() {
+		return 0
+	}
+	return reviewCommentBatchWindow - now.Sub(newest)
 }
 
 // replySummary describes, for a notification, what a work unit handled.
@@ -1211,9 +1209,9 @@ func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, n
 		b.WriteString("\nNew comments:\n")
 		for _, f := range feedback {
 			switch f.Kind {
-			case "review_comment":
+			case session.KindReviewComment:
 				fmt.Fprintf(&b, "- %s (inline comment on %s line %d): %s\n", f.Author, f.Path, f.Line, f.Body)
-			case "review":
+			case session.KindReview:
 				fmt.Fprintf(&b, "- %s (review, %s): %s\n", f.Author, f.State, f.Body)
 			default:
 				fmt.Fprintf(&b, "- %s: %s\n", f.Author, f.Body)

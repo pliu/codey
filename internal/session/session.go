@@ -107,13 +107,20 @@ type Commit struct {
 	Subject   string
 }
 
+// Feedback kinds, stored in Feedback.Kind.
+const (
+	KindComment       = "comment"        // top-level PR conversation (issue) comment
+	KindReviewComment = "review_comment" // inline comment anchored to a diff line
+	KindReview        = "review"         // body typed when submitting a review
+)
+
 // Feedback is one piece of PR feedback Claude should address.
 type Feedback struct {
-	Kind      string // "comment", "review_comment", "review"
+	Kind      string // one of the Kind* constants
 	Author    string
 	Body      string
 	CreatedAt time.Time
-	Path      string // review_comment only
-	Line      int    // review_comment only
-	State     string // review only: APPROVED, CHANGES_REQUESTED, COMMENTED
+	Path      string // KindReviewComment only
+	Line      int    // KindReviewComment only
+	State     string // KindReview only: APPROVED, CHANGES_REQUESTED, COMMENTED
 }
