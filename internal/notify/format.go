@@ -37,8 +37,12 @@ func formatMessage(e session.Event) string {
 	if e.Message != "" {
 		fmt.Fprintf(&b, "\n%s", e.Message)
 	}
-	if e.PRURL != "" {
-		fmt.Fprintf(&b, "\n%s", e.PRURL)
+	// Link to the PR once one exists, otherwise to the triggering issue (e.g.
+	// when codey replies on an issue with clarifying questions and no PR yet).
+	if link := e.PRURL; link != "" {
+		fmt.Fprintf(&b, "\n%s", link)
+	} else if e.IssueURL != "" {
+		fmt.Fprintf(&b, "\n%s", e.IssueURL)
 	}
 	return b.String()
 }

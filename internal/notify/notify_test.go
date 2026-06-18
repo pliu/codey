@@ -89,6 +89,18 @@ func TestDiscordPostsContent(t *testing.T) {
 	}
 }
 
+func TestDiscordLinksIssueWhenNoPR(t *testing.T) {
+	srv, bodies, _ := captureServer(t)
+	NewDiscord(srv.URL).Notify(context.Background(), session.Event{
+		ID: "e2", Type: session.EventReplied, Title: "Clarification needed on o/r#1",
+		Message: "codey asked clarifying questions on the issue.", IssueURL: "http://example/issues/1",
+	})
+	content, _ := (*bodies)[0]["content"].(string)
+	if !strings.Contains(content, "http://example/issues/1") {
+		t.Errorf("discord content missing issue link: %q", content)
+	}
+}
+
 func TestDiscordTruncatesLongContent(t *testing.T) {
 	srv, bodies, _ := captureServer(t)
 	NewDiscord(srv.URL).Notify(context.Background(), session.Event{
