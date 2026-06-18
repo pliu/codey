@@ -102,6 +102,8 @@ func loadConfig() manager.Config {
 		PollInterval:         envDuration("POLL_INTERVAL", time.Minute),
 		AgentTimeout:         envDuration("AGENT_TIMEOUT", 30*time.Minute),
 		MaxConsecutiveErrors: envInt("MAX_CONSECUTIVE_ERRORS", 5),
+		MaxConcurrency:       envInt("MAX_CONCURRENCY", 1),
+		LimitCooldown:        envDuration("LIMIT_COOLDOWN", time.Hour),
 		NotifyAllEvents:      os.Getenv("NOTIFY_ALL_EVENTS") != "",
 		IssueLabel:           issueLabel(),
 	}

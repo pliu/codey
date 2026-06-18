@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,8 +39,10 @@ type Config struct {
 	PollInterval         time.Duration
 	AgentTimeout         time.Duration
 	MaxConsecutiveErrors int
-	NotifyAllEvents      bool   // deliver all events, not just "needs review"
-	IssueLabel           string // watch issues with this label ("" disables)
+	IssueLabel           string        // watch issues with this label ("" disables)
+	MaxConcurrency       int           // max sessions per agent running at once; 0 = unlimited
+	LimitCooldown        time.Duration // pause length when an agent's limit reset time is unknown
+	NotifyAllEvents      bool          // deliver all events, not just "needs review"
 }
 
 type Manager struct {
@@ -49,6 +52,14 @@ type Manager struct {
 	notifier notify.Notifier
 	cfg      Config
 	polling  atomic.Bool
+	// gates holds one gate per agent (concurrency cap + usage-limit pause), so
+	// each agent's independent token budget is governed on its own.
+	gatesMu sync.Mutex
+	gates   map[string]*gate
+	// initialInflight dedupes initial-task launches (which run in goroutines):
+	// without it, CreateSession and a poll tick could start the same one twice.
+	initialMu       sync.Mutex
+	initialInflight map[string]bool
 	// runAgentOverride, when non-nil, replaces real agent dispatch — a test
 	// seam so tests can stub the coding agent without spawning a CLI.
 	runAgentOverride func(ctx context.Context, workdir, prompt, resumeID string) (*agent.Result, error)
@@ -59,12 +70,51 @@ func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, not
 		notifier = notify.Nop{}
 	}
 	return &Manager{
-		store:    st,
-		registry: registry,
-		agents:   agents,
-		notifier: notifier,
-		cfg:      cfg,
+		store:           st,
+		registry:        registry,
+		agents:          agents,
+		notifier:        notifier,
+		cfg:             cfg,
+		gates:           make(map[string]*gate),
+		initialInflight: make(map[string]bool),
 	}
+}
+
+// gateFor returns the gate for an agent, creating it on first use. Each agent
+// has its own concurrency cap and usage-limit pause.
+func (m *Manager) gateFor(agentName string) *gate {
+	m.gatesMu.Lock()
+	defer m.gatesMu.Unlock()
+	g, ok := m.gates[agentName]
+	if !ok {
+		g = newGate(m.cfg.MaxConcurrency)
+		m.gates[agentName] = g
+	}
+	return g
+}
+
+// agentName resolves the agent a session runs on, falling back to the default
+// for older sessions stored before the field existed.
+func (m *Manager) agentName(s session.Session) string {
+	if s.Agent != "" {
+		return s.Agent
+	}
+	return m.agents.Default()
+}
+
+// pauseForLimit holds every session on the agent until its usage limit is
+// expected to refresh (the reported reset time, or now + LimitCooldown when the
+// agent didn't report one). The paused sessions are retried automatically: the
+// poll loop relaunches pending initial tasks and rediscovers watched-PR work
+// once the pause lifts.
+func (m *Manager) pauseForLimit(le *agent.LimitError, sessionID, agentName string) {
+	until := le.RetryAt
+	if until.IsZero() {
+		until = time.Now().Add(m.cfg.LimitCooldown)
+	}
+	m.gateFor(agentName).pause(until)
+	log.Printf("session %s: agent %q hit a usage limit; pausing its sessions until %s",
+		sessionID, agentName, until.UTC().Format(time.RFC3339))
 }
 
 // runAgent runs one turn of the session's coding agent (or the test override).
@@ -166,8 +216,67 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 	if err := m.store.Put(s); err != nil {
 		return session.Session{}, err
 	}
-	go m.runInitialTask(id)
+	m.startInitial(id)
 	return s, nil
+}
+
+// startInitial launches the initial implement-and-open-PR task for a pending
+// session (status working, no PR yet) when a concurrency slot is free and the
+// session's agent is not paused for a usage limit. Otherwise it does nothing:
+// the session stays pending and the poll loop relaunches it once a slot frees
+// or the pause lifts. The gate also guards against launching the same session
+// twice.
+func (m *Manager) startInitial(id string) {
+	s, ok, err := m.store.Get(id)
+	if err != nil || !ok {
+		return
+	}
+	g := m.gateFor(m.agentName(s))
+	m.initialMu.Lock()
+	if m.initialInflight[id] {
+		m.initialMu.Unlock()
+		return
+	}
+	if !g.acquire() {
+		m.initialMu.Unlock()
+		return
+	}
+	m.initialInflight[id] = true
+	m.initialMu.Unlock()
+	go func() {
+		defer func() {
+			g.release()
+			m.initialMu.Lock()
+			delete(m.initialInflight, id)
+			m.initialMu.Unlock()
+		}()
+		m.runInitialTask(id)
+	}()
+}
+
+// noteError records a failed work unit / poll, marking the session failed once
+// it crosses MaxConsecutiveErrors. Usage-limit failures are handled separately
+// (pauseForLimit) and never reach here.
+func (m *Manager) noteError(s session.Session, err error) {
+	gaveUp := false
+	_ = m.store.Update(s.ID, func(x *session.Session) {
+		x.ConsecutiveErrors++
+		if x.ConsecutiveErrors >= m.cfg.MaxConsecutiveErrors {
+			x.Status = session.StatusError
+			x.Error = gitops.RedactToken(err.Error())
+			gaveUp = true
+		}
+	})
+	if gaveUp {
+		m.emit(context.Background(), s, session.EventError,
+			fmt.Sprintf("Session failed: %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
+			gitops.RedactToken(err.Error()))
+	}
+}
+
+// clearErrors resets a session's consecutive-error counter after a success.
+func (m *Manager) clearErrors(id string) {
+	_ = m.store.Update(id, func(x *session.Session) { x.ConsecutiveErrors = 0 })
 }
 
 // runInitialTask clones the repo, has Claude implement the feature, commits,
@@ -204,6 +313,12 @@ func (m *Manager) runInitialTask(id string) {
 	if s.IssueNumber != 0 {
 		log.Printf("session %s: picking up issue %s/%s#%d", id, s.Owner, s.Repo, s.IssueNumber)
 		if err := m.handleIssueTurn(ctx, prov, s, issuePrompt(s), nil); err != nil {
+			if le := agent.AsLimit(err); le != nil {
+				// Leave the session pending (working, no PR); the poll loop
+				// retries the initial turn once the agent's pause lifts.
+				m.pauseForLimit(le, id, m.agentName(s))
+				return
+			}
 			fail(err)
 		}
 		return
@@ -282,6 +397,12 @@ func (m *Manager) runInitialTask(id string) {
 	defer cancel()
 	res, err := m.runAgent(cctx, s, s.Workspace, prompt, "")
 	if err != nil {
+		if le := agent.AsLimit(err); le != nil {
+			// Leave the session pending (working, no PR); the poll loop retries
+			// the initial task once the agent's pause lifts.
+			m.pauseForLimit(le, id, m.agentName(s))
+			return
+		}
 		fail(err)
 		return
 	}
@@ -384,7 +505,7 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 		return session.Session{}, err
 	}
 	log.Printf("session %s: created for issue %s/%s#%d", id, iss.Owner, iss.Repo, iss.Number)
-	go m.runInitialTask(id)
+	m.startInitial(id)
 	return s, nil
 }
 
@@ -541,6 +662,17 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 	if len(answers) == 0 {
 		return nil
 	}
+
+	// Gate the turn like a PR work unit: skip (and retry on a later poll, since
+	// the comment cursor only advances on success) when no concurrency slot is
+	// free or the agent is paused for a usage limit.
+	agentName := m.agentName(s)
+	g := m.gateFor(agentName)
+	if !g.acquire() {
+		return nil
+	}
+	defer g.release()
+
 	log.Printf("session %s: %d new answer(s) on issue #%d", s.ID, len(answers), s.IssueNumber)
 	_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWorking })
 	if err := m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers); err != nil {
@@ -548,6 +680,11 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 		// next tick retries the same answers.
 		m.releaseWorkspace(s)
 		_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
+		if le := agent.AsLimit(err); le != nil {
+			// Not a real failure: hold this agent and retry once it refreshes.
+			m.pauseForLimit(le, s.ID, agentName)
+			return nil
+		}
 		return err
 	}
 	return nil
@@ -589,7 +726,21 @@ func (m *Manager) PollOnce() {
 		return
 	}
 	for _, s := range sessions {
+		// Relaunch pending initial tasks (freshly created, recovered after a
+		// restart, or deferred by a full slot / usage-limit pause). The gate
+		// makes this a no-op when there's nothing free to launch; it covers
+		// both prompt-driven and issue-driven sessions in their initial turn.
+		if s.Status == session.StatusWorking && s.PRNumber == 0 {
+			m.startInitial(s.ID)
+			continue
+		}
 		if s.Status != session.StatusWatching {
+			continue
+		}
+		// Don't poll the host for sessions whose agent is paused on a usage
+		// limit; the work is rediscovered (cursors don't advance) once the
+		// pause lifts.
+		if _, paused := m.gateFor(m.agentName(s)).paused(); paused {
 			continue
 		}
 		// A session watches its PR once one exists; before that, an
@@ -605,22 +756,9 @@ func (m *Manager) PollOnce() {
 		}
 		if checkErr != nil {
 			log.Printf("session %s: poll error: %v", s.ID, checkErr)
-			gaveUp := false
-			_ = m.store.Update(s.ID, func(x *session.Session) {
-				x.ConsecutiveErrors++
-				if x.ConsecutiveErrors >= m.cfg.MaxConsecutiveErrors {
-					x.Status = session.StatusError
-					x.Error = gitops.RedactToken(checkErr.Error())
-					gaveUp = true
-				}
-			})
-			if gaveUp {
-				m.emit(ctx, s, session.EventError,
-					fmt.Sprintf("Session failed: %s/%s", s.Owner, s.Repo),
-					gitops.RedactToken(checkErr.Error()))
-			}
+			m.noteError(s, checkErr)
 		} else {
-			_ = m.store.Update(s.ID, func(x *session.Session) { x.ConsecutiveErrors = 0 })
+			m.clearErrors(s.ID)
 		}
 	}
 }
@@ -738,7 +876,26 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	if len(feedback) == 0 && len(newCommits) == 0 {
 		return nil
 	}
-	return m.runWorkUnit(ctx, prov, s, feedback, newCommits, headSHA)
+
+	// Gate the work unit: skip (and retry on a later poll, since cursors only
+	// advance on success) when no concurrency slot is free or the agent is
+	// paused for a usage limit. The work unit runs inline, so it counts against
+	// the cap alongside any initial tasks running in goroutines.
+	agentName := m.agentName(s)
+	g := m.gateFor(agentName)
+	if !g.acquire() {
+		return nil
+	}
+	defer g.release()
+	if err := m.runWorkUnit(ctx, prov, s, feedback, newCommits, headSHA); err != nil {
+		if le := agent.AsLimit(err); le != nil {
+			// Not a real failure: hold this agent and retry once it refreshes.
+			m.pauseForLimit(le, s.ID, agentName)
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // runWorkUnit reopens the session for new activity: re-clone the PR branch,
@@ -896,7 +1053,7 @@ func (m *Manager) RecoverOnStartup() error {
 			// Never produced output yet (prompt-driven implementation, or an
 			// issue not yet assessed): restart from scratch.
 			log.Printf("session %s: restarting interrupted initial task", s.ID)
-			go m.runInitialTask(s.ID)
+			m.startInitial(s.ID)
 		}
 	}
 	return nil
