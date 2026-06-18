@@ -85,6 +85,7 @@ type Event struct {
 	Title     string    `json:"title"`
 	Message   string    `json:"message"`
 	PRURL     string    `json:"pr_url,omitempty"`
+	IssueURL  string    `json:"issue_url,omitempty"` // triggering issue; linked when there's no PR yet
 	CreatedAt time.Time `json:"created_at"`
 }
 

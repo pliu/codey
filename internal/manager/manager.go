@@ -153,6 +153,7 @@ func (m *Manager) emit(ctx context.Context, s session.Session, typ session.Event
 		Title:     title,
 		Message:   message,
 		PRURL:     s.PRURL,
+		IssueURL:  s.IssueURL,
 		CreatedAt: time.Now().UTC(),
 	}
 	m.notifier.Notify(ctx, e)
