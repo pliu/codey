@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"codey.pliu.github.com/internal/agent"
-	"codey.pliu.github.com/internal/hosting"
-	"codey.pliu.github.com/internal/session"
+	"github.com/pliu/codey/internal/agent"
+	"github.com/pliu/codey/internal/hosting"
+	"github.com/pliu/codey/internal/session"
 )
 
 // TestInitialTaskRetriesAfterLimit: when the agent reports a usage limit on the

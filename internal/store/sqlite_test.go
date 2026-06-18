@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"codey.pliu.github.com/internal/session"
+	"github.com/pliu/codey/internal/session"
 )
 
 func newTestStore(t *testing.T, path string) *SQLite {

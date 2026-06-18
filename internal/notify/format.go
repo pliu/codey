@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"strings"
 
-	"codey.pliu.github.com/internal/session"
+	"github.com/pliu/codey/internal/session"
 )
 
 // emoji gives each event type a glanceable prefix in chat.

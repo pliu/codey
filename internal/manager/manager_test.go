@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"codey.pliu.github.com/internal/agent"
-	"codey.pliu.github.com/internal/gitops"
-	"codey.pliu.github.com/internal/hosting"
-	"codey.pliu.github.com/internal/session"
-	"codey.pliu.github.com/internal/store"
+	"github.com/pliu/codey/internal/agent"
+	"github.com/pliu/codey/internal/gitops"
+	"github.com/pliu/codey/internal/hosting"
+	"github.com/pliu/codey/internal/session"
+	"github.com/pliu/codey/internal/store"
 )
 
 // --- fakes & helpers -------------------------------------------------------

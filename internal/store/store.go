@@ -1,7 +1,7 @@
 // Package store persists sessions so open sessions survive server restarts.
 package store
 
-import "codey.pliu.github.com/internal/session"
+import "github.com/pliu/codey/internal/session"
 
 // Store is the persistence interface for sessions.
 type Store interface {

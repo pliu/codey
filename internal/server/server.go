@@ -9,8 +9,8 @@ import (
 	"io/fs"
 	"net/http"
 
-	"codey.pliu.github.com/internal/manager"
-	"codey.pliu.github.com/internal/store"
+	"github.com/pliu/codey/internal/manager"
+	"github.com/pliu/codey/internal/store"
 )
 
 //go:embed web

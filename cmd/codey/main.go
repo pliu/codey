@@ -10,12 +10,12 @@ import (
 	"strconv"
 	"time"
 
-	"codey.pliu.github.com/internal/agent"
-	"codey.pliu.github.com/internal/hosting"
-	"codey.pliu.github.com/internal/manager"
-	"codey.pliu.github.com/internal/notify"
-	"codey.pliu.github.com/internal/server"
-	"codey.pliu.github.com/internal/store"
+	"github.com/pliu/codey/internal/agent"
+	"github.com/pliu/codey/internal/hosting"
+	"github.com/pliu/codey/internal/manager"
+	"github.com/pliu/codey/internal/notify"
+	"github.com/pliu/codey/internal/server"
+	"github.com/pliu/codey/internal/store"
 )
 
 func main() {

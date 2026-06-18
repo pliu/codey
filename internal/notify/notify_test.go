@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	"codey.pliu.github.com/internal/session"
+	"github.com/pliu/codey/internal/session"
 )
 
 type recorder struct {

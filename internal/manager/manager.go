@@ -20,12 +20,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"codey.pliu.github.com/internal/agent"
-	"codey.pliu.github.com/internal/gitops"
-	"codey.pliu.github.com/internal/hosting"
-	"codey.pliu.github.com/internal/notify"
-	"codey.pliu.github.com/internal/session"
-	"codey.pliu.github.com/internal/store"
+	"github.com/pliu/codey/internal/agent"
+	"github.com/pliu/codey/internal/gitops"
+	"github.com/pliu/codey/internal/hosting"
+	"github.com/pliu/codey/internal/notify"
+	"github.com/pliu/codey/internal/session"
+	"github.com/pliu/codey/internal/store"
 )
 
 // commentMarker tags every comment/PR body codey posts, so the poller can

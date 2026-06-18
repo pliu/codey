@@ -12,7 +12,7 @@ import (
 
 	"github.com/google/go-github/v68/github"
 
-	"codey.pliu.github.com/internal/session"
+	"github.com/pliu/codey/internal/session"
 )
 
 // GitHub implements Provider against the GitHub REST API.

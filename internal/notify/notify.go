@@ -6,7 +6,7 @@ package notify
 import (
 	"context"
 
-	"codey.pliu.github.com/internal/session"
+	"github.com/pliu/codey/internal/session"
 )
 
 // Notifier delivers a single event. Implementations must not block for long;

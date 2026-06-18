@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"time"
 
-	"codey.pliu.github.com/internal/session"
+	"github.com/pliu/codey/internal/session"
 )
 
 // Webhook POSTs each event as raw JSON (the session.Event shape) to an

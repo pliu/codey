@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"time"
 
-	"codey.pliu.github.com/internal/session"
+	"github.com/pliu/codey/internal/session"
 )
 
 // PR states returned by Provider.PRInfo.

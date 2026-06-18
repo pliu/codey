@@ -11,7 +11,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"codey.pliu.github.com/internal/session"
+	"github.com/pliu/codey/internal/session"
 )
 
 // SQLite stores each session as a JSON document in a sessions table. The

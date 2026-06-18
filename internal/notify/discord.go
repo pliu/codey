@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"time"
 
-	"codey.pliu.github.com/internal/session"
+	"github.com/pliu/codey/internal/session"
 )
 
 // discordContentLimit is the max length of a Discord webhook message.

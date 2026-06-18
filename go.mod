@@ -1,4 +1,4 @@
-module codey.pliu.github.com
+module github.com/pliu/codey
 
 go 1.25.4
 
