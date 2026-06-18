@@ -32,6 +32,14 @@ import (
 // ignore its own output even if author matching fails.
 const commentMarker = "<!-- codey -->"
 
+// reviewCommentBatchWindow is how long codey waits after the newest inline
+// review comment before working on a PR, so a burst of inline comments is
+// addressed in a single run instead of one run per comment. Whenever there are
+// unprocessed inline comments, the run waits out this window even if regular
+// comments or commits are also pending — they're swept up with the batch.
+// PRs with no pending inline comments are unaffected. See checkSession.
+const reviewCommentBatchWindow = 15 * time.Minute
+
 type Config struct {
 	Port                 string
 	GitHubToken          string
@@ -877,6 +885,21 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		return nil
 	}
 
+	// Batch inline review comments: when there are unprocessed inline comments,
+	// hold off until reviewCommentBatchWindow has passed since the newest one so
+	// a burst is addressed in a single run. This applies even when regular
+	// comments or commits are also pending — they're swept up with the batch
+	// once the window elapses. Cursors only advance on a completed work unit, so
+	// returning here just defers: the same feedback is re-fetched on each poll
+	// until the window passes.
+	if newest, ok := newestReviewCommentAt(feedback); ok {
+		if wait := reviewCommentBatchWindow - time.Since(newest); wait > 0 {
+			log.Printf("session %s: PR #%d holding %s after newest inline comment to batch review feedback",
+				s.ID, s.PRNumber, wait.Round(time.Second))
+			return nil
+		}
+	}
+
 	// Gate the work unit: skip (and retry on a later poll, since cursors only
 	// advance on success) when no concurrency slot is free or the agent is
 	// paused for a usage limit. The work unit runs inline, so it counts against
@@ -979,6 +1002,25 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		replySummary(feedback, newCommits))
 	log.Printf("session %s: replied on PR #%d", s.ID, s.PRNumber)
 	return nil
+}
+
+// newestReviewCommentAt returns the timestamp of the most recent inline review
+// comment (Kind "review_comment") in feedback, and whether any was present.
+// feedback isn't ordered by kind, so we scan for the max rather than assuming
+// the last element is the newest inline comment. See checkSession.
+func newestReviewCommentAt(feedback []session.Feedback) (time.Time, bool) {
+	var newest time.Time
+	var found bool
+	for _, f := range feedback {
+		if f.Kind != "review_comment" {
+			continue
+		}
+		found = true
+		if f.CreatedAt.After(newest) {
+			newest = f.CreatedAt
+		}
+	}
+	return newest, found
 }
 
 // replySummary describes, for a notification, what a work unit handled.

@@ -340,6 +340,104 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 	}
 }
 
+// rewindCursor moves a session's comment cursor into the past so tests can
+// place feedback at arbitrary ages relative to now (the cursor is otherwise
+// pinned to creation time, which would filter out backdated comments).
+func rewindCursor(t *testing.T, st store.Store, id string, d time.Duration) session.Session {
+	t.Helper()
+	if err := st.Update(id, func(x *session.Session) {
+		x.LastCheckedAt = time.Now().UTC().Add(-d)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := st.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestReviewCommentsBatchedUntilQuiet(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+	s = rewindCursor(t, st, s.ID, time.Hour)
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	called := false
+	m.runAgentOverride = func(ctx context.Context, wd, p, r string) (*agent.Result, error) {
+		called = true
+		return &agent.Result{SessionID: "cs-1", Result: "Addressed review."}, nil
+	}
+
+	// A recent inline comment is held, not run immediately.
+	fake.feedback = []session.Feedback{
+		{Kind: "review_comment", Author: "alice", Body: "nit: rename", CreatedAt: time.Now().UTC().Add(-2 * time.Minute)},
+	}
+	m.PollOnce()
+	if called {
+		t.Fatal("a recent inline comment should be batched, not run immediately")
+	}
+	if len(fake.posted) != 0 {
+		t.Fatalf("no reply expected while batching, got %v", fake.posted)
+	}
+	if s2, _, _ := st.Get(s.ID); !s2.LastCheckedAt.Equal(s.LastCheckedAt) {
+		t.Fatal("comment cursor must not advance while batching")
+	}
+
+	// Once the window has elapsed since the newest inline comment, it runs.
+	fake.feedback = []session.Feedback{
+		{Kind: "review_comment", Author: "alice", Body: "nit: rename", CreatedAt: time.Now().UTC().Add(-(reviewCommentBatchWindow + time.Minute))},
+	}
+	m.PollOnce()
+	waitStatus(t, st, s.ID, session.StatusWatching)
+	if !called {
+		t.Fatal("an inline comment older than the batch window should run")
+	}
+	if len(fake.posted) != 1 || !strings.Contains(fake.posted[0], "Addressed review.") {
+		t.Fatalf("expected one reply after the window elapsed, got %v", fake.posted)
+	}
+}
+
+func TestRegularCommentDoesNotBypassReviewBatch(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+	s = rewindCursor(t, st, s.ID, time.Hour)
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	called := false
+	m.runAgentOverride = func(ctx context.Context, wd, p, r string) (*agent.Result, error) {
+		called = true
+		return &agent.Result{SessionID: "cs-1", Result: "Done."}, nil
+	}
+
+	// A regular comment alongside a recent inline comment is still held: the
+	// window keys off the inline comment, and the regular one is swept up later.
+	now := time.Now().UTC()
+	fake.feedback = []session.Feedback{
+		{Kind: "comment", Author: "alice", Body: "looks good overall", CreatedAt: now.Add(-2 * time.Minute)},
+		{Kind: "review_comment", Author: "alice", Body: "nit here", CreatedAt: now.Add(-1 * time.Minute)},
+	}
+	m.PollOnce()
+	if called {
+		t.Fatal("a regular comment must not bypass the inline-comment batch window")
+	}
+
+	// A regular comment with no pending inline comment runs immediately, even
+	// though it is recent.
+	fake.feedback = []session.Feedback{
+		{Kind: "comment", Author: "alice", Body: "please fix", CreatedAt: time.Now().UTC().Add(-1 * time.Minute)},
+	}
+	m.PollOnce()
+	waitStatus(t, st, s.ID, session.StatusWatching)
+	if !called {
+		t.Fatal("a regular comment with no inline comments should run immediately")
+	}
+}
+
 func TestCommentsFilteredByMarkerNotAuthor(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st := newTestManager(t, fake)
