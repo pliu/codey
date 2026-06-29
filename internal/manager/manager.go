@@ -489,7 +489,7 @@ func (m *Manager) runInitialTask(id string) {
 	}
 	m.emit(ctx, s, session.EventPROpened,
 		fmt.Sprintf("%s: %s/%s #%d", kind, s.Owner, s.Repo, num), title)
-	log.Printf("session %s: opened PR #%d %s", id, num, url)
+	log.Printf("session %s: opened PR %s/%s#%d %s", id, s.Owner, s.Repo, num, url)
 }
 
 // createIssueSession starts an issue-driven session for a labeled issue.
@@ -600,7 +600,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 		m.emit(ctx, s, session.EventReplied,
 			fmt.Sprintf("Clarification needed on %s/%s#%d", s.Owner, s.Repo, s.IssueNumber),
 			"codey asked clarifying questions on the issue.")
-		log.Printf("session %s: asked clarifying questions on issue #%d", s.ID, s.IssueNumber)
+		log.Printf("session %s: asked clarifying questions on issue %s/%s#%d", s.ID, s.Owner, s.Repo, s.IssueNumber)
 		return nil
 	}
 
@@ -632,7 +632,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	m.emit(ctx, s, session.EventPROpened,
 		fmt.Sprintf("Pull request opened for issue #%d: %s/%s #%d", s.IssueNumber, s.Owner, s.Repo, num),
 		titleFromPrompt(s.Prompt))
-	log.Printf("session %s: opened PR #%d for issue #%d", s.ID, num, s.IssueNumber)
+	log.Printf("session %s: opened PR %s/%s#%d for issue %s/%s#%d", s.ID, s.Owner, s.Repo, num, s.Owner, s.Repo, s.IssueNumber)
 	return nil
 }
 
@@ -648,7 +648,7 @@ func (m *Manager) releaseIssue(ctx context.Context, prov hosting.Provider, s ses
 	}
 	if m.cfg.IssueLabel != "" {
 		if err := prov.RemoveLabel(ctx, s.Owner, s.Repo, s.IssueNumber, m.cfg.IssueLabel); err != nil {
-			log.Printf("session %s: remove label %q from issue #%d: %v", s.ID, m.cfg.IssueLabel, s.IssueNumber, err)
+			log.Printf("session %s: remove label %q from issue %s/%s#%d: %v", s.ID, m.cfg.IssueLabel, s.Owner, s.Repo, s.IssueNumber, err)
 		}
 	}
 }
@@ -665,7 +665,7 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 		return err
 	}
 	if state == hosting.IssueClosed {
-		log.Printf("session %s: issue #%d closed without a PR, session done", s.ID, s.IssueNumber)
+		log.Printf("session %s: issue %s/%s#%d closed without a PR, session done", s.ID, s.Owner, s.Repo, s.IssueNumber)
 		m.finish(s, session.StatusClosed)
 		return nil
 	}
@@ -695,7 +695,7 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 	}
 	defer g.release()
 
-	log.Printf("session %s: %d new answer(s) on issue #%d", s.ID, len(answers), s.IssueNumber)
+	log.Printf("session %s: %d new answer(s) on issue %s/%s#%d", s.ID, len(answers), s.Owner, s.Repo, s.IssueNumber)
 	_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWorking })
 	if err := m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers); err != nil {
 		// Leave the comment cursor unadvanced and return to watching so the
@@ -854,11 +854,11 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	}
 	switch state {
 	case hosting.PRMerged:
-		log.Printf("session %s: PR #%d merged, session done", s.ID, s.PRNumber)
+		log.Printf("session %s: PR %s/%s#%d merged, session done", s.ID, s.Owner, s.Repo, s.PRNumber)
 		m.finish(s, session.StatusMerged)
 		return nil
 	case hosting.PRClosed:
-		log.Printf("session %s: PR #%d closed without merge, session done", s.ID, s.PRNumber)
+		log.Printf("session %s: PR %s/%s#%d closed without merge, session done", s.ID, s.Owner, s.Repo, s.PRNumber)
 		if s.IssueNumber != 0 {
 			m.releaseIssue(ctx, prov, s)
 		}
@@ -913,8 +913,8 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	// returning here just defers — the same feedback is re-fetched on each poll
 	// until the window passes.
 	if wait := reviewBatchWait(feedback, time.Now()); wait > 0 {
-		log.Printf("session %s: PR #%d holding %s after newest inline comment to batch review feedback",
-			s.ID, s.PRNumber, wait.Round(time.Second))
+		log.Printf("session %s: PR %s/%s#%d holding %s after newest inline comment to batch review feedback",
+			s.ID, s.Owner, s.Repo, s.PRNumber, wait.Round(time.Second))
 		return nil
 	}
 
@@ -943,8 +943,8 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 // resume the Claude Code conversation with the new comments and/or commits,
 // push any resulting changes, and post Claude's reply on the PR.
 func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, newCommits []session.Commit, headSHA string) error {
-	log.Printf("session %s: reopening for PR #%d (%d comment(s), %d external commit(s))",
-		s.ID, s.PRNumber, len(feedback), len(newCommits))
+	log.Printf("session %s: reopening for PR %s/%s#%d (%d comment(s), %d external commit(s))",
+		s.ID, s.Owner, s.Repo, s.PRNumber, len(feedback), len(newCommits))
 	_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWorking })
 	// On failure, release the workspace and go back to watching; cursors only
 	// advance on success, so the next poll retries the same activity.
@@ -1018,7 +1018,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	m.emit(ctx, s, session.EventReplied,
 		fmt.Sprintf("Replied on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
 		replySummary(feedback, newCommits))
-	log.Printf("session %s: replied on PR #%d", s.ID, s.PRNumber)
+	log.Printf("session %s: replied on PR %s/%s#%d", s.ID, s.Owner, s.Repo, s.PRNumber)
 	return nil
 }
 
