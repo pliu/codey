@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -701,17 +702,64 @@ func TestEmitsErrorEvent(t *testing.T) {
 	// No bare repo and EnsureRepo not applicable: clone of a nonexistent path
 	// fails, driving the session into error.
 	fake := &fakeProvider{bare: filepath.Join(t.TempDir(), "does-not-exist.git")}
-	_, st, rec := newTestManagerEmitError(t, fake)
+	m, st, rec := newTestManagerEmitError(t, fake)
 	_ = st
 
+	// The clone fails every attempt, so the session retries (driven by the poll
+	// loop) until MaxConsecutiveErrors, then emits the error event and gives up.
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if slices.Contains(rec.types(), session.EventError) {
 			return
 		}
+		m.PollOnce()
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatal("expected an error event")
+}
+
+// TestInitialTaskRetriesTransientFailure verifies that a one-off agent failure
+// (e.g. claude exiting 1) doesn't kill the session: the poll loop relaunches the
+// initial task and the retry succeeds.
+func TestInitialTaskRetriesTransientFailure(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+
+	var calls atomic.Int32
+	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
+		if calls.Add(1) == 1 {
+			return nil, fmt.Errorf("claude failed: exit status 1")
+		}
+		if err := os.WriteFile(filepath.Join(wd, "feature.txt"), []byte("v1\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-1", Result: "done", CostUSD: 0.01}, nil
+	}
+
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, ok, _ := st.Get(s.ID)
+		if ok && cur.Status == session.StatusWatching {
+			if calls.Load() < 2 {
+				t.Fatalf("expected a retry, agent ran %d time(s)", calls.Load())
+			}
+			if cur.ConsecutiveErrors != 0 {
+				t.Fatalf("expected error counter reset after success, got %d", cur.ConsecutiveErrors)
+			}
+			return
+		}
+		if ok && cur.Status == session.StatusError {
+			t.Fatalf("session errored instead of retrying: %s", cur.Error)
+		}
+		m.PollOnce()
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for the retried initial task to succeed")
 }
 
 // newTestManagerEmitError starts a session whose initial clone fails.

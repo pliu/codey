@@ -69,7 +69,7 @@ Configuration (env vars):
 | `DEFAULT_AGENT` | `claude` | Agent for sessions that don't specify one (`claude` or `codex`) |
 | `CODEX_MODEL` | *(codex default)* | Optional model override for Codex |
 | `ISSUE_LABEL` | `codey` | Label that makes codey pick up an issue (empty disables issue watching) |
-| `MAX_CONSECUTIVE_ERRORS` | `5` | Poll failures before a session is marked `error` |
+| `MAX_CONSECUTIVE_ERRORS` | `5` | Consecutive failures (initial task or poll) before a session is marked `error` |
 | `MAX_CONCURRENCY` | `1` | Max sessions per agent running at once (`0` = unlimited) |
 | `LIMIT_COOLDOWN` | `1h` | How long to pause an agent after a usage limit when no reset time is reported |
 | `DISCORD_WEBHOOK_URL` | *(none)* | Discord channel incoming-webhook URL for notifications |
@@ -142,7 +142,7 @@ working -> watching <-> working -> merged | closed
     \_____________________________-> error
 ```
 
-1. **working (initial)** — clone repo into `DATA_DIR/workspaces/{id}`, branch `codey/{id}`, run the session's coding agent (`claude -p` or `codex exec`) with the prompt. The server commits, pushes, and opens the PR; the agent's final message becomes the PR description. The workspace is then deleted.
+1. **working (initial)** — clone repo into `DATA_DIR/workspaces/{id}`, branch `codey/{id}`, run the session's coding agent (`claude -p` or `codex exec`) with the prompt. The server commits, pushes, and opens the PR; the agent's final message becomes the PR description. The workspace is then deleted. A failed attempt (e.g. the agent exits non-zero) isn't fatal on its own: the session stays pending and the poll loop relaunches it, only marking the session `error` after `MAX_CONSECUTIVE_ERRORS` consecutive failures. Usage-limit failures are handled separately (see below) and don't count toward that.
 2. **watching** — no workspace; a poller checks the PR every `POLL_INTERVAL` for merge/close, new feedback (conversation comments, inline review comments, review summaries — ignoring codey's own, which it recognizes by a hidden `<!-- codey -->` marker stamped into every comment it posts, *not* by author — so you can run codey under your own account and it still picks up your comments), and new commits (head SHA changed; codey's own commits are filtered out by committer identity). To avoid reopening once per line of a review, **inline review comments are debounced**: while any are pending, the work unit waits until they've been quiet for 15 minutes (each new inline comment resets the timer), then handles the whole batch — sweeping up any conversation comments or commits that arrived in the meantime — in a single pass. A lone conversation comment or new commit, with no inline comments pending, is acted on at the next poll as before.
 3. **working (reopened)** — on new activity, the PR branch is re-cloned and the same Claude Code conversation is resumed via `claude --resume <session-id>`. Comments are addressed (with code changes pushed if needed); external commits are reviewed with feedback only. Claude's reply is posted as a single PR comment, cursors (comment timestamp + head SHA) advance, and the workspace is deleted again.
 4. **merged / closed** — the PR was merged or closed; the session ends.
