@@ -292,12 +292,28 @@ func (m *Manager) clearErrors(id string) {
 // pushes, opens the PR, then releases the workspace and starts watching.
 func (m *Manager) runInitialTask(id string) {
 	ctx := context.Background()
+	// A failed initial task isn't fatal on the first stumble: leave the session
+	// pending (working, no PR) and let the poll loop relaunch it, counting
+	// failures until MaxConsecutiveErrors before giving up. This mirrors how the
+	// poll loop retries watched-PR work (noteError) and how usage-limit pauses
+	// resume, so a transient agent error (e.g. claude exiting 1) gets another
+	// shot rather than killing the session outright.
 	fail := func(err error) {
-		log.Printf("session %s: initial task failed: %v", id, err)
+		gaveUp := false
 		_ = m.store.Update(id, func(s *session.Session) {
-			s.Status = session.StatusError
-			s.Error = gitops.RedactToken(err.Error())
+			s.ConsecutiveErrors++
+			if s.ConsecutiveErrors >= m.cfg.MaxConsecutiveErrors {
+				s.Status = session.StatusError
+				s.Error = gitops.RedactToken(err.Error())
+				gaveUp = true
+			}
 		})
+		if !gaveUp {
+			log.Printf("session %s: initial task failed, will retry: %v", id, err)
+			return
+		}
+		log.Printf("session %s: initial task failed, giving up after %d attempts: %v",
+			id, m.cfg.MaxConsecutiveErrors, err)
 		if cur, ok, _ := m.store.Get(id); ok {
 			m.emit(ctx, cur, session.EventError, "Session failed", gitops.RedactToken(err.Error()))
 		}
@@ -468,6 +484,7 @@ func (m *Manager) runInitialTask(id string) {
 		x.Status = session.StatusWatching
 		x.LastHeadSHA = pushedSHA
 		x.LastCheckedAt = time.Now().UTC()
+		x.ConsecutiveErrors = 0
 	})
 	m.releaseWorkspace(s)
 	s.PRURL = url
@@ -583,6 +600,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 		_ = m.store.Update(s.ID, func(x *session.Session) {
 			x.Status = session.StatusWatching
 			x.LastCheckedAt = cursor
+			x.ConsecutiveErrors = 0
 		})
 		m.releaseWorkspace(s)
 		m.emit(ctx, s, session.EventReplied,
@@ -612,6 +630,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 		x.Status = session.StatusWatching
 		x.LastHeadSHA = pushedSHA
 		x.LastCheckedAt = time.Now().UTC()
+		x.ConsecutiveErrors = 0
 	})
 	m.releaseWorkspace(s)
 	s.PRURL = url
