@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -33,6 +34,7 @@ type fakeProvider struct {
 	bare          string // clone URL: path of the local bare repo
 	state         string // PRInfo state
 	headSHA       string // PRInfo head
+	prInfoErr     error  // when set, PRInfo returns this error
 	feedback      []session.Feedback
 	commits       []session.Commit // CompareCommits result
 	posted        []string
@@ -82,6 +84,9 @@ func (f *fakeProvider) ListIssueCommentsSince(ctx context.Context, owner, repo s
 	return out, nil
 }
 func (f *fakeProvider) PRInfo(ctx context.Context, owner, repo string, number int) (string, string, error) {
+	if f.prInfoErr != nil {
+		return "", "", f.prInfoErr
+	}
 	return f.state, f.headSHA, nil
 }
 func (f *fakeProvider) ListFeedbackSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Feedback, error) {
@@ -547,6 +552,38 @@ func TestMergeClosesSession(t *testing.T) {
 	m, st := newTestManager(t, fake)
 	s := startSession(t, m, st)
 
+	fake.state = hosting.PRMerged
+	m.PollOnce()
+	waitStatus(t, st, s.ID, session.StatusMerged)
+}
+
+// TestPollIgnoresTransientNetworkError verifies that connectivity failures
+// while polling a watched PR (e.g. the machine is offline) don't count toward
+// the error budget: the session stays watching, never flipping to error, and
+// recovers automatically once the host is reachable again.
+func TestPollIgnoresTransientNetworkError(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+
+	// Mimic the "no such host" DNS failure from the issue, wrapped like PRInfo
+	// wraps it. MaxConsecutiveErrors is 3, so poll well past it.
+	fake.prInfoErr = fmt.Errorf("get PR #%d: %w", s.PRNumber,
+		&net.DNSError{Err: "no such host", Name: "api.github.com", IsNotFound: true})
+	for range 5 {
+		m.PollOnce()
+	}
+
+	cur, _, _ := st.Get(s.ID)
+	if cur.Status != session.StatusWatching {
+		t.Fatalf("status = %q, want watching (transient network error must not error the session)", cur.Status)
+	}
+	if cur.ConsecutiveErrors != 0 {
+		t.Fatalf("ConsecutiveErrors = %d, want 0 (network outage must not count against the budget)", cur.ConsecutiveErrors)
+	}
+
+	// Connectivity restored: the next poll proceeds normally.
+	fake.prInfoErr = nil
 	fake.state = hosting.PRMerged
 	m.PollOnce()
 	waitStatus(t, st, s.ID, session.StatusMerged)
