@@ -25,18 +25,10 @@ By default only "needs review" events (PR opened / replied) are delivered; set `
 
 ## Rerunning a failed session
 
-A session retries transient failures automatically and only lands in `error` after `MAX_CONSECUTIVE_ERRORS` consecutive failures. From there you can retry it manually; it clears the error and re-enters the poll loop's retry path (a session that already opened a PR goes back to watching, where the poller re-discovers the activity it failed on; one that never produced output restarts its initial task). Three ways:
+A session retries transient failures automatically and only lands in `error` after `MAX_CONSECUTIVE_ERRORS` consecutive failures. From there you can retry it manually; it clears the error and re-enters the poll loop's retry path (a session that already opened a PR goes back to watching, where the poller re-discovers the activity it failed on; one that never produced output restarts its initial task). Two ways:
 
 - **Web UI** — click the **rerun** link on an `error` card.
 - **HTTP** — `curl -X POST localhost:8080/api/sessions/{id}/rerun`.
-- **Discord** — a `/rerun session:<session-id>` slash command. This is *inbound* and needs a Discord **application** (separate from the outbound `DISCORD_WEBHOOK_URL`): in the [Developer Portal](https://discord.com/developers/applications), set `DISCORD_PUBLIC_KEY` to your app's public key and point its **Interactions Endpoint URL** at `https://<your-host>/discord/interactions`. codey verifies every request's Ed25519 signature (Discord rejects an endpoint that doesn't). Register the command once with the Discord API, e.g.:
-
-  ```sh
-  curl -X POST "https://discord.com/api/v10/applications/$APP_ID/commands" \
-    -H "Authorization: Bot $BOT_TOKEN" -H "Content-Type: application/json" \
-    -d '{"name":"rerun","description":"Retry a failed codey session",
-         "options":[{"type":3,"name":"session","description":"Session id","required":true}]}'
-  ```
 
 ## Issue watching
 
@@ -88,7 +80,6 @@ Configuration (env vars):
 | `MAX_CONCURRENCY` | `1` | Max sessions per agent running at once (`0` = unlimited) |
 | `LIMIT_COOLDOWN` | `1h` | How long to pause an agent after a usage limit when no reset time is reported |
 | `DISCORD_WEBHOOK_URL` | *(none)* | Discord channel incoming-webhook URL for notifications |
-| `DISCORD_PUBLIC_KEY` | *(none)* | Discord application public key; enables the inbound `/rerun` slash command at `POST /discord/interactions` |
 | `NOTIFY_ALL_EVENTS` | *(unset)* | If set, deliver all events, not just "needs review" |
 
 ## API
