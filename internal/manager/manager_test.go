@@ -558,16 +558,16 @@ func TestMergeClosesSession(t *testing.T) {
 }
 
 // TestPollIgnoresTransientNetworkError verifies that connectivity failures
-// while polling a watched PR (e.g. the machine is offline) don't count toward
-// the error budget: the session stays watching, never flipping to error, and
-// recovers automatically once the host is reachable again.
-func TestPollIgnoresTransientNetworkError(t *testing.T) {
+// while polling a watched PR (e.g. the machine is offline, or GitHub returns a
+// transient 5xx) never flip the session into error: it stays watching, no
+// matter how many times the poll fails, and recovers once the host is reachable.
+func TestPollRetriesTransientError(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st := newTestManager(t, fake)
 	s := startSession(t, m, st)
 
 	// Mimic the "no such host" DNS failure from the issue, wrapped like PRInfo
-	// wraps it. MaxConsecutiveErrors is 3, so poll well past it.
+	// wraps it. Poll repeatedly; the session must never error.
 	fake.prInfoErr = fmt.Errorf("get PR #%d: %w", s.PRNumber,
 		&net.DNSError{Err: "no such host", Name: "api.github.com", IsNotFound: true})
 	for range 5 {
@@ -576,10 +576,7 @@ func TestPollIgnoresTransientNetworkError(t *testing.T) {
 
 	cur, _, _ := st.Get(s.ID)
 	if cur.Status != session.StatusWatching {
-		t.Fatalf("status = %q, want watching (transient network error must not error the session)", cur.Status)
-	}
-	if cur.ConsecutiveErrors != 0 {
-		t.Fatalf("ConsecutiveErrors = %d, want 0 (network outage must not count against the budget)", cur.ConsecutiveErrors)
+		t.Fatalf("status = %q, want watching (transient poll error must not error the session)", cur.Status)
 	}
 
 	// Connectivity restored: the next poll proceeds normally.
@@ -587,6 +584,32 @@ func TestPollIgnoresTransientNetworkError(t *testing.T) {
 	fake.state = hosting.PRMerged
 	m.PollOnce()
 	waitStatus(t, st, s.ID, session.StatusMerged)
+}
+
+// TestPollFailsWhenResourceGone verifies the one exception: when the PR (or
+// issue/repo) no longer exists, watching it can never succeed, so the session
+// is failed and an error event is emitted.
+func TestPollFailsWhenResourceGone(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, rec := newTestManagerN(t, fake)
+	m.runAgentOverride = agentStub("Implemented the feature.", map[string]string{"feature.txt": "v1\n"})
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = waitStatus(t, st, s.ID, session.StatusWatching)
+
+	// The PR was deleted: PRInfo wraps hosting.ErrNotFound.
+	fake.prInfoErr = fmt.Errorf("get PR #%d: %w: 404 Not Found", s.PRNumber, hosting.ErrNotFound)
+	m.PollOnce()
+
+	cur := waitStatus(t, st, s.ID, session.StatusError)
+	if cur.Error == "" {
+		t.Fatal("expected an error message recorded on the session")
+	}
+	if !slices.Contains(rec.types(), session.EventError) {
+		t.Fatalf("expected an error event, got %v", rec.types())
+	}
 }
 
 func TestRerunRevivesErroredSession(t *testing.T) {

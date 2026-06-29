@@ -13,13 +13,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/pliu/codey/internal/agent"
@@ -265,52 +263,23 @@ func (m *Manager) startInitial(id string) {
 	}()
 }
 
-// noteError records a failed work unit / poll, marking the session failed once
-// it crosses MaxConsecutiveErrors. Usage-limit failures are handled separately
-// (pauseForLimit) and never reach here.
-func (m *Manager) noteError(s session.Session, err error) {
-	gaveUp := false
+// failPoll marks a watched session as failed and notifies. It is used only for
+// terminal poll failures — the PR, issue, or repository no longer exists — so
+// there is nothing left to watch. Every other poll failure is treated as
+// transient and retried (see PollOnce), so a network outage or a GitHub blip
+// never lands a just-waiting session in the error state.
+func (m *Manager) failPoll(s session.Session, err error) {
+	msg := gitops.RedactToken(err.Error())
 	_ = m.store.Update(s.ID, func(x *session.Session) {
-		x.ConsecutiveErrors++
-		if x.ConsecutiveErrors >= m.cfg.MaxConsecutiveErrors {
-			x.Status = session.StatusError
-			x.Error = gitops.RedactToken(err.Error())
-			gaveUp = true
-		}
+		x.Status = session.StatusError
+		x.Error = msg
 	})
-	if gaveUp {
-		m.emit(context.Background(), s, session.EventError,
-			fmt.Sprintf("Session failed: %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
-			gitops.RedactToken(err.Error()))
+	ref := s.PRNumber
+	if ref == 0 {
+		ref = s.IssueNumber
 	}
-}
-
-// clearErrors resets a session's consecutive-error counter after a success.
-func (m *Manager) clearErrors(id string) {
-	_ = m.store.Update(id, func(x *session.Session) { x.ConsecutiveErrors = 0 })
-}
-
-// transientNetworkError reports whether err is a connectivity failure (DNS
-// lookup failure, connection refused/reset, host unreachable, timeout) rather
-// than a problem with the session itself. The host being unreachable — e.g. the
-// machine is offline — affects every session at once, so it must not count
-// against a session's error budget and push a perfectly healthy, just-waiting
-// session into the error state. The next poll retries once connectivity returns.
-func transientNetworkError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return true
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	return errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.EHOSTUNREACH) ||
-		errors.Is(err, syscall.ENETUNREACH)
+	m.emit(context.Background(), s, session.EventError,
+		fmt.Sprintf("Session failed: %s/%s #%d", s.Owner, s.Repo, ref), msg)
 }
 
 // runInitialTask clones the repo, has Claude implement the feature, commits,
@@ -808,19 +777,19 @@ func (m *Manager) PollOnce() {
 			continue
 		}
 		if checkErr != nil {
-			if transientNetworkError(checkErr) {
-				// Connectivity failure (e.g. the machine is offline), not a
-				// session problem: skip without counting it toward the error
-				// budget. The PR is just waiting; the next poll retries it.
-				log.Printf("session %s: poll skipped, host unreachable: %v", s.ID, checkErr)
+			if errors.Is(checkErr, hosting.ErrNotFound) {
+				// The PR, issue, or repo is gone; watching it can never succeed,
+				// so fail the session and surface it.
+				log.Printf("session %s: poll error, no longer exists: %v", s.ID, checkErr)
+				m.failPoll(s, checkErr)
 				continue
 			}
-			log.Printf("session %s: poll error: %v", s.ID, checkErr)
-			m.noteError(s, checkErr)
-		} else if s.ConsecutiveErrors != 0 {
-			// Only write when there's actually a counter to reset, so a healthy
-			// session isn't re-serialized (and its UpdatedAt bumped) every tick.
-			m.clearErrors(s.ID)
+			// Any other failure (network outage, rate limit, transient 5xx) is
+			// not the session's fault and is assumed to clear on its own: log and
+			// retry on the next tick without flipping the session into error. The
+			// PR is just waiting; cursors only advance on success, so nothing is
+			// lost.
+			log.Printf("session %s: poll error, will retry: %v", s.ID, checkErr)
 		}
 	}
 }
