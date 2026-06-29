@@ -273,9 +273,13 @@ async function loadAgents() {
     const r = await fetch("/api/agents");
     const data = await r.json();
     const sel = $("agent");
-    sel.innerHTML = (data.agents || []).map((a) =>
-      `<option value="${esc(a)}"${a === data.default ? " selected" : ""}>${esc(a)}</option>`
-    ).join("");
+    // The empty-valued "Auto" option leaves the agent unspecified, so the server
+    // picks one at random from the agents not currently paused on a usage limit.
+    const opts = ['<option value="" selected>Auto (random available)</option>'];
+    for (const a of (data.agents || [])) {
+      opts.push(`<option value="${esc(a)}">${esc(a)}</option>`);
+    }
+    sel.innerHTML = opts.join("");
   } catch (e) {}
 }
 

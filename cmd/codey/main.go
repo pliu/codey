@@ -33,9 +33,10 @@ func main() {
 	registry := hosting.NewRegistry(hosting.NewGitHub(cfg.GitHubToken))
 
 	// Coding agents. Both are always registered; whether the CLI is installed
-	// is discovered when a session runs. DEFAULT_AGENT picks the default for
-	// sessions that don't specify one; CODEX_MODEL optionally overrides Codex's
-	// model.
+	// is discovered when a session runs. A session that doesn't name an agent
+	// gets one chosen at random from those not currently paused on a usage
+	// limit; DEFAULT_AGENT is the fallback when every agent is paused. CODEX_MODEL
+	// optionally overrides Codex's model.
 	defaultAgent := envOr("DEFAULT_AGENT", "claude")
 	agents := agent.NewRegistry(defaultAgent,
 		agent.ClaudeCode{},
