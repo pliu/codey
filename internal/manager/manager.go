@@ -1070,6 +1070,53 @@ func (m *Manager) finish(s session.Session, status session.Status) {
 	}
 }
 
+// Rerun revives a session that gave up (status error), clearing the error and
+// putting it back into the poll loop's retry path. It's the manual companion to
+// the automatic retry: triggered from the web UI or a Discord slash command for
+// a session that exhausted MaxConsecutiveErrors. Sessions that aren't in the
+// error state (still working, watching, merged, or closed) are left untouched.
+func (m *Manager) Rerun(id string) error {
+	s, ok, err := m.store.Get(id)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("session %s not found", id)
+	}
+	if s.Status != session.StatusError {
+		return fmt.Errorf("session %s is %s, not error; nothing to rerun", id, s.Status)
+	}
+	_ = m.store.Update(id, func(x *session.Session) {
+		x.ConsecutiveErrors = 0
+		x.Error = ""
+	})
+	s.ConsecutiveErrors, s.Error = 0, ""
+	log.Printf("session %s: manual rerun requested", id)
+	m.resume(s)
+	return nil
+}
+
+// resume re-pends a session into the poll loop's work path based on how far it
+// got. A session that already opened a PR, or an issue session that already ran
+// a turn, goes back to watching — the poller re-discovers the activity it
+// failed on, since cursors only advance on success. One that never produced
+// output restarts its initial task from scratch. Shared by startup recovery and
+// the manual rerun.
+func (m *Manager) resume(s session.Session) {
+	switch {
+	case s.PRNumber != 0:
+		log.Printf("session %s: resuming work unit via watching", s.ID)
+		_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
+	case s.IssueNumber != 0 && s.AgentSessionID != "":
+		log.Printf("session %s: resuming issue turn via watching", s.ID)
+		_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
+	default:
+		log.Printf("session %s: (re)starting initial task", s.ID)
+		_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWorking })
+		m.startInitial(s.ID)
+	}
+}
+
 // CloseSession manually closes an open session (DELETE /sessions/{id}).
 func (m *Manager) CloseSession(id string) error {
 	s, ok, err := m.store.Get(id)
@@ -1097,24 +1144,12 @@ func (m *Manager) RecoverOnStartup() error {
 		if s.Status != session.StatusWorking {
 			continue
 		}
-		switch {
-		case s.PRNumber != 0:
-			// Mid work-unit on a PR. Cursors only advance on success, so the
-			// poller re-discovers the activity; the CompareCommits committer
-			// guard keeps an already-pushed result from being re-reviewed.
-			log.Printf("session %s: work unit was interrupted; poller will retry", s.ID)
-			_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
-		case s.IssueNumber != 0 && s.AgentSessionID != "":
-			// Issue session that already ran at least one turn (mid-resume).
-			// Revert to watching; checkIssue retries the unprocessed answers.
-			log.Printf("session %s: issue turn was interrupted; poller will retry", s.ID)
-			_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
-		default:
-			// Never produced output yet (prompt-driven implementation, or an
-			// issue not yet assessed): restart from scratch.
-			log.Printf("session %s: restarting interrupted initial task", s.ID)
-			m.startInitial(s.ID)
-		}
+		// Interrupted mid-flight. resume sends it back to watching (the poller
+		// re-discovers the activity; cursors only advance on success, and the
+		// CompareCommits committer guard keeps an already-pushed result from
+		// being re-reviewed) or restarts the initial task from scratch.
+		log.Printf("session %s: interrupted by shutdown; resuming", s.ID)
+		m.resume(s)
 	}
 	return nil
 }
