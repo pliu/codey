@@ -13,11 +13,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/pliu/codey/internal/agent"
@@ -286,6 +288,29 @@ func (m *Manager) noteError(s session.Session, err error) {
 // clearErrors resets a session's consecutive-error counter after a success.
 func (m *Manager) clearErrors(id string) {
 	_ = m.store.Update(id, func(x *session.Session) { x.ConsecutiveErrors = 0 })
+}
+
+// transientNetworkError reports whether err is a connectivity failure (DNS
+// lookup failure, connection refused/reset, host unreachable, timeout) rather
+// than a problem with the session itself. The host being unreachable — e.g. the
+// machine is offline — affects every session at once, so it must not count
+// against a session's error budget and push a perfectly healthy, just-waiting
+// session into the error state. The next poll retries once connectivity returns.
+func transientNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH)
 }
 
 // runInitialTask clones the repo, has Claude implement the feature, commits,
@@ -783,6 +808,13 @@ func (m *Manager) PollOnce() {
 			continue
 		}
 		if checkErr != nil {
+			if transientNetworkError(checkErr) {
+				// Connectivity failure (e.g. the machine is offline), not a
+				// session problem: skip without counting it toward the error
+				// budget. The PR is just waiting; the next poll retries it.
+				log.Printf("session %s: poll skipped, host unreachable: %v", s.ID, checkErr)
+				continue
+			}
 			log.Printf("session %s: poll error: %v", s.ID, checkErr)
 			m.noteError(s, checkErr)
 		} else if s.ConsecutiveErrors != 0 {
