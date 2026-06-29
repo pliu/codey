@@ -2,6 +2,7 @@ package hosting
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -14,6 +15,13 @@ import (
 
 	"github.com/pliu/codey/internal/session"
 )
+
+// isNotFound reports whether err is a GitHub 404, i.e. the resource (PR, issue,
+// or repo) doesn't exist or is no longer accessible to this token.
+func isNotFound(err error) bool {
+	var ge *github.ErrorResponse
+	return errors.As(err, &ge) && ge.Response != nil && ge.Response.StatusCode == http.StatusNotFound
+}
 
 // GitHub implements Provider against the GitHub REST API.
 type GitHub struct {
@@ -115,6 +123,9 @@ func (c *GitHub) CreatePR(ctx context.Context, owner, repo, title, body, head, b
 func (c *GitHub) PRInfo(ctx context.Context, owner, repo string, number int) (state, headSHA string, err error) {
 	pr, _, err := c.gh.PullRequests.Get(ctx, owner, repo, number)
 	if err != nil {
+		if isNotFound(err) {
+			return "", "", fmt.Errorf("get PR #%d: %w: %v", number, ErrNotFound, err)
+		}
 		return "", "", fmt.Errorf("get PR #%d: %w", number, err)
 	}
 	headSHA = pr.GetHead().GetSHA()
@@ -323,6 +334,9 @@ func ownerRepoFromURL(repoURL string) (owner, repo string) {
 func (c *GitHub) IssueState(ctx context.Context, owner, repo string, number int) (string, error) {
 	iss, _, err := c.gh.Issues.Get(ctx, owner, repo, number)
 	if err != nil {
+		if isNotFound(err) {
+			return "", fmt.Errorf("get issue #%d: %w: %v", number, ErrNotFound, err)
+		}
 		return "", fmt.Errorf("get issue #%d: %w", number, err)
 	}
 	if iss.GetState() == "closed" {

@@ -6,11 +6,19 @@ package hosting
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/pliu/codey/internal/session"
 )
+
+// ErrNotFound is returned (wrapped) by a Provider when the PR, issue, or
+// repository it was asked about no longer exists. The poll loop treats this as
+// terminal — there is nothing left to watch — whereas every other polling
+// failure is assumed transient and retried. Providers wrap it with %w so
+// callers can match it via errors.Is.
+var ErrNotFound = errors.New("no longer exists")
 
 // PR states returned by Provider.PRInfo.
 const (
