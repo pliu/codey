@@ -552,6 +552,41 @@ func TestMergeClosesSession(t *testing.T) {
 	waitStatus(t, st, s.ID, session.StatusMerged)
 }
 
+func TestRerunRevivesErroredSession(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+
+	now := time.Now().UTC()
+	// A session that opened a PR then gave up: rerun should re-watch it (the
+	// poller re-discovers the activity) and clear the error state.
+	if err := st.Put(session.Session{
+		ID: "err1", Owner: "owner", Repo: "repo", Provider: "github", Agent: "claude",
+		PRNumber: 7, Status: session.StatusError, ConsecutiveErrors: 3,
+		Error: "claude failed: exit status 1", CreatedAt: now, LastCheckedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.Rerun("err1"); err != nil {
+		t.Fatalf("Rerun: %v", err)
+	}
+	got, _, _ := st.Get("err1")
+	if got.Status != session.StatusWatching {
+		t.Fatalf("status = %q, want watching", got.Status)
+	}
+	if got.ConsecutiveErrors != 0 || got.Error != "" {
+		t.Fatalf("error state not cleared: errors=%d err=%q", got.ConsecutiveErrors, got.Error)
+	}
+
+	// Only error sessions can be rerun; a watching/missing one is rejected.
+	if err := m.Rerun("err1"); err == nil {
+		t.Fatal("expected error rerunning a non-error session")
+	}
+	if err := m.Rerun("missing"); err == nil {
+		t.Fatal("expected error rerunning a missing session")
+	}
+}
+
 func TestEmitsLifecycleEvents(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st, rec := newTestManagerN(t, fake)

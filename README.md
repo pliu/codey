@@ -13,7 +13,7 @@ When the PR is merged (or closed), the session ends. Between work units a sessio
 
 ## Web UI
 
-Open `http://localhost:8080/` in a browser to view sessions and create new ones. The page lists every session with its status, PR link, and cost, and has a form for both the existing-repo and new-repo flows. (The UI is view/create only — notifications go to your chat apps, below.)
+Open `http://localhost:8080/` in a browser to view sessions and create new ones. The page lists every session with its status, PR link, and cost, and has a form for both the existing-repo and new-repo flows. A session that gave up (status `error`) shows a **rerun** link that retries it (see [Rerunning a failed session](#rerunning-a-failed-session)); otherwise the UI is view/create only — notifications go to your chat apps, below.
 
 ## Notifications (chat apps)
 
@@ -22,6 +22,21 @@ Whenever a session reaches a point worth a look — a pull request opened, or a 
 - **Discord** — set `DISCORD_WEBHOOK_URL` to a channel's incoming webhook URL (Server Settings → Integrations → Webhooks → New Webhook → Copy Webhook URL). No tokens, windows, or approvals — codey just POSTs each notification to the URL.
 
 By default only "needs review" events (PR opened / replied) are delivered; set `NOTIFY_ALL_EVENTS=1` to also receive merged/closed/error. Adding another channel (Slack, Telegram, email, …) is a new `notify.Notifier` implementation registered in `cmd/codey/main.go`.
+
+## Rerunning a failed session
+
+A session retries transient failures automatically and only lands in `error` after `MAX_CONSECUTIVE_ERRORS` consecutive failures. From there you can retry it manually; it clears the error and re-enters the poll loop's retry path (a session that already opened a PR goes back to watching, where the poller re-discovers the activity it failed on; one that never produced output restarts its initial task). Three ways:
+
+- **Web UI** — click the **rerun** link on an `error` card.
+- **HTTP** — `curl -X POST localhost:8080/api/sessions/{id}/rerun`.
+- **Discord** — a `/rerun session:<session-id>` slash command. This is *inbound* and needs a Discord **application** (separate from the outbound `DISCORD_WEBHOOK_URL`): in the [Developer Portal](https://discord.com/developers/applications), set `DISCORD_PUBLIC_KEY` to your app's public key and point its **Interactions Endpoint URL** at `https://<your-host>/discord/interactions`. codey verifies every request's Ed25519 signature (Discord rejects an endpoint that doesn't). Register the command once with the Discord API, e.g.:
+
+  ```sh
+  curl -X POST "https://discord.com/api/v10/applications/$APP_ID/commands" \
+    -H "Authorization: Bot $BOT_TOKEN" -H "Content-Type: application/json" \
+    -d '{"name":"rerun","description":"Retry a failed codey session",
+         "options":[{"type":3,"name":"session","description":"Session id","required":true}]}'
+  ```
 
 ## Issue watching
 
@@ -73,6 +88,7 @@ Configuration (env vars):
 | `MAX_CONCURRENCY` | `1` | Max sessions per agent running at once (`0` = unlimited) |
 | `LIMIT_COOLDOWN` | `1h` | How long to pause an agent after a usage limit when no reset time is reported |
 | `DISCORD_WEBHOOK_URL` | *(none)* | Discord channel incoming-webhook URL for notifications |
+| `DISCORD_PUBLIC_KEY` | *(none)* | Discord application public key; enables the inbound `/rerun` slash command at `POST /discord/interactions` |
 | `NOTIFY_ALL_EVENTS` | *(unset)* | If set, deliver all events, not just "needs review" |
 
 ## API

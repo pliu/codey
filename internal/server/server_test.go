@@ -106,6 +106,32 @@ func TestDeleteSession(t *testing.T) {
 	}
 }
 
+func TestRerunSession(t *testing.T) {
+	h, st := newTestServer(t)
+	if err := st.Put(session.Session{
+		ID: "e1", PRNumber: 3, Status: session.StatusError,
+		ConsecutiveErrors: 3, Error: "boom", CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if w := do(t, h, "POST", "/api/sessions/e1/rerun", ""); w.Code != http.StatusAccepted {
+		t.Fatalf("rerun = %d", w.Code)
+	}
+	s, _, err := st.Get("e1")
+	if err != nil || s.Status != session.StatusWatching {
+		t.Fatalf("after rerun: status=%q err=%v", s.Status, err)
+	}
+
+	// No longer in error → 409; same for an unknown session.
+	if w := do(t, h, "POST", "/api/sessions/e1/rerun", ""); w.Code != http.StatusConflict {
+		t.Fatalf("second rerun = %d, want 409", w.Code)
+	}
+	if w := do(t, h, "POST", "/api/sessions/missing/rerun", ""); w.Code != http.StatusConflict {
+		t.Fatalf("missing rerun = %d, want 409", w.Code)
+	}
+}
+
 func TestListAgents(t *testing.T) {
 	h, _ := newTestServer(t)
 	w := do(t, h, "GET", "/api/agents", "")

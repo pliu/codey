@@ -208,6 +208,7 @@ function renderSession(s) {
   const cost = s.total_cost_usd ? `$${s.total_cost_usd.toFixed(3)}` : "";
   const del = (s.status === "watching" || s.status === "working")
     ? `<a href="#" data-del="${esc(s.id)}">close</a>` : "";
+  const rerun = s.status === "error" ? `<a href="#" data-rerun="${esc(s.id)}">rerun</a>` : "";
   const errLine = s.status === "error" && s.error ? `<div class="prompt" style="color:var(--err)">${esc(s.error)}</div>` : "";
   return `<div class="card">
     <div class="top">
@@ -216,17 +217,26 @@ function renderSession(s) {
     </div>
     <div class="prompt">${esc(s.prompt)}</div>
     ${errLine}
-    <div class="meta">${issue}${pr}${cost ? `<span>${cost}</span>` : ""}${del}<span>${timeAgo(s.created_at)}</span></div>
+    <div class="meta">${issue}${pr}${cost ? `<span>${cost}</span>` : ""}${del}${rerun}<span>${timeAgo(s.created_at)}</span></div>
   </div>`;
 }
 
 $("sessions").addEventListener("click", async (e) => {
-  const id = e.target.getAttribute("data-del");
-  if (!id) return;
-  e.preventDefault();
-  if (!confirm("Close this session?")) return;
-  await fetch("/api/sessions/" + id, { method: "DELETE" });
-  loadSessions();
+  const delID = e.target.getAttribute("data-del");
+  if (delID) {
+    e.preventDefault();
+    if (!confirm("Close this session?")) return;
+    await fetch("/api/sessions/" + delID, { method: "DELETE" });
+    loadSessions();
+    return;
+  }
+  const rerunID = e.target.getAttribute("data-rerun");
+  if (rerunID) {
+    e.preventDefault();
+    const r = await fetch("/api/sessions/" + rerunID + "/rerun", { method: "POST" });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); alert(j.error || ("HTTP " + r.status)); }
+    loadSessions();
+  }
 });
 
 $("refresh").addEventListener("click", loadSessions);
