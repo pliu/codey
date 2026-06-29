@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	mrand "math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,6 +72,9 @@ type Manager struct {
 	// runAgentOverride, when non-nil, replaces real agent dispatch — a test
 	// seam so tests can stub the coding agent without spawning a CLI.
 	runAgentOverride func(ctx context.Context, workdir, prompt, resumeID string) (*agent.Result, error)
+	// randIntn returns a random index in [0,n); it backs random agent selection
+	// (pickAgent) and is a seam so tests can make the choice deterministic.
+	randIntn func(n int) int
 }
 
 func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, notifier notify.Notifier, cfg Config) *Manager {
@@ -85,6 +89,7 @@ func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, not
 		cfg:             cfg,
 		gates:           make(map[string]*gate),
 		initialInflight: make(map[string]bool),
+		randIntn:        mrand.IntN,
 	}
 }
 
@@ -108,6 +113,29 @@ func (m *Manager) agentName(s session.Session) string {
 		return s.Agent
 	}
 	return m.agents.Default()
+}
+
+// pickAgent resolves the coding agent for a new session. A caller-specified
+// agent is honored verbatim. When none is specified, one is chosen at random
+// from the agents that are currently available — registered and not paused on a
+// usage limit — so sessions spread across the providers that still have budget.
+// If no agent is available (all paused), it falls back to the default. The
+// chosen name is stored on the session and reused for every later turn, so a
+// session never switches agents mid-flight.
+func (m *Manager) pickAgent(requested string) string {
+	if requested != "" {
+		return requested
+	}
+	var available []string
+	for _, name := range m.agents.Names() {
+		if _, paused := m.gateFor(name).paused(); !paused {
+			available = append(available, name)
+		}
+	}
+	if len(available) == 0 {
+		return m.agents.Default()
+	}
+	return available[m.randIntn(len(available))]
 }
 
 // pauseForLimit holds every session on the agent until its usage limit is
@@ -193,9 +221,12 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 	if p.WebhookURL != "" && !notify.ValidWebhookURL(p.WebhookURL) {
 		return session.Session{}, errors.New("webhook_url must be an http(s) URL")
 	}
-	ag, err := m.agents.Get(p.Agent)
-	if err != nil {
-		return session.Session{}, err
+	// Validate an explicitly requested agent; an empty request is filled by
+	// pickAgent (random among the available agents) below.
+	if p.Agent != "" {
+		if _, err := m.agents.Get(p.Agent); err != nil {
+			return session.Session{}, err
+		}
 	}
 	baseBranch := p.BaseBranch
 	if p.NewRepo && baseBranch == "" {
@@ -207,7 +238,7 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 		ID:            id,
 		RepoURL:       p.RepoURL,
 		Provider:      prov.Name(),
-		Agent:         ag.Name(),
+		Agent:         m.pickAgent(p.Agent),
 		Owner:         owner,
 		Repo:          repo,
 		NewRepo:       p.NewRepo,
@@ -500,10 +531,6 @@ func (m *Manager) runInitialTask(id string) {
 
 // createIssueSession starts an issue-driven session for a labeled issue.
 func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (session.Session, error) {
-	ag, err := m.agents.Get("") // default agent
-	if err != nil {
-		return session.Session{}, err
-	}
 	id := newID()
 	now := time.Now().UTC()
 	body := iss.Title
@@ -514,7 +541,7 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 		ID:            id,
 		RepoURL:       iss.Owner + "/" + iss.Repo,
 		Provider:      prov.Name(),
-		Agent:         ag.Name(),
+		Agent:         m.pickAgent(""),
 		Owner:         iss.Owner,
 		Repo:          iss.Repo,
 		Prompt:        body,
