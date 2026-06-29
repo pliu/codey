@@ -26,26 +26,8 @@ type createSessionRequest struct {
 	Agent      string `json:"agent,omitempty"`       // coding agent; empty = default
 }
 
-// Option configures optional routes on the server (e.g. inbound Discord
-// slash-command interactions, which are only mounted when configured).
-type Option func(*options)
-
-type options struct {
-	discordInteractions http.Handler
-}
-
-// WithDiscordInteractions mounts h at POST /discord/interactions so a Discord
-// slash command can act on sessions (see internal/notify.Interactions).
-func WithDiscordInteractions(h http.Handler) Option {
-	return func(o *options) { o.discordInteractions = h }
-}
-
 // New builds the HTTP handler.
-func New(m *manager.Manager, st store.Store, opts ...Option) http.Handler {
-	var o options
-	for _, opt := range opts {
-		opt(&o)
-	}
+func New(m *manager.Manager, st store.Store) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /api/sessions", func(w http.ResponseWriter, r *http.Request) {
@@ -125,10 +107,6 @@ func New(m *manager.Manager, st store.Store, opts ...Option) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-
-	if o.discordInteractions != nil {
-		mux.Handle("POST /discord/interactions", o.discordInteractions)
-	}
 
 	// Web UI: serve the embedded site at the root.
 	sub, err := fs.Sub(webFS, "web")

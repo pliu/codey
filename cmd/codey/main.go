@@ -62,26 +62,9 @@ func main() {
 
 	log.Printf("codey listening on :%s (poll interval %s, data dir %s)",
 		cfg.Port, cfg.PollInterval, cfg.DataDir)
-	if err := http.ListenAndServe(":"+cfg.Port, server.New(mgr, st, serverOpts(mgr)...)); err != nil {
+	if err := http.ListenAndServe(":"+cfg.Port, server.New(mgr, st)); err != nil {
 		log.Fatal(err)
 	}
-}
-
-// serverOpts assembles optional server routes from the environment. A Discord
-// application public key enables the inbound /discord/interactions endpoint so a
-// /rerun slash command can retry a failed session (separate from the outbound
-// DISCORD_WEBHOOK_URL, which only delivers notifications).
-func serverOpts(mgr *manager.Manager) []server.Option {
-	var opts []server.Option
-	if pk := os.Getenv("DISCORD_PUBLIC_KEY"); pk != "" {
-		in, err := notify.NewInteractions(pk, mgr.Rerun)
-		if err != nil {
-			log.Fatalf("DISCORD_PUBLIC_KEY: %v", err)
-		}
-		opts = append(opts, server.WithDiscordInteractions(in))
-		log.Printf("discord: /rerun slash command enabled at POST /discord/interactions")
-	}
-	return opts
 }
 
 // buildNotifier assembles the chat-app notifiers from the environment. By
