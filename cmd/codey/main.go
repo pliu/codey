@@ -36,10 +36,10 @@ func main() {
 	// is discovered when a session runs. A session that doesn't name an agent
 	// gets one chosen at random from those not currently paused on a usage
 	// limit; DEFAULT_AGENT is the fallback when every agent is paused. CODEX_MODEL
-	// optionally overrides Codex's model.
+	// and CLAUDE_MODEL optionally override each agent's model.
 	defaultAgent := envOr("DEFAULT_AGENT", "claude")
 	agents := agent.NewRegistry(defaultAgent,
-		agent.ClaudeCode{},
+		agent.ClaudeCode{Model: os.Getenv("CLAUDE_MODEL")},
 		agent.Codex{Model: os.Getenv("CODEX_MODEL")},
 	)
 	if _, err := agents.Get(defaultAgent); err != nil {

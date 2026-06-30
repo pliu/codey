@@ -74,6 +74,7 @@ Configuration (env vars):
 | `POLL_INTERVAL` | `1m` | How often to check PRs for comments/merge |
 | `AGENT_TIMEOUT` | `30m` | Max wall time for a single coding-agent run |
 | `DEFAULT_AGENT` | `claude` | Agent for sessions that don't specify one (`claude` or `codex`) |
+| `CLAUDE_MODEL` | *(claude default)* | Optional model override for Claude Code |
 | `CODEX_MODEL` | *(codex default)* | Optional model override for Codex |
 | `ISSUE_LABEL` | `codey` | Label that makes codey pick up an issue (empty disables issue watching) |
 | `MAX_CONSECUTIVE_ERRORS` | `5` | Consecutive failures (initial task or poll) before a session is marked `error` |
