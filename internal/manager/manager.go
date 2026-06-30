@@ -393,7 +393,7 @@ func (m *Manager) runInitialTask(id string) {
 	// Issue-driven sessions assess the issue first (clarify or implement);
 	// they have their own turn handler.
 	if s.IssueNumber != 0 {
-		log.Printf("session %s: picking up issue %s/%s#%d", id, s.Owner, s.Repo, s.IssueNumber)
+		log.Printf("session %s: picking up issue %s/%s#%d on agent %q", id, s.Owner, s.Repo, s.IssueNumber, m.agentName(s))
 		if err := m.handleIssueTurn(ctx, prov, s, issuePrompt(s), nil); err != nil {
 			if le := agent.AsLimit(err); le != nil {
 				// Leave the session pending (working, no PR); the poll loop
@@ -407,7 +407,7 @@ func (m *Manager) runInitialTask(id string) {
 		return
 	}
 
-	log.Printf("session %s: implementing %q in %s/%s", id, truncate(s.Prompt, 80), s.Owner, s.Repo)
+	log.Printf("session %s: implementing %q in %s/%s on agent %q", id, truncate(s.Prompt, 80), s.Owner, s.Repo, m.agentName(s))
 
 	// Fresh workspace (also makes restart recovery idempotent).
 	if err := os.RemoveAll(s.Workspace); err != nil {
@@ -757,7 +757,7 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 	}
 	defer g.release()
 
-	log.Printf("session %s: %d new answer(s) on issue %s/%s#%d", s.ID, len(answers), s.Owner, s.Repo, s.IssueNumber)
+	log.Printf("session %s: %d new answer(s) on issue %s/%s#%d on agent %q", s.ID, len(answers), s.Owner, s.Repo, s.IssueNumber, agentName)
 	_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWorking })
 	if err := m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers); err != nil {
 		// Leave the comment cursor unadvanced and return to watching so the
@@ -1005,8 +1005,8 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 // resume the Claude Code conversation with the new comments and/or commits,
 // push any resulting changes, and post Claude's reply on the PR.
 func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, newCommits []session.Commit, headSHA string) error {
-	log.Printf("session %s: reopening for PR %s/%s#%d (%d comment(s), %d external commit(s))",
-		s.ID, s.Owner, s.Repo, s.PRNumber, len(feedback), len(newCommits))
+	log.Printf("session %s: reopening for PR %s/%s#%d on agent %q (%d comment(s), %d external commit(s))",
+		s.ID, s.Owner, s.Repo, s.PRNumber, m.agentName(s), len(feedback), len(newCommits))
 	_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWorking })
 	// On failure, release the workspace and go back to watching; cursors only
 	// advance on success, so the next poll retries the same activity.
