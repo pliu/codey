@@ -102,6 +102,8 @@ curl -X POST localhost:8080/api/sessions \
 
 **Choosing the agent.** Pass `"agent"` (`"claude"` or `"codex"`) to pick the coding agent for the session; omit it to use `DEFAULT_AGENT`. An unknown agent is rejected. `GET /api/agents` returns the available agents and the default (the web UI uses it to populate the agent dropdown).
 
+**Cost tracking.** Claude reports run cost directly. Codex reports token usage in its JSONL stream, so codey estimates USD using standard OpenAI API token prices for known OpenAI models. Unknown or custom Codex models leave cost at `0`; set `CODEX_MODEL` when you want the estimate tied to a specific model.
+
 **Per-session webhook.** Pass `"webhook_url"` to also receive *that session's* notifications at your own endpoint, in addition to any globally configured chat apps:
 
 ```sh

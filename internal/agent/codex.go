@@ -25,17 +25,57 @@ func (Codex) Name() string { return "codex" }
 // on "agent_message" items (which may be emitted flat or wrapped in an
 // "item" envelope, so both shapes are handled).
 type codexEvent struct {
-	Type     string     `json:"type"`
-	ThreadID string     `json:"thread_id"`
-	Text     string     `json:"text"`
-	Message  string     `json:"message"`
-	Error    string     `json:"error"`
-	Item     *codexItem `json:"item"`
+	Type     string      `json:"type"`
+	ThreadID string      `json:"thread_id"`
+	Model    string      `json:"model"`
+	Text     string      `json:"text"`
+	Message  string      `json:"message"`
+	Error    string      `json:"error"`
+	Item     *codexItem  `json:"item"`
+	Usage    *codexUsage `json:"usage"`
 }
 
 type codexItem struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
+}
+
+type codexUsage struct {
+	InputTokens           int64 `json:"input_tokens"`
+	CachedInputTokens     int64 `json:"cached_input_tokens"`
+	OutputTokens          int64 `json:"output_tokens"`
+	ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
+}
+
+type codexTokenPrice struct {
+	InputPerM       float64
+	CachedInputPerM float64
+	OutputPerM      float64
+}
+
+const codexDefaultModel = "gpt-5.5"
+
+// Standard OpenAI API text-token prices per 1M tokens. Codex's JSONL output
+// reports usage, not dollars, so keep this table aligned with API pricing docs.
+var codexTokenPrices = map[string]codexTokenPrice{
+	"gpt-5.5":      {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
+	"gpt-5.5-pro":  {InputPerM: 30, CachedInputPerM: 30, OutputPerM: 180},
+	"gpt-5.4":      {InputPerM: 2.5, CachedInputPerM: 0.25, OutputPerM: 15},
+	"gpt-5.4-mini": {InputPerM: 0.75, CachedInputPerM: 0.075, OutputPerM: 4.5},
+	"gpt-5.4-nano": {InputPerM: 0.2, CachedInputPerM: 0.02, OutputPerM: 1.25},
+	"gpt-5.4-pro":  {InputPerM: 30, CachedInputPerM: 30, OutputPerM: 180},
+	"gpt-5.2":      {InputPerM: 1.75, CachedInputPerM: 0.175, OutputPerM: 14},
+	"gpt-5.2-pro":  {InputPerM: 21, CachedInputPerM: 21, OutputPerM: 168},
+	"gpt-5.1":      {InputPerM: 1.25, CachedInputPerM: 0.125, OutputPerM: 10},
+	"gpt-5":        {InputPerM: 1.25, CachedInputPerM: 0.125, OutputPerM: 10},
+	"gpt-5-mini":   {InputPerM: 0.25, CachedInputPerM: 0.025, OutputPerM: 2},
+	"gpt-5-nano":   {InputPerM: 0.05, CachedInputPerM: 0.005, OutputPerM: 0.4},
+	"gpt-5-pro":    {InputPerM: 15, CachedInputPerM: 15, OutputPerM: 120},
+	"gpt-4.1":      {InputPerM: 2, CachedInputPerM: 0.5, OutputPerM: 8},
+	"gpt-4.1-mini": {InputPerM: 0.4, CachedInputPerM: 0.1, OutputPerM: 1.6},
+	"gpt-4.1-nano": {InputPerM: 0.1, CachedInputPerM: 0.025, OutputPerM: 0.4},
+	"o3":           {InputPerM: 2, CachedInputPerM: 0.5, OutputPerM: 8},
+	"o4-mini":      {InputPerM: 1.1, CachedInputPerM: 0.275, OutputPerM: 4.4},
 }
 
 // Run executes one Codex turn. Codex persists sessions itself, so resume by
@@ -60,7 +100,7 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID string) (*Resu
 
 	runErr := cmd.Run()
 
-	sessionID, message, codexErr := parseCodexOutput(stdout.Bytes())
+	sessionID, message, costUSD, codexErr := parseCodexOutput(stdout.Bytes(), c.Model)
 	if runErr != nil {
 		detail := codexErr
 		if detail == "" {
@@ -84,12 +124,16 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID string) (*Resu
 		// Resuming keeps the original thread id; prefer it for stability.
 		sessionID = resumeID
 	}
-	return &Result{SessionID: sessionID, Result: message}, nil
+	return &Result{SessionID: sessionID, Result: message, CostUSD: costUSD}, nil
 }
 
 // parseCodexOutput scans the JSONL stream for the thread id, the last agent
-// message, and any error. Lines that don't parse as JSON are skipped.
-func parseCodexOutput(out []byte) (sessionID, message, errMsg string) {
+// message, token usage, and any error. Lines that don't parse as JSON are skipped.
+func parseCodexOutput(out []byte, configuredModel string) (sessionID, message string, costUSD float64, errMsg string) {
+	model := configuredModel
+	if model == "" {
+		model = codexDefaultModel
+	}
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024) // allow long lines
 	for sc.Scan() {
@@ -100,6 +144,12 @@ func parseCodexOutput(out []byte) (sessionID, message, errMsg string) {
 		var e codexEvent
 		if json.Unmarshal([]byte(line), &e) != nil {
 			continue
+		}
+		if e.Model != "" {
+			model = e.Model
+		}
+		if e.Usage != nil {
+			costUSD += codexUsageCostUSD(*e.Usage, model)
 		}
 		switch {
 		case e.ThreadID != "":
@@ -118,5 +168,58 @@ func parseCodexOutput(out []byte) (sessionID, message, errMsg string) {
 			}
 		}
 	}
-	return sessionID, message, errMsg
+	return sessionID, message, costUSD, errMsg
+}
+
+func codexUsageCostUSD(u codexUsage, model string) float64 {
+	price, ok := codexTokenPrices[normalizeCodexModel(model)]
+	if !ok {
+		return 0
+	}
+	cached := maxInt64(0, minInt64(u.CachedInputTokens, u.InputTokens))
+	uncached := maxInt64(0, u.InputTokens-cached)
+	return ((float64(uncached) * price.InputPerM) +
+		(float64(cached) * price.CachedInputPerM) +
+		(float64(u.OutputTokens) * price.OutputPerM)) / 1_000_000
+}
+
+func normalizeCodexModel(model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return model
+	}
+	if base, _, ok := strings.Cut(model, " "); ok {
+		model = base
+	}
+	model = strings.TrimSuffix(model, "-latest")
+	for {
+		i := strings.LastIndex(model, "-")
+		if i == -1 {
+			return model
+		}
+		suffix := model[i+1:]
+		if len(suffix) != 8 {
+			return model
+		}
+		for _, r := range suffix {
+			if r < '0' || r > '9' {
+				return model
+			}
+		}
+		model = model[:i]
+	}
+}
+
+func minInt64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
