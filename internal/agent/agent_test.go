@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,7 +58,9 @@ func TestCodexRunParsesJSONL(t *testing.T) {
 	// Emit a representative JSONL stream and echo args into an agent_message.
 	stubBin(t, "codex", `
 printf '{"type":"thread.started","thread_id":"th-42"}\n'
+printf '{"type":"turn.started","model":"gpt-5.4-mini"}\n'
 printf '{"type":"item.completed","item":{"type":"agent_message","text":"args: %s"}}\n' "$*"
+printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50}}\n'
 printf '{"type":"turn.completed"}\n'`)
 	res, err := Codex{}.Run(context.Background(), t.TempDir(), "build it", "")
 	if err != nil {
@@ -65,6 +68,9 @@ printf '{"type":"turn.completed"}\n'`)
 	}
 	if res.SessionID != "th-42" {
 		t.Fatalf("session id = %q, want th-42", res.SessionID)
+	}
+	if !closeEnough(res.CostUSD, 0.00138) {
+		t.Fatalf("cost = %.8f, want %.8f", res.CostUSD, 0.00138)
 	}
 	for _, want := range []string{"exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "build it"} {
 		if !strings.Contains(res.Result, want) {
@@ -76,7 +82,8 @@ printf '{"type":"turn.completed"}\n'`)
 func TestCodexResumeUsesResumeSubcommandAndKeepsID(t *testing.T) {
 	stubBin(t, "codex", `
 printf '{"type":"thread.started","thread_id":"ignored-new-id"}\n'
-printf '{"type":"agent_message","text":"args: %s"}\n' "$*"`)
+printf '{"type":"agent_message","text":"args: %s"}\n' "$*"
+printf '{"type":"turn.completed","usage":{"input_tokens":2000,"cached_input_tokens":500,"output_tokens":100}}\n'`)
 	res, err := Codex{Model: "o4-mini"}.Run(context.Background(), t.TempDir(), "fix it", "th-99")
 	if err != nil {
 		t.Fatal(err)
@@ -84,6 +91,9 @@ printf '{"type":"agent_message","text":"args: %s"}\n' "$*"`)
 	// Resuming keeps the original id, not whatever the stream reports.
 	if res.SessionID != "th-99" {
 		t.Fatalf("session id = %q, want th-99 (resume id preserved)", res.SessionID)
+	}
+	if !closeEnough(res.CostUSD, 0.0022275) {
+		t.Fatalf("cost = %.8f, want %.8f", res.CostUSD, 0.0022275)
 	}
 	for _, want := range []string{"exec resume th-99", "--model o4-mini", "fix it"} {
 		if !strings.Contains(res.Result, want) {
@@ -115,4 +125,22 @@ func TestCodexNonZeroExit(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "nope") {
 		t.Fatalf("error should include stderr: %v", err)
 	}
+}
+
+func TestCodexUnknownModelLeavesCostZero(t *testing.T) {
+	_, _, cost, errMsg := parseCodexOutput([]byte(`
+{"type":"thread.started","thread_id":"th-1"}
+{"type":"turn.started","model":"local-model"}
+{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":100,"output_tokens":100}}
+`), "")
+	if errMsg != "" {
+		t.Fatalf("unexpected error: %s", errMsg)
+	}
+	if cost != 0 {
+		t.Fatalf("cost = %.8f, want zero for unknown model", cost)
+	}
+}
+
+func closeEnough(got, want float64) bool {
+	return math.Abs(got-want) < 0.00000001
 }
