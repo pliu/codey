@@ -9,7 +9,10 @@ import (
 )
 
 // ClaudeCode drives the Claude Code CLI (`claude -p`).
-type ClaudeCode struct{}
+type ClaudeCode struct {
+	// Model is an optional model override (claude's default is used if empty).
+	Model string
+}
 
 var _ Agent = ClaudeCode{}
 
@@ -27,10 +30,13 @@ type claudeResult struct {
 // Run executes one Claude Code turn. Claude Code persists sessions on disk
 // itself, so --resume works across server restarts. Permission checks are
 // bypassed because this runs unattended.
-func (ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID string) (*Result, error) {
+func (c ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID string) (*Result, error) {
 	args := []string{"-p", "--output-format", "json", "--dangerously-skip-permissions"}
 	if resumeID != "" {
 		args = append(args, "--resume", resumeID)
+	}
+	if c.Model != "" {
+		args = append(args, "--model", c.Model)
 	}
 	args = append(args, prompt)
 

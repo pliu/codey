@@ -39,14 +39,14 @@ func TestRegistry(t *testing.T) {
 
 func TestClaudeRun(t *testing.T) {
 	stubBin(t, "claude", `printf '{"type":"result","subtype":"success","session_id":"sess-1","result":"args: %s","total_cost_usd":0.25}' "$*"`)
-	res, err := ClaudeCode{}.Run(context.Background(), t.TempDir(), "do it", "prev")
+	res, err := ClaudeCode{Model: "sonnet"}.Run(context.Background(), t.TempDir(), "do it", "prev")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.SessionID != "sess-1" || res.CostUSD != 0.25 {
 		t.Fatalf("result = %+v", res)
 	}
-	for _, want := range []string{"-p", "--output-format json", "--resume prev", "do it"} {
+	for _, want := range []string{"-p", "--output-format json", "--resume prev", "--model sonnet", "do it"} {
 		if !strings.Contains(res.Result, want) {
 			t.Errorf("claude args missing %q: %s", want, res.Result)
 		}
