@@ -24,10 +24,15 @@ const (
 
 // Session is the persistent record of one feature request -> PR lifecycle.
 type Session struct {
-	ID                string    `json:"id"`
-	RepoURL           string    `json:"repo_url"`
-	Provider          string    `json:"provider"` // hosting provider name, e.g. "github"
-	Agent             string    `json:"agent"`    // coding agent name, e.g. "claude" or "codex"
+	ID       string `json:"id"`
+	RepoURL  string `json:"repo_url"`
+	Provider string `json:"provider"` // hosting provider name, e.g. "github"
+	Agent    string `json:"agent"`    // coding agent name, e.g. "claude" or "codex"
+	// AgentAutoSelected is true when Agent was chosen at random because the user
+	// didn't pin one. Such a session may be switched to a different available
+	// agent if its agent is throttled before the first turn establishes a
+	// conversation; a pinned agent is never switched.
+	AgentAutoSelected bool      `json:"agent_auto_selected,omitempty"`
 	Owner             string    `json:"owner"`
 	Repo              string    `json:"repo"`
 	NewRepo           bool      `json:"new_repo,omitempty"`

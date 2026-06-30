@@ -32,7 +32,9 @@ func TestInitialTaskRetriesAfterLimit(t *testing.T) {
 		return &agent.Result{SessionID: "cs-1", Result: "done"}, nil
 	}
 
-	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
+	// Pin the agent so the first-run limit is waited out on claude (cooldown
+	// retry) rather than reassigned to another available agent.
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature", Agent: "claude"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +126,9 @@ func TestIssueSessionRetriesAfterLimit(t *testing.T) {
 	fake.searchIssues = []session.Issue{
 		{Owner: "owner", Repo: "repo", Number: 11, Title: "Fix the bug", HTMLURL: "http://issue/11"},
 	}
+	// Issue sessions are auto-selected; pause the alternative agent so the
+	// first-run limit has nowhere to reassign and is waited out on claude.
+	m.gateFor("codex").pause(time.Now().Add(time.Hour))
 
 	var calls int32
 	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
@@ -171,4 +176,55 @@ func TestIssueSessionRetriesAfterLimit(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatal("issue session never recovered after the usage limit lifted")
+}
+
+// TestFirstRunLimitSwitchesAgent: an auto-selected session whose chosen agent is
+// throttled on its first run is reassigned to another available agent and opens
+// a PR there, instead of waiting out the throttle on the original agent.
+func TestFirstRunLimitSwitchesAgent(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	// A long cooldown means the only way to make progress is to switch agents:
+	// if the session waited on claude, it could not open a PR within the test.
+	m.cfg.LimitCooldown = time.Hour
+
+	var calls int32
+	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			return nil, &agent.LimitError{Agent: "claude"}
+		}
+		if err := os.WriteFile(filepath.Join(wd, "f.txt"), []byte("v1\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-1", Result: "done"}, nil
+	}
+
+	// No agent specified → auto-selected. newTestManager pins randIntn to 0, so
+	// claude (first sorted) is chosen, then reassigned to codex on the limit.
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Agent != "claude" || !s.AgentAutoSelected {
+		t.Fatalf("expected an auto-selected claude session, got agent=%q auto=%v", s.Agent, s.AgentAutoSelected)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		m.PollOnce()
+		if cur, ok, _ := st.Get(s.ID); ok && cur.Status == session.StatusWatching {
+			if cur.Agent != "codex" {
+				t.Fatalf("session should have switched to codex, got agent=%q", cur.Agent)
+			}
+			if cur.PRNumber == 0 {
+				t.Fatal("reassigned session should have opened a PR")
+			}
+			if _, paused := m.gateFor("claude").paused(); !paused {
+				t.Fatal("the throttled claude agent should still be paused")
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("session never opened a PR after first-run reassignment")
 }

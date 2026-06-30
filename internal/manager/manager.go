@@ -153,6 +153,37 @@ func (m *Manager) pauseForLimit(le *agent.LimitError, sessionID, agentName strin
 		sessionID, agentName, until.UTC().Format(time.RFC3339))
 }
 
+// handleInitialLimit reacts to a usage limit hit on a session's first run. It
+// pauses the throttled agent (like pauseForLimit), then — when the agent was
+// auto-selected and no conversation has been established yet — reassigns the
+// session to another currently-available agent so the poll loop relaunches it
+// there immediately, instead of waiting out the throttle on the chosen agent.
+// A user-pinned agent, or a session that already established a conversation, is
+// left to wait for its agent to refresh.
+func (m *Manager) handleInitialLimit(le *agent.LimitError, s session.Session) {
+	current := m.agentName(s)
+	m.pauseForLimit(le, s.ID, current)
+	if !s.AgentAutoSelected || s.AgentSessionID != "" {
+		return
+	}
+	var available []string
+	for _, name := range m.agents.Names() {
+		if name == current {
+			continue // the agent we just throttled
+		}
+		if _, paused := m.gateFor(name).paused(); !paused {
+			available = append(available, name)
+		}
+	}
+	if len(available) == 0 {
+		return // nothing else free; wait out current's throttle
+	}
+	next := available[m.randIntn(len(available))]
+	_ = m.store.Update(s.ID, func(x *session.Session) { x.Agent = next })
+	log.Printf("session %s: agent %q throttled on first run; reassigned to available agent %q",
+		s.ID, current, next)
+}
+
 // runAgent runs one turn of the session's coding agent (or the test override).
 func (m *Manager) runAgent(ctx context.Context, s session.Session, workdir, prompt, resumeID string) (*agent.Result, error) {
 	if m.runAgentOverride != nil {
@@ -235,23 +266,24 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 	id := newID()
 	now := time.Now().UTC()
 	s := session.Session{
-		ID:            id,
-		RepoURL:       p.RepoURL,
-		Provider:      prov.Name(),
-		Agent:         m.pickAgent(p.Agent),
-		Owner:         owner,
-		Repo:          repo,
-		NewRepo:       p.NewRepo,
-		Private:       p.Private,
-		WebhookURL:    p.WebhookURL,
-		Prompt:        p.Prompt,
-		BaseBranch:    baseBranch,
-		Branch:        "codey/" + id,
-		Workspace:     filepath.Join(m.cfg.DataDir, "workspaces", id),
-		Status:        session.StatusWorking,
-		LastCheckedAt: now,
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		ID:                id,
+		RepoURL:           p.RepoURL,
+		Provider:          prov.Name(),
+		Agent:             m.pickAgent(p.Agent),
+		AgentAutoSelected: p.Agent == "",
+		Owner:             owner,
+		Repo:              repo,
+		NewRepo:           p.NewRepo,
+		Private:           p.Private,
+		WebhookURL:        p.WebhookURL,
+		Prompt:            p.Prompt,
+		BaseBranch:        baseBranch,
+		Branch:            "codey/" + id,
+		Workspace:         filepath.Join(m.cfg.DataDir, "workspaces", id),
+		Status:            session.StatusWorking,
+		LastCheckedAt:     now,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 	if err := m.store.Put(s); err != nil {
 		return session.Session{}, err
@@ -365,8 +397,9 @@ func (m *Manager) runInitialTask(id string) {
 		if err := m.handleIssueTurn(ctx, prov, s, issuePrompt(s), nil); err != nil {
 			if le := agent.AsLimit(err); le != nil {
 				// Leave the session pending (working, no PR); the poll loop
-				// retries the initial turn once the agent's pause lifts.
-				m.pauseForLimit(le, id, m.agentName(s))
+				// retries the initial turn once the agent's pause lifts — on a
+				// different available agent if this one was auto-selected.
+				m.handleInitialLimit(le, s)
 				return
 			}
 			fail(err)
@@ -449,8 +482,9 @@ func (m *Manager) runInitialTask(id string) {
 	if err != nil {
 		if le := agent.AsLimit(err); le != nil {
 			// Leave the session pending (working, no PR); the poll loop retries
-			// the initial task once the agent's pause lifts.
-			m.pauseForLimit(le, id, m.agentName(s))
+			// the initial task once the agent's pause lifts — on a different
+			// available agent if this one was auto-selected.
+			m.handleInitialLimit(le, s)
 			return
 		}
 		fail(err)
@@ -532,21 +566,22 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 		body += "\n\n" + iss.Body
 	}
 	s := session.Session{
-		ID:            id,
-		RepoURL:       iss.Owner + "/" + iss.Repo,
-		Provider:      prov.Name(),
-		Agent:         m.pickAgent(""),
-		Owner:         iss.Owner,
-		Repo:          iss.Repo,
-		Prompt:        body,
-		IssueNumber:   iss.Number,
-		IssueURL:      iss.HTMLURL,
-		Branch:        "codey/" + id,
-		Workspace:     filepath.Join(m.cfg.DataDir, "workspaces", id),
-		Status:        session.StatusWorking,
-		LastCheckedAt: now,
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		ID:                id,
+		RepoURL:           iss.Owner + "/" + iss.Repo,
+		Provider:          prov.Name(),
+		Agent:             m.pickAgent(""),
+		AgentAutoSelected: true, // issue sessions never let the user pin an agent
+		Owner:             iss.Owner,
+		Repo:              iss.Repo,
+		Prompt:            body,
+		IssueNumber:       iss.Number,
+		IssueURL:          iss.HTMLURL,
+		Branch:            "codey/" + id,
+		Workspace:         filepath.Join(m.cfg.DataDir, "workspaces", id),
+		Status:            session.StatusWorking,
+		LastCheckedAt:     now,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 	if err := m.store.Put(s); err != nil {
 		return session.Session{}, err
