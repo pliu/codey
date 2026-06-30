@@ -73,7 +73,7 @@ Configuration (env vars):
 | `DATA_DIR` | `data` | Holds `sessions.db` (SQLite) and per-session workspaces |
 | `POLL_INTERVAL` | `1m` | How often to check PRs for comments/merge |
 | `AGENT_TIMEOUT` | `30m` | Max wall time for a single coding-agent run |
-| `DEFAULT_AGENT` | `claude` | Agent for sessions that don't specify one (`claude` or `codex`) |
+| `DEFAULT_AGENT` | `codex` | Agent for sessions that don't specify one (`claude` or `codex`) |
 | `CODEX_MODEL` | *(codex default)* | Optional model override for Codex |
 | `ISSUE_LABEL` | `codey` | Label that makes codey pick up an issue (empty disables issue watching) |
 | `MAX_CONSECUTIVE_ERRORS` | `5` | Consecutive failures (initial task or poll) before a session is marked `error` |
@@ -100,7 +100,7 @@ curl -X POST localhost:8080/api/sessions \
 
 `repo_url` accepts `owner/repo`, an HTTPS URL, or an SSH URL. `base_branch` is optional (defaults to the repo's default branch). Returns `202` with the session record; implementation happens asynchronously.
 
-**Choosing the agent.** Pass `"agent"` (`"claude"` or `"codex"`) to pick the coding agent for the session; omit it to use `DEFAULT_AGENT`. An unknown agent is rejected. `GET /api/agents` returns the available agents and the default (the web UI uses it to populate the agent dropdown).
+**Choosing the agent.** Pass `"agent"` (`"claude"` or `"codex"`) to pin the coding agent for the session; omit it to use `DEFAULT_AGENT` (`codex` by default). If the default agent is paused on a usage limit before an unpinned session starts, codey may choose another available agent so the work can proceed. An unknown agent is rejected. `GET /api/agents` returns the available agents and the default (the web UI uses it to populate the agent dropdown).
 
 **Per-session webhook.** Pass `"webhook_url"` to also receive *that session's* notifications at your own endpoint, in addition to any globally configured chat apps:
 
@@ -151,7 +151,7 @@ working -> watching <-> working -> merged | closed
 
 1. **working (initial)** — clone repo into `DATA_DIR/workspaces/{id}`, branch `codey/{id}`, run the session's coding agent (`claude -p` or `codex exec`) with the prompt. The server commits, pushes, and opens the PR; the agent's final message becomes the PR description. The workspace is then deleted. A failed attempt (e.g. the agent exits non-zero) isn't fatal on its own: the session stays pending and the poll loop relaunches it, only marking the session `error` after `MAX_CONSECUTIVE_ERRORS` consecutive failures. Usage-limit failures are handled separately (see below) and don't count toward that.
 2. **watching** — no workspace; a poller checks the PR every `POLL_INTERVAL` for merge/close, new feedback (conversation comments, inline review comments, review summaries — ignoring codey's own, which it recognizes by a hidden `<!-- codey -->` marker stamped into every comment it posts, *not* by author — so you can run codey under your own account and it still picks up your comments), and new commits (head SHA changed; codey's own commits are filtered out by committer identity). To avoid reopening once per line of a review, **inline review comments are debounced**: while any are pending, the work unit waits until they've been quiet for 15 minutes (each new inline comment resets the timer), then handles the whole batch — sweeping up any conversation comments or commits that arrived in the meantime — in a single pass. A lone conversation comment or new commit, with no inline comments pending, is acted on at the next poll as before.
-3. **working (reopened)** — on new activity, the PR branch is re-cloned and the same Claude Code conversation is resumed via `claude --resume <session-id>`. Comments are addressed (with code changes pushed if needed); external commits are reviewed with feedback only. Claude's reply is posted as a single PR comment, cursors (comment timestamp + head SHA) advance, and the workspace is deleted again.
+3. **working (reopened)** — on new activity, the PR branch is re-cloned and the same agent conversation is resumed (`claude --resume <session-id>` or `codex exec resume <thread-id>`). Comments are addressed (with code changes pushed if needed); external commits are reviewed with feedback only. The agent's reply is posted as a single PR comment, cursors (comment timestamp + head SHA) advance, and the workspace is deleted again.
 4. **merged / closed** — the PR was merged or closed; the session ends.
 
 ## Persistence & restart recovery
@@ -160,7 +160,7 @@ Sessions are persisted through a `store.Store` interface; the concrete implement
 
 - Sessions interrupted mid-**initial implementation** are restarted from a fresh clone.
 - Sessions interrupted mid-**work unit** go back to `watching`; cursors only advance on success, so the poller re-discovers and re-handles the same activity. If a crash lost the cursor update after a push, the committer-identity guard recognizes codey's own commits and just advances the cursor instead of re-reviewing them.
-- Claude Code conversation history is stored by Claude Code itself, keyed to the workspace *path* — which is deterministic per session — so `--resume` works across restarts and across workspace re-clones.
+- Agent conversation history is stored by the agent CLI itself, keyed by the returned session/thread id, so resume works across restarts and across workspace re-clones.
 
 ## Resource limits & concurrency
 

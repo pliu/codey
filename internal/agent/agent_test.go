@@ -19,15 +19,15 @@ func stubBin(t *testing.T, name, script string) {
 }
 
 func TestRegistry(t *testing.T) {
-	r := NewRegistry("claude", ClaudeCode{}, Codex{})
-	if got := r.Default(); got != "claude" {
+	r := NewRegistry("codex", ClaudeCode{}, Codex{})
+	if got := r.Default(); got != "codex" {
 		t.Fatalf("default = %q", got)
 	}
 	if names := r.Names(); len(names) != 2 || names[0] != "claude" || names[1] != "codex" {
 		t.Fatalf("names = %v (want sorted [claude codex])", names)
 	}
-	if a, err := r.Get(""); err != nil || a.Name() != "claude" {
-		t.Fatalf("Get(\"\") = %v, %v (want default claude)", a, err)
+	if a, err := r.Get(""); err != nil || a.Name() != "codex" {
+		t.Fatalf("Get(\"\") = %v, %v (want default codex)", a, err)
 	}
 	if a, err := r.Get("codex"); err != nil || a.Name() != "codex" {
 		t.Fatalf("Get(codex) = %v, %v", a, err)

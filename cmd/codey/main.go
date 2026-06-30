@@ -1,4 +1,4 @@
-// Command codey is a server that hosts Claude Code sessions: it implements
+// Command codey is a server that hosts coding-agent sessions: it implements
 // features from prompts, opens PRs, and addresses PR feedback until merge.
 package main
 
@@ -33,11 +33,11 @@ func main() {
 	registry := hosting.NewRegistry(hosting.NewGitHub(cfg.GitHubToken))
 
 	// Coding agents. Both are always registered; whether the CLI is installed
-	// is discovered when a session runs. A session that doesn't name an agent
-	// gets one chosen at random from those not currently paused on a usage
-	// limit; DEFAULT_AGENT is the fallback when every agent is paused. CODEX_MODEL
-	// optionally overrides Codex's model.
-	defaultAgent := envOr("DEFAULT_AGENT", "claude")
+	// is discovered when a session runs. DEFAULT_AGENT picks the default for
+	// sessions that don't specify one; if that agent is paused, an unspecified
+	// session may use another currently available agent. CODEX_MODEL optionally
+	// overrides Codex's model.
+	defaultAgent := envOr("DEFAULT_AGENT", "codex")
 	agents := agent.NewRegistry(defaultAgent,
 		agent.ClaudeCode{},
 		agent.Codex{Model: os.Getenv("CODEX_MODEL")},

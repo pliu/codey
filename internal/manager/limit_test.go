@@ -87,8 +87,8 @@ func TestPausedAgentSkipsPolling(t *testing.T) {
 		{Kind: "comment", Author: "alice", Body: "please tweak", CreatedAt: time.Now().UTC().Add(time.Second)},
 	}
 
-	// Pause the agent; the comment must be ignored while paused.
-	m.gateFor("claude").pause(time.Now().Add(80 * time.Millisecond))
+	// Pause the session's agent; the comment must be ignored while paused.
+	m.gateFor(m.agentName(s)).pause(time.Now().Add(80 * time.Millisecond))
 	called := false
 	m.runAgentOverride = func(context.Context, string, string, string) (*agent.Result, error) {
 		called = true
@@ -127,13 +127,13 @@ func TestIssueSessionRetriesAfterLimit(t *testing.T) {
 		{Owner: "owner", Repo: "repo", Number: 11, Title: "Fix the bug", HTMLURL: "http://issue/11"},
 	}
 	// Issue sessions are auto-selected; pause the alternative agent so the
-	// first-run limit has nowhere to reassign and is waited out on claude.
-	m.gateFor("codex").pause(time.Now().Add(time.Hour))
+	// first-run limit has nowhere to reassign and is waited out on codex.
+	m.gateFor("claude").pause(time.Now().Add(time.Hour))
 
 	var calls int32
 	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
 		if atomic.AddInt32(&calls, 1) == 1 {
-			return nil, &agent.LimitError{Agent: "claude"}
+			return nil, &agent.LimitError{Agent: "codex"}
 		}
 		if err := os.WriteFile(filepath.Join(wd, "fix.txt"), []byte("fixed\n"), 0o644); err != nil {
 			return nil, err
@@ -147,13 +147,13 @@ func TestIssueSessionRetriesAfterLimit(t *testing.T) {
 	// The limit must register as a pause, not a failure.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, paused := m.gateFor("claude").paused(); paused {
+		if _, paused := m.gateFor("codex").paused(); paused {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if _, paused := m.gateFor("claude").paused(); !paused {
-		t.Fatal("claude should be paused after the issue turn hit a limit")
+	if _, paused := m.gateFor("codex").paused(); !paused {
+		t.Fatal("codex should be paused after the issue turn hit a limit")
 	}
 	cur, _, _ := st.Get(s.ID)
 	if cur.Status != session.StatusWorking || cur.PRNumber != 0 {
@@ -185,13 +185,13 @@ func TestFirstRunLimitSwitchesAgent(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st := newTestManager(t, fake)
 	// A long cooldown means the only way to make progress is to switch agents:
-	// if the session waited on claude, it could not open a PR within the test.
+	// if the session waited on codex, it could not open a PR within the test.
 	m.cfg.LimitCooldown = time.Hour
 
 	var calls int32
 	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
 		if atomic.AddInt32(&calls, 1) == 1 {
-			return nil, &agent.LimitError{Agent: "claude"}
+			return nil, &agent.LimitError{Agent: "codex"}
 		}
 		if err := os.WriteFile(filepath.Join(wd, "f.txt"), []byte("v1\n"), 0o644); err != nil {
 			return nil, err
@@ -199,28 +199,28 @@ func TestFirstRunLimitSwitchesAgent(t *testing.T) {
 		return &agent.Result{SessionID: "cs-1", Result: "done"}, nil
 	}
 
-	// No agent specified → auto-selected. newTestManager pins randIntn to 0, so
-	// claude (first sorted) is chosen, then reassigned to codex on the limit.
+	// No agent specified → auto-selected default codex, then reassigned to
+	// claude on the limit.
 	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Agent != "claude" || !s.AgentAutoSelected {
-		t.Fatalf("expected an auto-selected claude session, got agent=%q auto=%v", s.Agent, s.AgentAutoSelected)
+	if s.Agent != "codex" || !s.AgentAutoSelected {
+		t.Fatalf("expected an auto-selected codex session, got agent=%q auto=%v", s.Agent, s.AgentAutoSelected)
 	}
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		m.PollOnce()
 		if cur, ok, _ := st.Get(s.ID); ok && cur.Status == session.StatusWatching {
-			if cur.Agent != "codex" {
-				t.Fatalf("session should have switched to codex, got agent=%q", cur.Agent)
+			if cur.Agent != "claude" {
+				t.Fatalf("session should have switched to claude, got agent=%q", cur.Agent)
 			}
 			if cur.PRNumber == 0 {
 				t.Fatal("reassigned session should have opened a PR")
 			}
-			if _, paused := m.gateFor("claude").paused(); !paused {
-				t.Fatal("the throttled claude agent should still be paused")
+			if _, paused := m.gateFor("codex").paused(); !paused {
+				t.Fatal("the throttled codex agent should still be paused")
 			}
 			return
 		}

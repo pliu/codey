@@ -1,9 +1,9 @@
 // Package manager orchestrates the session lifecycle. A session is stored
 // state plus a watcher: workspaces are ephemeral, created per work unit
 // (initial implementation, addressing comments, reviewing external commits)
-// and deleted afterwards. The underlying Claude Code conversation persists on
-// disk (keyed to the workspace path) and is resumed by session ID, so context
-// carries across work units and server restarts.
+// and deleted afterwards. The underlying coding-agent conversation persists
+// outside the workspace and is resumed by session ID, so context carries across
+// work units and server restarts.
 package manager
 
 import (
@@ -72,8 +72,8 @@ type Manager struct {
 	// runAgentOverride, when non-nil, replaces real agent dispatch — a test
 	// seam so tests can stub the coding agent without spawning a CLI.
 	runAgentOverride func(ctx context.Context, workdir, prompt, resumeID string) (*agent.Result, error)
-	// randIntn returns a random index in [0,n); it backs random agent selection
-	// (pickAgent) and is a seam so tests can make the choice deterministic.
+	// randIntn returns a random index in [0,n); it backs fallback agent
+	// selection and is a seam so tests can make the choice deterministic.
 	randIntn func(n int) int
 }
 
@@ -116,24 +116,31 @@ func (m *Manager) agentName(s session.Session) string {
 }
 
 // pickAgent resolves the coding agent for a new session. A caller-specified
-// agent is honored verbatim. When none is specified, one is chosen at random
-// from the agents that are currently available — registered and not paused on a
-// usage limit — so sessions spread across the providers that still have budget.
-// If no agent is available (all paused), it falls back to the default. The
-// chosen name is stored on the session and reused for every later turn, so a
-// session never switches agents mid-flight.
+// agent is honored verbatim. When none is specified, the configured default is
+// used unless it is currently paused on a usage limit; then another available
+// agent is chosen so new work can still make progress. If every agent is
+// paused, it falls back to the default and waits. The chosen name is stored on
+// the session and reused for every later turn, so a session never switches
+// agents mid-flight after the first agent conversation is established.
 func (m *Manager) pickAgent(requested string) string {
 	if requested != "" {
 		return requested
 	}
+	def := m.agents.Default()
+	if _, paused := m.gateFor(def).paused(); !paused {
+		return def
+	}
 	var available []string
 	for _, name := range m.agents.Names() {
+		if name == def {
+			continue
+		}
 		if _, paused := m.gateFor(name).paused(); !paused {
 			available = append(available, name)
 		}
 	}
 	if len(available) == 0 {
-		return m.agents.Default()
+		return def
 	}
 	return available[m.randIntn(len(available))]
 }
@@ -253,7 +260,7 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 		return session.Session{}, errors.New("webhook_url must be an http(s) URL")
 	}
 	// Validate an explicitly requested agent; an empty request is filled by
-	// pickAgent (random among the available agents) below.
+	// pickAgent below.
 	if p.Agent != "" {
 		if _, err := m.agents.Get(p.Agent); err != nil {
 			return session.Session{}, err
@@ -345,7 +352,7 @@ func (m *Manager) failPoll(s session.Session, err error) {
 		fmt.Sprintf("Session failed: %s/%s #%d", s.Owner, s.Repo, ref), msg)
 }
 
-// runInitialTask clones the repo, has Claude implement the feature, commits,
+// runInitialTask clones the repo, has the agent implement the feature, commits,
 // pushes, opens the PR, then releases the workspace and starts watching.
 func (m *Manager) runInitialTask(id string) {
 	ctx := context.Background()
@@ -510,7 +517,7 @@ func (m *Manager) runInitialTask(id string) {
 			return
 		}
 	}
-	// Claude was told not to use git, but count commits ahead of base in case
+	// The agent was told not to use git, but count commits ahead of base in case
 	// it committed anyway; zero commits and zero changes means nothing to PR.
 	ahead, err := gitops.AheadCount(s.Workspace, "origin/"+s.BaseBranch)
 	if err != nil {
@@ -518,7 +525,7 @@ func (m *Manager) runInitialTask(id string) {
 		return
 	}
 	if ahead == 0 {
-		fail(fmt.Errorf("claude produced no changes; its report: %s", truncate(res.Result, 500)))
+		fail(fmt.Errorf("%s produced no changes; its report: %s", m.agentName(s), truncate(res.Result, 500)))
 		return
 	}
 	if err := m.push(prov, s); err != nil {
@@ -783,8 +790,8 @@ func (m *Manager) push(prov hosting.Provider, s session.Session) error {
 }
 
 // releaseWorkspace deletes the clone; it is recreated on demand for the next
-// work unit. Claude Code conversation storage is keyed to the workspace path
-// (not its contents), so resuming still works after re-cloning.
+// work unit. Agent conversation storage lives outside the clone, so resuming
+// still works after re-cloning.
 func (m *Manager) releaseWorkspace(s session.Session) {
 	if err := os.RemoveAll(s.Workspace); err != nil {
 		log.Printf("session %s: failed to remove workspace: %v", s.ID, err)
@@ -1002,8 +1009,8 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 }
 
 // runWorkUnit reopens the session for new activity: re-clone the PR branch,
-// resume the Claude Code conversation with the new comments and/or commits,
-// push any resulting changes, and post Claude's reply on the PR.
+// resume the coding-agent conversation with the new comments and/or commits,
+// push any resulting changes, and post the agent's reply on the PR.
 func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, newCommits []session.Commit, headSHA string) error {
 	log.Printf("session %s: reopening for PR %s/%s#%d on agent %q (%d comment(s), %d external commit(s))",
 		s.ID, s.Owner, s.Repo, s.PRNumber, m.agentName(s), len(feedback), len(newCommits))
@@ -1318,7 +1325,7 @@ Decide again, with the same rules as before:
 }
 
 // workPrompt covers reopened sessions: new comments to address and/or new
-// external commits to review, in one resumed Claude conversation.
+// external commits to review, in one resumed agent conversation.
 func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, newSHA string) string {
 	var b strings.Builder
 	b.WriteString("There is new activity on the pull request created from your earlier work in this repository.\n")

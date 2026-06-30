@@ -197,11 +197,9 @@ func newTestManagerN(t *testing.T, fake *fakeProvider) (*Manager, store.Store, *
 	rec := &recordingNotifier{}
 	// Register stub agents so CreateSession validation passes; lifecycle tests
 	// drive behavior via runAgentOverride, the dispatch test via these fns.
-	agents := agent.NewRegistry("claude", &stubAgent{name: "claude"}, &stubAgent{name: "codex"})
+	agents := agent.NewRegistry("codex", &stubAgent{name: "claude"}, &stubAgent{name: "codex"})
 	m := New(st, hosting.NewRegistry(fake), agents, rec, cfg)
-	// Make random agent selection deterministic: always pick the first available
-	// agent (claude, since Names() is sorted), so lifecycle tests that create a
-	// session without naming an agent run on claude.
+	// Make fallback agent selection deterministic in tests.
 	m.randIntn = func(int) int { return 0 }
 	return m, st, rec
 }
@@ -752,30 +750,26 @@ func TestRejectsInvalidWebhookURL(t *testing.T) {
 }
 
 // TestPickAgent covers session agent selection: an explicit choice is honored,
-// an unspecified one is chosen at random from the available (non-paused) agents,
-// and when every agent is paused it falls back to the default.
+// an unspecified one uses the default when available, falls back to another
+// available agent when the default is paused, and waits on the default when
+// every agent is paused.
 func TestPickAgent(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
-	m, _ := newTestManager(t, fake) // agents: claude, codex (sorted); default claude
+	m, _ := newTestManager(t, fake) // agents: claude, codex (sorted); default codex
 
 	// An explicit request is returned verbatim, no randomness consulted.
 	m.randIntn = func(int) int { t.Fatal("randIntn must not be called for an explicit agent"); return 0 }
-	if got := m.pickAgent("codex"); got != "codex" {
-		t.Fatalf("explicit agent: got %q, want codex", got)
+	if got := m.pickAgent("claude"); got != "claude" {
+		t.Fatalf("explicit agent: got %q, want claude", got)
 	}
 
-	// No request, both available: pick by random index over the two agents.
-	m.randIntn = func(n int) int {
-		if n != 2 {
-			t.Fatalf("expected 2 available agents, got %d", n)
-		}
-		return 1 // codex
-	}
+	// No request, default available: use the default without randomness.
+	m.randIntn = func(int) int { t.Fatal("randIntn must not be called when the default is available"); return 0 }
 	if got := m.pickAgent(""); got != "codex" {
-		t.Fatalf("random pick: got %q, want codex", got)
+		t.Fatalf("default pick: got %q, want codex", got)
 	}
 
-	// One agent paused on a usage limit: only the other is available.
+	// Default paused on a usage limit: choose another available agent.
 	m.gateFor("codex").pause(time.Now().Add(time.Minute))
 	m.randIntn = func(n int) int {
 		if n != 1 {
@@ -790,8 +784,8 @@ func TestPickAgent(t *testing.T) {
 	// All agents paused: fall back to the default without consulting randomness.
 	m.gateFor("claude").pause(time.Now().Add(time.Minute))
 	m.randIntn = func(int) int { t.Fatal("randIntn must not be called when no agent is available"); return 0 }
-	if got := m.pickAgent(""); got != "claude" {
-		t.Fatalf("all paused fallback: got %q, want claude (default)", got)
+	if got := m.pickAgent(""); got != "codex" {
+		t.Fatalf("all paused fallback: got %q, want codex (default)", got)
 	}
 }
 

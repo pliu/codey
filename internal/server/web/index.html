@@ -280,9 +280,10 @@ async function loadAgents() {
     const r = await fetch("/api/agents");
     const data = await r.json();
     const sel = $("agent");
-    // The empty-valued "Auto" option leaves the agent unspecified, so the server
-    // picks one at random from the agents not currently paused on a usage limit.
-    const opts = ['<option value="" selected>Auto (random available)</option>'];
+    // The empty-valued default option leaves the agent unspecified, so the
+    // server applies DEFAULT_AGENT and can route around a paused default.
+    const def = data.default || "";
+    const opts = [`<option value="" selected>Default (${esc(def)})</option>`];
     for (const a of (data.agents || [])) {
       opts.push(`<option value="${esc(a)}">${esc(a)}</option>`);
     }
