@@ -698,13 +698,14 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	return nil
 }
 
-// releaseIssue is called when an issue-driven session's PR is closed without
-// merging: it explains on the issue and removes the trigger label so the issue
-// no longer shows up as codey's to act on. Best-effort — failures are logged,
-// not retried, so they don't block the session from closing.
-func (m *Manager) releaseIssue(ctx context.Context, prov hosting.Provider, s session.Session) {
-	msg := fmt.Sprintf("codey's pull request (#%d) was closed without merging, so I've removed the `%s` label and won't take further action on this issue.\n\n%s",
-		s.PRNumber, m.cfg.IssueLabel, commentMarker)
+// releaseIssue detaches an issue-driven session from its issue: it posts the
+// given reason on the issue and removes the trigger label so the issue no
+// longer shows up as codey's to act on. Called both when the PR is closed
+// without merging and when the session is closed manually. Best-effort —
+// failures are logged, not retried, so they don't block the session from
+// closing.
+func (m *Manager) releaseIssue(ctx context.Context, prov hosting.Provider, s session.Session, reason string) {
+	msg := reason + "\n\n" + commentMarker
 	if err := prov.PostComment(ctx, s.Owner, s.Repo, s.IssueNumber, msg); err != nil {
 		log.Printf("session %s: post issue release comment: %v", s.ID, err)
 	}
@@ -922,7 +923,9 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	case hosting.PRClosed:
 		log.Printf("session %s: PR %s/%s#%d closed without merge, session done", s.ID, s.Owner, s.Repo, s.PRNumber)
 		if s.IssueNumber != 0 {
-			m.releaseIssue(ctx, prov, s)
+			m.releaseIssue(ctx, prov, s, fmt.Sprintf(
+				"codey's pull request (#%d) was closed without merging, so I've removed the `%s` label and won't take further action on this issue.",
+				s.PRNumber, m.cfg.IssueLabel))
 		}
 		m.finish(s, session.StatusClosed)
 		return nil
@@ -1180,7 +1183,11 @@ func (m *Manager) resume(s session.Session) {
 	}
 }
 
-// CloseSession manually closes an open session (DELETE /sessions/{id}).
+// CloseSession manually closes an open session (DELETE /sessions/{id}). The PR
+// is left as-is — codey just stops watching it — but an issue-driven session's
+// triggering issue is released (label removed) so it isn't re-picked up. The
+// issue cleanup is best-effort — failures are logged, not surfaced — so the
+// session always closes even if the provider is unreachable.
 func (m *Manager) CloseSession(id string) error {
 	s, ok, err := m.store.Get(id)
 	if err != nil {
@@ -1193,7 +1200,18 @@ func (m *Manager) CloseSession(id string) error {
 	case session.StatusMerged, session.StatusClosed:
 		return nil
 	}
+	// Flip to closed before the (network-bound) issue release below, so the poll
+	// loop won't pick the session up and start a fresh work unit on it while the
+	// GitHub calls are in flight — it only acts on watching sessions.
 	m.finish(s, session.StatusClosed)
+	if s.IssueNumber != 0 {
+		if prov, err := m.provider(s); err != nil {
+			log.Printf("session %s: issue release skipped, provider unavailable: %v", id, err)
+		} else {
+			m.releaseIssue(context.Background(), prov, s,
+				"codey's session for this issue was closed, so I've removed the `"+m.cfg.IssueLabel+"` label and won't take further action on this issue.")
+		}
+	}
 	return nil
 }
 

@@ -1178,6 +1178,42 @@ func TestIssuePRClosedReleasesIssue(t *testing.T) {
 	}
 }
 
+func TestCloseSessionReleasesIssue(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake)
+	m.cfg.IssueLabel = "codey"
+	fake.searchIssues = []session.Issue{
+		{Owner: "owner", Repo: "repo", Number: 7, Title: "Do a thing", HTMLURL: "http://issue/7"},
+	}
+	// Implement directly → PR opens.
+	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
+		_ = os.WriteFile(filepath.Join(wd, "f.txt"), []byte("x\n"), 0o644)
+		return &agent.Result{SessionID: "cs-7", Result: "Done."}, nil
+	}
+	m.PollOnce()
+	s := waitForIssueSession(t, st, 7)
+	s = waitStatus(t, st, s.ID, session.StatusWatching)
+	if s.PRNumber == 0 {
+		t.Fatal("expected a PR")
+	}
+	postedBefore := len(fake.posted)
+
+	// Manually close the session via the UI's close button.
+	if err := m.CloseSession(s.ID); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	waitStatus(t, st, s.ID, session.StatusClosed)
+
+	// The issue is released: a note is posted and the label removed. The PR is
+	// left untouched — we only stop watching it.
+	if len(fake.posted) != postedBefore+1 || !strings.Contains(fake.posted[len(fake.posted)-1], "session for this issue was closed") {
+		t.Fatalf("expected a release comment on the issue, posted=%v", fake.posted)
+	}
+	if len(fake.removedLabels) != 1 || fake.removedLabels[0] != "codey" {
+		t.Fatalf("expected the codey label to be removed, got %v", fake.removedLabels)
+	}
+}
+
 func TestPollIssuesStripsLabelFromFinishedIssue(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st, _ := newTestManagerN(t, fake)
