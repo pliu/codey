@@ -179,7 +179,7 @@ func (m *Manager) handleInitialLimit(le *agent.LimitError, s session.Session) {
 		return // nothing else free; wait out current's throttle
 	}
 	next := available[m.randIntn(len(available))]
-	_ = m.store.Update(s.ID, func(x *session.Session) { x.Agent = next })
+	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) { x.Agent = next })
 	log.Printf("session %s: agent %q throttled on first run; reassigned to available agent %q",
 		s.ID, current, next)
 }
@@ -194,6 +194,34 @@ func (m *Manager) runAgent(ctx context.Context, s session.Session, workdir, prom
 		return nil, err
 	}
 	return ag.Run(ctx, workdir, prompt, resumeID)
+}
+
+func isTerminal(st session.Status) bool {
+	return st == session.StatusMerged || st == session.StatusClosed
+}
+
+func (m *Manager) updateIfStatus(id string, want session.Status, fn func(*session.Session)) (bool, error) {
+	updated := false
+	err := m.store.Update(id, func(s *session.Session) {
+		if s.Status != want {
+			return
+		}
+		fn(s)
+		updated = true
+	})
+	return updated, err
+}
+
+func (m *Manager) updateUnlessTerminal(id string, fn func(*session.Session)) (bool, error) {
+	updated := false
+	err := m.store.Update(id, func(s *session.Session) {
+		if isTerminal(s.Status) {
+			return
+		}
+		fn(s)
+		updated = true
+	})
+	return updated, err
 }
 
 // AgentNames returns the configured agent names. DefaultAgentName returns the
@@ -333,10 +361,13 @@ func (m *Manager) startInitial(id string) {
 // never lands a just-waiting session in the error state.
 func (m *Manager) failPoll(s session.Session, err error) {
 	msg := gitops.RedactToken(err.Error())
-	_ = m.store.Update(s.ID, func(x *session.Session) {
+	updated, _ := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 		x.Status = session.StatusError
 		x.Error = msg
 	})
+	if !updated {
+		return
+	}
 	ref := s.PRNumber
 	if ref == 0 {
 		ref = s.IssueNumber
@@ -357,7 +388,7 @@ func (m *Manager) runInitialTask(id string) {
 	// shot rather than killing the session outright.
 	fail := func(err error) {
 		gaveUp := false
-		_ = m.store.Update(id, func(s *session.Session) {
+		updated, _ := m.updateUnlessTerminal(id, func(s *session.Session) {
 			s.ConsecutiveErrors++
 			if s.ConsecutiveErrors >= m.cfg.MaxConsecutiveErrors {
 				s.Status = session.StatusError
@@ -365,6 +396,9 @@ func (m *Manager) runInitialTask(id string) {
 				gaveUp = true
 			}
 		})
+		if !updated {
+			return
+		}
 		if !gaveUp {
 			log.Printf("session %s: initial task failed, will retry: %v", id, err)
 			return
@@ -464,7 +498,7 @@ func (m *Manager) runInitialTask(id string) {
 				return
 			}
 			s.BaseBranch = base
-			_ = m.store.Update(id, func(x *session.Session) { x.BaseBranch = base })
+			_, _ = m.updateUnlessTerminal(id, func(x *session.Session) { x.BaseBranch = base })
 		}
 	}
 	if err := gitops.CreateBranch(s.Workspace, s.Branch); err != nil {
@@ -490,7 +524,7 @@ func (m *Manager) runInitialTask(id string) {
 		fail(err)
 		return
 	}
-	_ = m.store.Update(id, func(x *session.Session) {
+	_, _ = m.updateUnlessTerminal(id, func(x *session.Session) {
 		x.AgentSessionID = res.SessionID
 		x.TotalCostUSD += res.CostUSD
 	})
@@ -537,7 +571,7 @@ func (m *Manager) runInitialTask(id string) {
 		fail(err)
 		return
 	}
-	_ = m.store.Update(id, func(x *session.Session) {
+	updated, err := m.updateIfStatus(id, session.StatusWorking, func(x *session.Session) {
 		x.PRNumber = num
 		x.PRURL = url
 		x.Status = session.StatusWatching
@@ -545,6 +579,14 @@ func (m *Manager) runInitialTask(id string) {
 		x.LastCheckedAt = time.Now().UTC()
 		x.ConsecutiveErrors = 0
 	})
+	if err != nil {
+		fail(err)
+		return
+	}
+	if !updated {
+		m.releaseWorkspace(s)
+		return
+	}
 	m.releaseWorkspace(s)
 	s.PRURL = url
 	s.PRNumber = num
@@ -612,7 +654,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 			return err
 		}
 		s.BaseBranch = base
-		_ = m.store.Update(s.ID, func(x *session.Session) { x.BaseBranch = base })
+		_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) { x.BaseBranch = base })
 	}
 	if err := gitops.CreateBranch(s.Workspace, s.Branch); err != nil {
 		return err
@@ -624,7 +666,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	if err != nil {
 		return err
 	}
-	_ = m.store.Update(s.ID, func(x *session.Session) {
+	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 		x.AgentSessionID = res.SessionID
 		x.TotalCostUSD += res.CostUSD
 	})
@@ -653,12 +695,18 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 		if len(handled) > 0 {
 			cursor = handled[len(handled)-1].CreatedAt.Add(time.Second)
 		}
-		_ = m.store.Update(s.ID, func(x *session.Session) {
+		updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
 			x.Status = session.StatusWatching
 			x.LastCheckedAt = cursor
 			x.ConsecutiveErrors = 0
 		})
+		if err != nil {
+			return err
+		}
 		m.releaseWorkspace(s)
+		if !updated {
+			return nil
+		}
 		m.emit(ctx, s, session.EventReplied,
 			fmt.Sprintf("Clarification needed on %s/%s#%d", s.Owner, s.Repo, s.IssueNumber),
 			"codey asked clarifying questions on the issue.")
@@ -680,7 +728,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	if err != nil {
 		return err
 	}
-	_ = m.store.Update(s.ID, func(x *session.Session) {
+	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
 		x.PRNumber = num
 		x.PRURL = url
 		x.Status = session.StatusWatching
@@ -688,7 +736,13 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 		x.LastCheckedAt = time.Now().UTC()
 		x.ConsecutiveErrors = 0
 	})
+	if err != nil {
+		return err
+	}
 	m.releaseWorkspace(s)
+	if !updated {
+		return nil
+	}
 	s.PRURL = url
 	s.PRNumber = num
 	m.emit(ctx, s, session.EventPROpened,
@@ -759,12 +813,15 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 	defer g.release()
 
 	log.Printf("session %s: %d new answer(s) on issue %s/%s#%d on agent %q", s.ID, len(answers), s.Owner, s.Repo, s.IssueNumber, agentName)
-	_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWorking })
+	updated, err := m.updateIfStatus(s.ID, session.StatusWatching, func(x *session.Session) { x.Status = session.StatusWorking })
+	if err != nil || !updated {
+		return err
+	}
 	if err := m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers); err != nil {
 		// Leave the comment cursor unadvanced and return to watching so the
 		// next tick retries the same answers.
 		m.releaseWorkspace(s)
-		_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
+		_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
 		if le := agent.AsLimit(err); le != nil {
 			// Not a real failure: hold this agent and retry once it refreshes.
 			m.pauseForLimit(le, s.ID, agentName)
@@ -964,7 +1021,7 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		if len(newCommits) == 0 {
 			// Only our own commits (e.g. cursor update lost in a crash after
 			// a push); silently advance the cursor.
-			_ = m.store.Update(s.ID, func(x *session.Session) { x.LastHeadSHA = headSHA })
+			_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) { x.LastHeadSHA = headSHA })
 			s.LastHeadSHA = headSHA
 		}
 	}
@@ -1010,12 +1067,15 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, newCommits []session.Commit, headSHA string) error {
 	log.Printf("session %s: reopening for PR %s/%s#%d on agent %q (%d comment(s), %d external commit(s))",
 		s.ID, s.Owner, s.Repo, s.PRNumber, m.agentName(s), len(feedback), len(newCommits))
-	_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWorking })
+	updated, err := m.updateIfStatus(s.ID, session.StatusWatching, func(x *session.Session) { x.Status = session.StatusWorking })
+	if err != nil || !updated {
+		return err
+	}
 	// On failure, release the workspace and go back to watching; cursors only
 	// advance on success, so the next poll retries the same activity.
 	revert := func() {
 		m.releaseWorkspace(s)
-		_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
+		_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
 	}
 
 	if err := os.RemoveAll(s.Workspace); err != nil {
@@ -1034,7 +1094,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		revert()
 		return err
 	}
-	_ = m.store.Update(s.ID, func(x *session.Session) {
+	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 		x.AgentSessionID = res.SessionID
 		x.TotalCostUSD += res.CostUSD
 	})
@@ -1074,12 +1134,19 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	if len(feedback) > 0 {
 		newLastChecked = feedback[len(feedback)-1].CreatedAt.Add(time.Second)
 	}
-	_ = m.store.Update(s.ID, func(x *session.Session) {
+	updated, err = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
 		x.Status = session.StatusWatching
 		x.LastCheckedAt = newLastChecked
 		x.LastHeadSHA = newLastHead
 	})
+	if err != nil {
+		revert()
+		return err
+	}
 	m.releaseWorkspace(s)
+	if !updated {
+		return nil
+	}
 	m.emit(ctx, s, session.EventReplied,
 		fmt.Sprintf("Replied on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
 		replySummary(feedback, newCommits))
@@ -1152,13 +1219,40 @@ func (m *Manager) Rerun(id string) error {
 	if s.Status != session.StatusError {
 		return fmt.Errorf("session %s is %s, not error; nothing to rerun", id, s.Status)
 	}
-	_ = m.store.Update(id, func(x *session.Session) {
+	startInitial := false
+	updated, err := m.updateIfStatus(id, session.StatusError, func(x *session.Session) {
 		x.ConsecutiveErrors = 0
 		x.Error = ""
+		switch {
+		case x.PRNumber != 0:
+			x.Status = session.StatusWatching
+		case x.IssueNumber != 0 && x.AgentSessionID != "":
+			x.Status = session.StatusWatching
+		default:
+			x.Status = session.StatusWorking
+			startInitial = true
+		}
 	})
-	s.ConsecutiveErrors, s.Error = 0, ""
+	if err != nil {
+		return err
+	}
+	if !updated {
+		cur, ok, err := m.store.Get(id)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("session %s not found", id)
+		}
+		return fmt.Errorf("session %s is %s, not error; nothing to rerun", id, cur.Status)
+	}
 	log.Printf("session %s: manual rerun requested", id)
-	m.resume(s)
+	if startInitial {
+		log.Printf("session %s: (re)starting initial task", id)
+		m.startInitial(id)
+	} else {
+		log.Printf("session %s: resuming via watching", id)
+	}
 	return nil
 }
 
@@ -1172,14 +1266,16 @@ func (m *Manager) resume(s session.Session) {
 	switch {
 	case s.PRNumber != 0:
 		log.Printf("session %s: resuming work unit via watching", s.ID)
-		_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
+		_, _ = m.updateIfStatus(s.ID, s.Status, func(x *session.Session) { x.Status = session.StatusWatching })
 	case s.IssueNumber != 0 && s.AgentSessionID != "":
 		log.Printf("session %s: resuming issue turn via watching", s.ID)
-		_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWatching })
+		_, _ = m.updateIfStatus(s.ID, s.Status, func(x *session.Session) { x.Status = session.StatusWatching })
 	default:
 		log.Printf("session %s: (re)starting initial task", s.ID)
-		_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = session.StatusWorking })
-		m.startInitial(s.ID)
+		updated, _ := m.updateIfStatus(s.ID, s.Status, func(x *session.Session) { x.Status = session.StatusWorking })
+		if updated {
+			m.startInitial(s.ID)
+		}
 	}
 }
 

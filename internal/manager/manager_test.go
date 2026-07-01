@@ -31,19 +31,23 @@ import (
 // so clone/push in the manager hit a real git remote while the PR surface is
 // scripted by the test.
 type fakeProvider struct {
-	bare          string // clone URL: path of the local bare repo
-	state         string // PRInfo state
-	headSHA       string // PRInfo head
-	prInfoErr     error  // when set, PRInfo returns this error
-	feedback      []session.Feedback
-	commits       []session.Commit // CompareCommits result
-	posted        []string
-	prCount       int
-	prBodies      []string // captured PR bodies
-	searchIssues  []session.Issue
-	issueState    string // IssueState ("" = open)
-	issueComments []session.Feedback
-	removedLabels []string
+	bare                string // clone URL: path of the local bare repo
+	state               string // PRInfo state
+	headSHA             string // PRInfo head
+	prInfoErr           error  // when set, PRInfo returns this error
+	feedback            []session.Feedback
+	commits             []session.Commit // CompareCommits result
+	posted              []string
+	prCount             int
+	prBodies            []string // captured PR bodies
+	createPRStarted     chan struct{}
+	continueCreatePR    chan struct{}
+	searchIssues        []session.Issue
+	issueState          string // IssueState ("" = open)
+	issueComments       []session.Feedback
+	removedLabels       []string
+	postCommentStarted  chan struct{}
+	continuePostComment chan struct{}
 }
 
 func (f *fakeProvider) Name() string { return "fake" }
@@ -61,6 +65,15 @@ func (f *fakeProvider) EnsureRepo(ctx context.Context, owner, repo string, priva
 	return nil
 }
 func (f *fakeProvider) CreatePR(ctx context.Context, owner, repo, title, body, head, base string) (int, string, error) {
+	if f.createPRStarted != nil {
+		select {
+		case f.createPRStarted <- struct{}{}:
+		default:
+		}
+	}
+	if f.continueCreatePR != nil {
+		<-f.continueCreatePR
+	}
 	f.prCount++
 	f.prBodies = append(f.prBodies, body)
 	return f.prCount, "http://fake/pr/1", nil
@@ -102,6 +115,15 @@ func (f *fakeProvider) CompareCommits(ctx context.Context, owner, repo, base, he
 	return f.commits, nil
 }
 func (f *fakeProvider) PostComment(ctx context.Context, owner, repo string, number int, body string) error {
+	if f.postCommentStarted != nil {
+		select {
+		case f.postCommentStarted <- struct{}{}:
+		default:
+		}
+	}
+	if f.continuePostComment != nil {
+		<-f.continuePostComment
+	}
 	f.posted = append(f.posted, body)
 	return nil
 }
@@ -254,6 +276,21 @@ func waitStatus(t *testing.T, st store.Store, id string, want session.Status) se
 	return session.Session{}
 }
 
+func waitInitialIdle(t *testing.T, m *Manager, id string) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		m.initialMu.Lock()
+		inflight := m.initialInflight[id]
+		m.initialMu.Unlock()
+		if !inflight {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for initial task %s to finish", id)
+}
+
 // startSession runs the initial implement-and-open-PR flow to completion and
 // returns the watching session — shared setup for the work-unit tests.
 func startSession(t *testing.T, m *Manager, st store.Store) session.Session {
@@ -290,6 +327,48 @@ func TestInitialTaskOpensPR(t *testing.T) {
 	// Workspace is released between work units.
 	if _, err := os.Stat(s.Workspace); !os.IsNotExist(err) {
 		t.Fatalf("workspace should be deleted, stat err = %v", err)
+	}
+}
+
+func TestCloseDuringInitialPRCreationStaysClosed(t *testing.T) {
+	fake := &fakeProvider{
+		bare:             seedOrigin(t, t.TempDir()),
+		createPRStarted:  make(chan struct{}, 1),
+		continueCreatePR: make(chan struct{}),
+	}
+	m, st := newTestManager(t, fake)
+	m.runAgentOverride = agentStub("Implemented the feature.", map[string]string{"feature.txt": "v1\n"})
+
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-fake.createPRStarted:
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out waiting for initial task to start PR creation")
+	}
+
+	if err := m.CloseSession(s.ID); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	waitStatus(t, st, s.ID, session.StatusClosed)
+
+	close(fake.continueCreatePR)
+	waitInitialIdle(t, m, s.ID)
+
+	cur, _, err := st.Get(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Status != session.StatusClosed {
+		t.Fatalf("status = %q, want closed", cur.Status)
+	}
+	if cur.PRNumber != 0 {
+		t.Fatalf("closed session recorded stale PR number %d", cur.PRNumber)
+	}
+	if fake.prCount != 1 {
+		t.Fatalf("expected the in-flight PR creation to finish once, got %d", fake.prCount)
 	}
 }
 
@@ -348,6 +427,52 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 	m.PollOnce()
 	if called {
 		t.Fatal("already-handled feedback must not trigger another work unit")
+	}
+}
+
+func TestCloseDuringWorkUnitReplyStaysClosed(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "please update this", CreatedAt: time.Now().UTC().Add(time.Second)},
+	}
+	fake.postCommentStarted = make(chan struct{}, 1)
+	fake.continuePostComment = make(chan struct{})
+	m.runAgentOverride = agentStub("Updated.", map[string]string{"feature.txt": "v2\n"})
+
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		m.PollOnce()
+	}()
+	select {
+	case <-fake.postCommentStarted:
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out waiting for work unit to start posting its reply")
+	}
+
+	if err := m.CloseSession(s.ID); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	waitStatus(t, st, s.ID, session.StatusClosed)
+
+	close(fake.continuePostComment)
+	select {
+	case <-pollDone:
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out waiting for poll to finish")
+	}
+
+	cur, _, err := st.Get(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Status != session.StatusClosed {
+		t.Fatalf("status = %q, want closed", cur.Status)
 	}
 }
 
