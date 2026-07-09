@@ -25,19 +25,81 @@ func RedactToken(s string) string {
 	return tokenRe.ReplaceAllString(s, "${1}***@")
 }
 
-// IsWorkflowScopePushError reports whether git push was rejected by GitHub
-// because the token cannot create or update files under .github/workflows.
-// This is not transient: retrying the same work unit just repeats the same
-// rejection until the token's workflow scope or the proposed change changes.
-func IsWorkflowScopePushError(err error) bool {
+// PushErrorClass describes whether a failed git push should be retried
+// automatically. Unknown errors stay retryable to preserve the existing
+// behavior for transient provider/network failures.
+type PushErrorClass string
+
+const (
+	PushErrorRetryable    PushErrorClass = "retryable"
+	PushErrorNonRetryable PushErrorClass = "non_retryable"
+)
+
+// ClassifyPushError separates transient push failures from authorization or
+// policy failures where retrying the same push cannot succeed without user
+// action.
+func ClassifyPushError(err error) PushErrorClass {
 	if err == nil {
-		return false
+		return PushErrorRetryable
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "remote rejected") &&
-		strings.Contains(msg, "personal access token") &&
+	if looksRetryablePushError(msg) {
+		return PushErrorRetryable
+	}
+	if looksNonRetryablePushError(msg) {
+		return PushErrorNonRetryable
+	}
+	return PushErrorRetryable
+}
+
+func looksRetryablePushError(msg string) bool {
+	for _, pattern := range []string{
+		"could not resolve host",
+		"failed to connect",
+		"connection timed out",
+		"operation timed out",
+		"network is unreachable",
+		"connection reset",
+		"connection refused",
+		"tls handshake timeout",
+		"http 429",
+		"http 502",
+		"http 503",
+		"http 504",
+		"the requested url returned error: 429",
+		"the requested url returned error: 502",
+		"the requested url returned error: 503",
+		"the requested url returned error: 504",
+	} {
+		if strings.Contains(msg, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksNonRetryablePushError(msg string) bool {
+	if strings.Contains(msg, "personal access token") &&
 		strings.Contains(msg, "workflow") &&
-		strings.Contains(msg, ".github/workflows")
+		strings.Contains(msg, ".github/workflows") {
+		return true
+	}
+	for _, pattern := range []string{
+		"authentication failed",
+		"could not read username",
+		"permission denied (publickey)",
+		"repository not found",
+		"write access to repository not granted",
+		"the requested url returned error: 401",
+		"the requested url returned error: 403",
+		"remote: permission to",
+		"remote: write access to repository not granted",
+	} {
+		if strings.Contains(msg, pattern) {
+			return true
+		}
+	}
+	return false
 }
 
 func run(dir string, args ...string) (string, error) {

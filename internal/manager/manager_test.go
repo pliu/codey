@@ -178,15 +178,18 @@ func seedOrigin(t *testing.T, dir string) string {
 	return bare
 }
 
-func rejectPushesWithWorkflowScopeError(t *testing.T, bare string) {
+func rejectPushesWithMessage(t *testing.T, bare, message string) {
 	t.Helper()
 	hook := filepath.Join(bare, "hooks", "pre-receive")
-	script := "#!/bin/sh\n" +
-		"printf '%s\\n' 'refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope' >&2\n" +
-		"exit 1\n"
+	script := fmt.Sprintf("#!/bin/sh\ncat >&2 <<'CODEY_EOF'\n%s\nCODEY_EOF\nexit 1\n", message)
 	if err := os.WriteFile(hook, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func rejectPushesWithWorkflowScopeError(t *testing.T, bare string) {
+	t.Helper()
+	rejectPushesWithMessage(t, bare, "refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope")
 }
 
 // recordingNotifier captures emitted events for assertions.
@@ -469,7 +472,7 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 	}
 }
 
-func TestWorkflowScopePushErrorCommentsAndAdvancesCursor(t *testing.T) {
+func TestNonRetryablePushErrorCommentsAndAdvancesCursor(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st, rec := newTestManagerN(t, fake)
 	s := startSession(t, m, st)
@@ -500,7 +503,9 @@ func TestWorkflowScopePushErrorCommentsAndAdvancesCursor(t *testing.T) {
 	if len(fake.posted) != 1 {
 		t.Fatalf("expected one PR comment with the push error, got %d", len(fake.posted))
 	}
-	if !strings.Contains(fake.posted[0], "without `workflow` scope") || !strings.Contains(fake.posted[0], commentMarker) {
+	if !strings.Contains(fake.posted[0], "non-retryable error") ||
+		!strings.Contains(fake.posted[0], "without `workflow` scope") ||
+		!strings.Contains(fake.posted[0], commentMarker) {
 		t.Fatalf("push error comment missing details or marker:\n%s", fake.posted[0])
 	}
 	if !cur.LastCheckedAt.After(commentAt) {
@@ -515,7 +520,47 @@ func TestWorkflowScopePushErrorCommentsAndAdvancesCursor(t *testing.T) {
 
 	m.PollOnce()
 	if calls.Load() != 1 {
-		t.Fatalf("same feedback should not be retried after workflow-scope push rejection, agent ran %d times", calls.Load())
+		t.Fatalf("same feedback should not be retried after non-retryable push rejection, agent ran %d times", calls.Load())
+	}
+}
+
+func TestRetryablePushErrorLeavesCursorForRetry(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, rec := newTestManagerN(t, fake)
+	s := startSession(t, m, st)
+	rejectPushesWithMessage(t, fake.bare, "fatal: unable to access 'https://github.com/owner/repo.git/': Could not resolve host: github.com")
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	commentAt := time.Now().UTC().Add(time.Second)
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "please add CI", CreatedAt: commentAt},
+	}
+	var calls atomic.Int32
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		calls.Add(1)
+		if err := os.WriteFile(filepath.Join(workdir, "retry.txt"), []byte(fmt.Sprintf("attempt %d\n", calls.Load())), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-1", Result: "Updated."}, nil
+	}
+
+	m.PollOnce()
+	cur := waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if len(fake.posted) != 0 {
+		t.Fatalf("retryable push error should not post a PR comment, got %v", fake.posted)
+	}
+	if !cur.LastCheckedAt.Equal(s.LastCheckedAt) {
+		t.Fatalf("comment cursor advanced on retryable push error: got %s want %s", cur.LastCheckedAt, s.LastCheckedAt)
+	}
+	if slices.Contains(rec.types(), session.EventError) {
+		t.Fatalf("retryable push error should not emit error event, got %v", rec.types())
+	}
+
+	m.PollOnce()
+	if calls.Load() != 2 {
+		t.Fatalf("same feedback should retry after retryable push error, agent ran %d times", calls.Load())
 	}
 }
 
