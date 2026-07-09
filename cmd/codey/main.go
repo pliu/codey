@@ -87,7 +87,7 @@ func buildNotifier() notify.Notifier {
 
 	var n notify.Notifier = notify.NewMulti(chans...)
 	if os.Getenv("NOTIFY_ALL_EVENTS") == "" {
-		n = notify.OnlyNeedsReview(n)
+		n = notify.OnlyNeedsAttention(n)
 	}
 	return n
 }

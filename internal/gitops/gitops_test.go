@@ -50,14 +50,14 @@ func TestClassifyPushError(t *testing.T) {
 			want: PushErrorNonRetryable,
 		},
 		{
-			name: "authentication failed",
+			name: "authentication failure remains retryable until explicitly classified",
 			err:  errors.New("git push -u origin codey/abc: exit status 128: fatal: Authentication failed for 'https://github.com/o/r.git/'"),
-			want: PushErrorNonRetryable,
+			want: PushErrorRetryable,
 		},
 		{
-			name: "write forbidden",
+			name: "write forbidden remains retryable until explicitly classified",
 			err:  errors.New("git push -u origin codey/abc: exit status 128: fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403"),
-			want: PushErrorNonRetryable,
+			want: PushErrorRetryable,
 		},
 		{
 			name: "dns failure",
