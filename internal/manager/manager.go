@@ -1140,8 +1140,8 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	ahead, err := gitops.AheadCount(s.Workspace, "origin/"+s.Branch)
 	if err == nil && ahead > 0 {
 		if err := m.push(prov, s); err != nil {
-			if gitops.IsWorkflowScopePushError(err) {
-				if err := m.handleWorkflowScopePushError(ctx, prov, s, feedback, headSHA, err); err != nil {
+			if gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
+				if err := m.handleNonRetryablePushError(ctx, prov, s, feedback, headSHA, err); err != nil {
 					revert()
 					return err
 				}
@@ -1184,11 +1184,11 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	return nil
 }
 
-func (m *Manager) handleWorkflowScopePushError(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, headSHA string, pushErr error) error {
+func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, headSHA string, pushErr error) error {
 	msg := gitops.RedactToken(pushErr.Error())
-	body := "I couldn't push the changes for this turn because GitHub rejected the push while creating or updating a workflow file.\n\n" +
+	body := "I couldn't push the changes for this turn because Git rejected the push with a non-retryable error.\n\n" +
 		"Git reported:\n\n```text\n" + truncate(msg, 4000) + "\n```\n\n" +
-		"I won't retry this same activity automatically. After the token has `workflow` scope, or after the requested change no longer touches `.github/workflows`, comment again to retrigger codey.\n\n" +
+		"I won't retry this same activity automatically. After the authorization or repository policy issue is fixed, comment again to retrigger codey.\n\n" +
 		commentMarker
 	if err := prov.PostComment(ctx, s.Owner, s.Repo, s.PRNumber, body); err != nil {
 		return err
@@ -1211,8 +1211,8 @@ func (m *Manager) handleWorkflowScopePushError(ctx context.Context, prov hosting
 	}
 	m.emit(ctx, s, session.EventError,
 		fmt.Sprintf("Push failed on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
-		"GitHub rejected the push because the token lacks workflow scope. I posted the error on the PR and will wait for new activity before retrying.")
-	log.Printf("session %s: workflow-scope push rejected on PR %s/%s#%d; advanced cursors and waiting for new activity",
+		"Git rejected the push with a non-retryable error. I posted the error on the PR and will wait for new activity before retrying.")
+	log.Printf("session %s: non-retryable push rejected on PR %s/%s#%d; advanced cursors and waiting for new activity",
 		s.ID, s.Owner, s.Repo, s.PRNumber)
 	return nil
 }

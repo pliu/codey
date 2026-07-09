@@ -37,14 +37,50 @@ func TestRedactToken(t *testing.T) {
 	}
 }
 
-func TestIsWorkflowScopePushError(t *testing.T) {
-	err := errors.New("git push -u origin codey/abc: exit status 1: To https://github.com/o/r.git\n" +
-		" ! [remote rejected] codey/abc -> codey/abc (refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope)")
-	if !IsWorkflowScopePushError(err) {
-		t.Fatal("expected workflow-scope push rejection to match")
+func TestClassifyPushError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want PushErrorClass
+	}{
+		{
+			name: "workflow scope authorization",
+			err: errors.New("git push -u origin codey/abc: exit status 1: To https://github.com/o/r.git\n" +
+				" ! [remote rejected] codey/abc -> codey/abc (refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope)"),
+			want: PushErrorNonRetryable,
+		},
+		{
+			name: "authentication failed",
+			err:  errors.New("git push -u origin codey/abc: exit status 128: fatal: Authentication failed for 'https://github.com/o/r.git/'"),
+			want: PushErrorNonRetryable,
+		},
+		{
+			name: "write forbidden",
+			err:  errors.New("git push -u origin codey/abc: exit status 128: fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403"),
+			want: PushErrorNonRetryable,
+		},
+		{
+			name: "dns failure",
+			err:  errors.New("git push -u origin codey/abc: exit status 128: fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com"),
+			want: PushErrorRetryable,
+		},
+		{
+			name: "provider unavailable",
+			err:  errors.New("git push -u origin codey/abc: exit status 128: fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 503"),
+			want: PushErrorRetryable,
+		},
+		{
+			name: "unknown preserves retry",
+			err:  errors.New("git push -u origin codey/abc: exit status 1: unexpected remote failure"),
+			want: PushErrorRetryable,
+		},
 	}
-	if IsWorkflowScopePushError(errors.New("git push -u origin codey/abc: exit status 1: fatal: Authentication failed")) {
-		t.Fatal("generic push failure must not match")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyPushError(tc.err); got != tc.want {
+				t.Fatalf("ClassifyPushError() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
