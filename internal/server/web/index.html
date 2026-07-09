@@ -129,6 +129,9 @@
   }
   .prompt { color: var(--muted); margin-top: 8px; font-size: 13px; white-space: pre-wrap; overflow: hidden; max-height: 3.1em; }
   .meta { margin-top: 10px; display: flex; gap: 14px; align-items: center; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  .interactions { margin-top: 12px; border-top: 1px solid var(--border-soft); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .interaction { display: grid; grid-template-columns: minmax(86px, 1fr) auto auto auto; gap: 10px; align-items: center; color: var(--muted); font-size: 12px; }
+  .interaction .kind { color: var(--text); font-weight: 600; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
   .empty { color: var(--muted); padding: 22px; text-align: center; font-size: 13px; }
@@ -136,6 +139,10 @@
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-thumb { background: #2a3140; border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
   ::-webkit-scrollbar-thumb:hover { background: #36405288; background-clip: padding-box; }
+  @media (max-width: 560px) {
+    .interaction { grid-template-columns: 1fr auto; }
+    .interaction .when { grid-column: 1 / -1; }
+  }
 </style>
 </head>
 <body>
@@ -186,6 +193,7 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
+const expandedSessions = new Set();
 
 function timeAgo(iso) {
   const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
@@ -195,6 +203,25 @@ function timeAgo(iso) {
   return Math.floor(s / 86400) + "d ago";
 }
 const esc = (s) => (s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const formatCost = (n) => "$" + (Number(n) || 0).toFixed(3);
+function formatDuration(seconds) {
+  seconds = Number(seconds) || 0;
+  if (seconds <= 0) return "0s";
+  if (seconds < 1) return "<1s";
+  const s = Math.round(seconds);
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60), rem = s % 60;
+  if (m < 60) return rem ? `${m}m ${rem}s` : `${m}m`;
+  const h = Math.floor(m / 60), min = m % 60;
+  return min ? `${h}h ${min}m` : `${h}h`;
+}
+
+function interactionLabel(kind) {
+  if (kind === "initial") return "Initial";
+  if (kind === "issue") return "Issue";
+  if (kind === "feedback") return "Feedback";
+  return kind || "Run";
+}
 
 async function loadSessions() {
   try {
@@ -210,12 +237,19 @@ async function loadSessions() {
 function renderSession(s) {
   const issue = s.issue_url ? `<a href="${esc(s.issue_url)}" target="_blank" rel="noopener">issue #${s.issue_number}</a>` : "";
   const pr = s.pr_url ? `<a href="${esc(s.pr_url)}" target="_blank" rel="noopener">PR #${s.pr_number}</a>` : "";
-  const cost = s.total_cost_usd ? `$${s.total_cost_usd.toFixed(3)}` : "";
+  const interactions = s.interactions || [];
+  const expanded = expandedSessions.has(s.id);
+  const toggle = interactions.length
+    ? `<button class="ghost" data-toggle="${esc(s.id)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "Hide runs" : `Runs (${interactions.length})`}</button>`
+    : "";
   const del = (s.status === "watching" || s.status === "working")
     ? `<a href="#" data-del="${esc(s.id)}">close</a>` : "";
   const rerun = s.status === "error" ? `<a href="#" data-rerun="${esc(s.id)}">rerun</a>` : "";
   const errLine = s.status === "error" && s.error ? `<div class="prompt" style="color:var(--err)">${esc(s.error)}</div>` : "";
   const agent = s.agent ? `<span class="agent" title="coding agent">${esc(s.agent)}</span>` : "";
+  const details = expanded && interactions.length
+    ? `<div class="interactions">${interactions.map(renderInteraction).join("")}</div>`
+    : "";
   return `<div class="card">
     <div class="top">
       <span class="repo">${esc(s.owner)}/${esc(s.repo)}</span>
@@ -224,11 +258,30 @@ function renderSession(s) {
     </div>
     <div class="prompt">${esc(s.prompt)}</div>
     ${errLine}
-    <div class="meta">${issue}${pr}${cost ? `<span>${cost}</span>` : ""}${del}${rerun}<span>${timeAgo(s.created_at)}</span></div>
+    <div class="meta">${issue}${pr}<span>${formatCost(s.total_cost_usd)}</span><span>${formatDuration(s.total_time_seconds)}</span>${toggle}${del}${rerun}<span>${timeAgo(s.created_at)}</span></div>
+    ${details}
+  </div>`;
+}
+
+function renderInteraction(run, index) {
+  const label = `${index + 1}. ${interactionLabel(run.kind)}`;
+  return `<div class="interaction">
+    <span class="kind">${esc(label)}</span>
+    <span>${formatCost(run.cost_usd)}</span>
+    <span>${formatDuration(run.duration_seconds)}</span>
+    <span class="when">${timeAgo(run.completed_at || run.started_at)}</span>
   </div>`;
 }
 
 $("sessions").addEventListener("click", async (e) => {
+  const toggleID = e.target.getAttribute("data-toggle");
+  if (toggleID) {
+    e.preventDefault();
+    if (expandedSessions.has(toggleID)) expandedSessions.delete(toggleID);
+    else expandedSessions.add(toggleID);
+    loadSessions();
+    return;
+  }
   const delID = e.target.getAttribute("data-del");
   if (delID) {
     e.preventDefault();

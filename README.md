@@ -13,7 +13,7 @@ When the PR is merged (or closed), the session ends. Between work units a sessio
 
 ## Web UI
 
-Open `http://localhost:8080/` in a browser to view sessions and create new ones. The page lists every session with its status, PR link, and cost, and has a form for both the existing-repo and new-repo flows. A session that gave up (status `error`) shows a **rerun** link that retries it (see [Rerunning a failed session](#rerunning-a-failed-session)); otherwise the UI is view/create only — notifications go to your chat apps, below.
+Open `http://localhost:8080/` in a browser to view sessions and create new ones. The page lists every session with its status, PR link, total cost, and total agent runtime; sessions with completed runs can be expanded to inspect each interaction's cost and runtime. It has a form for both the existing-repo and new-repo flows. A session that gave up (status `error`) shows a **rerun** link that retries it (see [Rerunning a failed session](#rerunning-a-failed-session)); otherwise the UI is view/create only — notifications go to your chat apps, below.
 
 ## Notifications (chat apps)
 
@@ -105,7 +105,7 @@ curl -X POST localhost:8080/api/sessions \
 
 **Choosing the agent.** Pass `"agent"` (`"claude"`, `"codex"`, or `"grok"`) to pick the coding agent for the session; omit it to use `DEFAULT_AGENT`. An unknown agent is rejected. `GET /api/agents` returns the available agents and the default (the web UI uses it to populate the agent dropdown).
 
-**Cost tracking.** Claude reports run cost directly. Codex reports token usage in its JSONL stream, so codey estimates USD using standard OpenAI API token prices for known OpenAI models. Unknown or custom Codex models leave cost at `0`; set `CODEX_MODEL` when you want the estimate tied to a specific model. Grok does not currently report cost, so its runs leave cost at `0`.
+**Cost and time tracking.** Claude reports run cost directly. Codex reports token usage in its JSONL stream, so codey estimates USD using standard OpenAI API token prices for known OpenAI models. Unknown or custom Codex models leave cost at `0`; set `CODEX_MODEL` when you want the estimate tied to a specific model. Grok does not currently report cost, so its runs leave cost at `0`. codey also records elapsed wall time for every successful agent interaction and exposes both aggregate session totals and per-interaction cost/time entries.
 
 **Per-session webhook.** Pass `"webhook_url"` to also receive *that session's* notifications at your own endpoint, in addition to any globally configured chat apps:
 
@@ -142,7 +142,7 @@ With `new_repo: true`, codey creates the repository on GitHub (`private` default
 
 ```sh
 curl localhost:8080/api/sessions          # list all sessions
-curl localhost:8080/api/sessions/{id}     # one session (status, pr_url, cost, ...)
+curl localhost:8080/api/sessions/{id}     # one session (status, pr_url, total cost/time, interactions, ...)
 curl -X DELETE localhost:8080/api/sessions/{id}   # manually close a session
 ```
 
