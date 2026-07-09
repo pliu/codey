@@ -32,9 +32,9 @@ func TestMultiFansOut(t *testing.T) {
 	}
 }
 
-func TestOnlyNeedsReview(t *testing.T) {
+func TestOnlyNeedsAttention(t *testing.T) {
 	r := &recorder{}
-	n := OnlyNeedsReview(r)
+	n := OnlyNeedsAttention(r)
 	for _, ty := range []session.EventType{
 		session.EventPROpened, session.EventReplied, session.EventMerged, session.EventClosed, session.EventError,
 	} {
@@ -44,8 +44,8 @@ func TestOnlyNeedsReview(t *testing.T) {
 		t.Fatalf("delivered %d, want 3 (pr_opened + replied + error)", len(r.events))
 	}
 	for _, e := range r.events {
-		if !e.Type.NeedsReview() {
-			t.Fatalf("delivered a non-review event: %s", e.Type)
+		if !e.Type.NeedsAttention() {
+			t.Fatalf("delivered a non-attention event: %s", e.Type)
 		}
 	}
 }

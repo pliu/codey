@@ -21,7 +21,7 @@ Whenever a session reaches a point worth a look — a pull request opened, a rep
 
 - **Discord** — set `DISCORD_WEBHOOK_URL` to a channel's incoming webhook URL (Server Settings → Integrations → Webhooks → New Webhook → Copy Webhook URL). No tokens, windows, or approvals — codey just POSTs each notification to the URL.
 
-By default only "needs review" events (PR opened / replied) are delivered; set `NOTIFY_ALL_EVENTS=1` to also receive merged/closed/error. Adding another channel (Slack, Telegram, email, …) is a new `notify.Notifier` implementation registered in `cmd/codey/main.go`.
+By default only attention-needed events (PR opened / replied / error) are delivered; set `NOTIFY_ALL_EVENTS=1` to also receive merged/closed. Adding another channel (Slack, Telegram, email, …) is a new `notify.Notifier` implementation registered in `cmd/codey/main.go`.
 
 ## Rerunning a failed session
 
@@ -83,7 +83,7 @@ Configuration (env vars):
 | `MAX_CONCURRENCY` | `1` | Max sessions per agent running at once (`0` = unlimited) |
 | `LIMIT_COOLDOWN` | `1h` | How long to pause an agent after a usage limit when no reset time is reported |
 | `DISCORD_WEBHOOK_URL` | *(none)* | Discord channel incoming-webhook URL for notifications |
-| `NOTIFY_ALL_EVENTS` | *(unset)* | If set, deliver all events, not just "needs review" |
+| `NOTIFY_ALL_EVENTS` | *(unset)* | If set, deliver all events, not just attention-needed events |
 
 ## API
 
@@ -164,7 +164,7 @@ working -> watching <-> working -> merged | closed
 Sessions are persisted through a `store.Store` interface; the concrete implementation is SQLite (`DATA_DIR/sessions.db`, WAL mode, each session stored as a JSON document keyed by id). Swapping in another backend (Postgres, etc.) means implementing the interface in `internal/store`. On startup:
 
 - Sessions interrupted mid-**initial implementation** are restarted from a fresh clone.
-- Sessions interrupted mid-**work unit** go back to `watching`; cursors only advance on success, so the poller re-discovers and re-handles the same activity. If a crash lost the cursor update after a push, the committer-identity guard recognizes codey's own commits and just advances the cursor instead of re-reviewing them. Retryable push failures, such as network/provider outages, are rediscovered on later polls. Non-retryable push failures, such as authorization or repository-policy rejections, are surfaced on the PR and in chat, then the cursor advances so codey waits for new activity instead of retrying the same rejected push forever.
+- Sessions interrupted mid-**work unit** go back to `watching`; cursors only advance on success, so the poller re-discovers and re-handles the same activity. If a crash lost the cursor update after a push, the committer-identity guard recognizes codey's own commits and just advances the cursor instead of re-reviewing them. Retryable push failures, such as network/provider outages, are rediscovered on later polls. Recognized non-retryable push failures are surfaced on the PR and in chat, then the cursor advances so codey waits for new activity instead of retrying the same rejected push forever.
 - Agent conversation history is stored by each agent CLI itself (keyed by session id / workspace path), so resume works across restarts and across workspace re-clones.
 
 ## Resource limits & concurrency

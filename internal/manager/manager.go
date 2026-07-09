@@ -51,7 +51,7 @@ type Config struct {
 	IssueLabel           string        // watch issues with this label ("" disables)
 	MaxConcurrency       int           // max sessions per agent running at once; 0 = unlimited
 	LimitCooldown        time.Duration // pause length when an agent's limit reset time is unknown
-	NotifyAllEvents      bool          // deliver all events, not just "needs review"
+	NotifyAllEvents      bool          // deliver all events, not just attention-needed events
 }
 
 type Manager struct {
@@ -250,7 +250,7 @@ func (m *Manager) AgentNames() []string     { return m.agents.Names() }
 func (m *Manager) DefaultAgentName() string { return m.agents.Default() }
 
 // emit delivers an event to the global notifier and, if the session has its
-// own webhook, to that too. The same "needs review only" policy (unless
+// own webhook, to that too. The same "attention needed only" policy (unless
 // NotifyAllEvents) applies to both.
 func (m *Manager) emit(ctx context.Context, s session.Session, typ session.EventType, title, message string) {
 	e := session.Event{
@@ -264,7 +264,7 @@ func (m *Manager) emit(ctx context.Context, s session.Session, typ session.Event
 		CreatedAt: time.Now().UTC(),
 	}
 	m.notifier.Notify(ctx, e)
-	if s.WebhookURL != "" && (m.cfg.NotifyAllEvents || typ.NeedsReview()) {
+	if s.WebhookURL != "" && (m.cfg.NotifyAllEvents || typ.NeedsAttention()) {
 		notify.NewWebhook(s.WebhookURL).Notify(ctx, e)
 	}
 }
