@@ -24,6 +24,7 @@ type createSessionRequest struct {
 	Private    *bool  `json:"private,omitempty"`     // new repos default to private
 	WebhookURL string `json:"webhook_url,omitempty"` // per-session notifications
 	Agent      string `json:"agent,omitempty"`       // coding agent; empty = default
+	Reviewer   string `json:"reviewer,omitempty"`    // second agent that reviews codey's pushes; empty = none
 }
 
 // New builds the HTTP handler.
@@ -48,6 +49,7 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			Private:    private,
 			WebhookURL: req.WebhookURL,
 			Agent:      req.Agent,
+			Reviewer:   req.Reviewer,
 		})
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())

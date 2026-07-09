@@ -32,7 +32,15 @@ type Session struct {
 	// didn't pin one. Such a session may be switched to a different available
 	// agent if its agent is throttled before the first turn establishes a
 	// conversation; a pinned agent is never switched.
-	AgentAutoSelected bool          `json:"agent_auto_selected,omitempty"`
+	AgentAutoSelected bool `json:"agent_auto_selected,omitempty"`
+	// Reviewer optionally names a second agent that reviews codey's own pushes
+	// on this session's PR, posting its findings as a PR comment for the
+	// implementing agent to address. Empty means no cross-agent review.
+	Reviewer string `json:"reviewer,omitempty"`
+	// ReviewerSessionID is the reviewer's own agent conversation, resumed on
+	// each review so it keeps context across rounds — separate from
+	// AgentSessionID, the implementing agent's conversation.
+	ReviewerSessionID string        `json:"reviewer_session_id,omitempty"`
 	Owner             string        `json:"owner"`
 	Repo              string        `json:"repo"`
 	NewRepo           bool          `json:"new_repo,omitempty"`

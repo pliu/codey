@@ -5,7 +5,7 @@ A server that hosts coding-agent sessions, with a web UI and notifications. Give
 - **New comments** are fed back into the *same* agent session (full prior context); code changes are pushed and a reply is posted. A burst of inline review comments is batched into a single pass — codey waits for a brief lull before acting, rather than reopening once per line.
 - **New commits by someone else** are code-reviewed by the session, which posts feedback and suggestions (review only — it doesn't rewrite other people's code).
 
-The coding agent is pluggable: **Claude Code**, **OpenAI Codex**, and **Grok** are built in, selectable per session (default configurable via `DEFAULT_AGENT`). Adding another is one `agent.Agent` implementation in `internal/agent`.
+The coding agent is pluggable: **Claude Code**, **OpenAI Codex**, and **Grok** are built in, selectable per session (default configurable via `DEFAULT_AGENT`). A session can also name a second agent as a **reviewer**, which independently code-reviews every push codey makes and posts its findings on the PR for the implementing agent to address (see [Cross-agent review](#cross-agent-review)). Adding another agent is one `agent.Agent` implementation in `internal/agent`.
 
 codey also **watches your repositories for labeled issues**: label an issue `codey` and it starts an issue-driven session that either asks clarifying questions on the issue or opens a PR that auto-closes it (`Closes #N`). See [Issue watching](#issue-watching).
 
@@ -29,6 +29,14 @@ A session retries transient failures automatically and only lands in `error` aft
 
 - **Web UI** — click the **rerun** link on an `error` card.
 - **HTTP** — `curl -X POST localhost:8080/api/sessions/{id}/rerun`.
+
+## Cross-agent review
+
+A session's agent can't objectively review its own work, so a session can optionally name a **second agent as a reviewer** — pass `"reviewer"` when creating the session (or pick one in the web UI's dropdown), any registered agent other than the session's coding agent. Whenever codey pushes code — the initial PR, and any later push made in response to feedback — the reviewer clones the branch into its own workspace, reviews the diff (read-only; the first review covers the whole PR, later ones just the newly pushed commits), and posts its findings as a PR comment. The reviewer keeps its own agent conversation, resumed across reviews, so it remembers what it already flagged.
+
+The review comment is deliberately **not** stamped with codey's own-comment marker: the poller picks it up as ordinary feedback, so the implementing agent addresses it on the next poll like any human comment. To keep two agents from reviewing each other forever, review comments carry their own marker and a push made *solely* in response to the reviewer's feedback is not re-reviewed — each human interaction gets at most one automatic review round; the next human comment restarts the cycle.
+
+Reviews are best-effort: the implementing work has already succeeded and its cursors advanced, so a failed review (agent error, no free concurrency slot) is logged and skipped, never retried — the next push gets a fresh chance. A reviewer that hits a usage limit pauses that agent's gate like any other run. Reviewer runs appear in the session's interaction list (kind `review`) and count toward its cost/time totals. When the session's coding agent is left unspecified, the random pick excludes the reviewer, so the two are always different agents.
 
 ## Issue watching
 
@@ -103,7 +111,7 @@ curl -X POST localhost:8080/api/sessions \
 
 `repo_url` accepts `owner/repo`, an HTTPS URL, or an SSH URL. `base_branch` is optional (defaults to the repo's default branch). Returns `202` with the session record; implementation happens asynchronously.
 
-**Choosing the agent.** Pass `"agent"` (`"claude"`, `"codex"`, or `"grok"`) to pick the coding agent for the session; omit it to use `DEFAULT_AGENT`. An unknown agent is rejected. `GET /api/agents` returns the available agents and the default (the web UI uses it to populate the agent dropdown).
+**Choosing the agent.** Pass `"agent"` (`"claude"`, `"codex"`, or `"grok"`) to pick the coding agent for the session; omit it to use `DEFAULT_AGENT`. An unknown agent is rejected. Pass `"reviewer"` (another agent name, different from `"agent"`) to have a second agent review every push codey makes — see [Cross-agent review](#cross-agent-review). `GET /api/agents` returns the available agents and the default (the web UI uses it to populate the agent dropdowns).
 
 **Cost and time tracking.** Claude reports run cost directly. Codex reports token usage in its JSONL stream, so codey estimates USD using standard OpenAI API token prices for known OpenAI models. Unknown or custom Codex models leave cost at `0`; set `CODEX_MODEL` when you want the estimate tied to a specific model. Grok does not currently report cost, so its runs leave cost at `0`. codey also records elapsed wall time for every successful agent interaction and exposes both aggregate session totals and per-interaction cost/time entries.
 

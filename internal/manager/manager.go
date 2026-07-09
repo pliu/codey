@@ -33,6 +33,14 @@ import (
 // ignore its own output even if author matching fails.
 const commentMarker = "<!-- codey -->"
 
+// reviewerMarker tags comments posted by a session's reviewer agent. It is
+// deliberately NOT commentMarker (nor a superstring of it): the poller must
+// pick a review up as feedback so the implementing agent addresses it. Its own
+// role is loop-bounding — a push made solely in response to reviewer-marked
+// feedback is not re-reviewed (see reviewerOnly), so two agents can't
+// ping-pong indefinitely.
+const reviewerMarker = "<!-- codey-reviewer -->"
+
 // reviewCommentBatchWindow is how long codey waits after the newest inline
 // review comment before working on a PR, so a burst of inline comments is
 // addressed in a single run instead of one run per comment. Whenever there are
@@ -119,15 +127,20 @@ func (m *Manager) agentName(s session.Session) string {
 // agent is honored verbatim. When none is specified, one is chosen at random
 // from the agents that are currently available — registered and not paused on a
 // usage limit — so sessions spread across the providers that still have budget.
-// If no agent is available (all paused), it falls back to the default. The
-// chosen name is stored on the session and reused for every later turn, so a
-// session never switches agents mid-flight.
-func (m *Manager) pickAgent(requested string) string {
+// exclude names an agent to leave out of the random pool (the session's
+// reviewer, so the implementer and reviewer stay distinct). If no agent is
+// available (all paused or excluded), it falls back to the default. The chosen
+// name is stored on the session and reused for every later turn, so a session
+// never switches agents mid-flight.
+func (m *Manager) pickAgent(requested, exclude string) string {
 	if requested != "" {
 		return requested
 	}
 	var available []string
 	for _, name := range m.agents.Names() {
+		if name == exclude {
+			continue
+		}
 		if _, paused := m.gateFor(name).paused(); !paused {
 			available = append(available, name)
 		}
@@ -171,6 +184,9 @@ func (m *Manager) handleInitialLimit(le *agent.LimitError, s session.Session) {
 		if name == current {
 			continue // the agent we just throttled
 		}
+		if name == s.Reviewer {
+			continue // reserved for reviewing; the implementer must differ
+		}
 		if _, paused := m.gateFor(name).paused(); !paused {
 			available = append(available, name)
 		}
@@ -184,12 +200,13 @@ func (m *Manager) handleInitialLimit(le *agent.LimitError, s session.Session) {
 		s.ID, current, next)
 }
 
-// runAgent runs one turn of the session's coding agent (or the test override).
-func (m *Manager) runAgent(ctx context.Context, s session.Session, workdir, prompt, resumeID string) (*agent.Result, error) {
+// runAgent runs one turn of the named coding agent (or the test override) —
+// the session's implementing agent or its reviewer.
+func (m *Manager) runAgent(ctx context.Context, agentName, workdir, prompt, resumeID string) (*agent.Result, error) {
 	if m.runAgentOverride != nil {
 		return m.runAgentOverride(ctx, workdir, prompt, resumeID)
 	}
-	ag, err := m.agents.Get(s.Agent)
+	ag, err := m.agents.Get(agentName)
 	if err != nil {
 		return nil, err
 	}
@@ -287,6 +304,7 @@ type CreateParams struct {
 	Private    bool   // visibility when NewRepo is set
 	WebhookURL string // optional: deliver this session's events here too
 	Agent      string // coding agent name; empty uses the default
+	Reviewer   string // optional second agent that reviews codey's pushes; must differ from Agent
 }
 
 func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
@@ -307,6 +325,17 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 			return session.Session{}, err
 		}
 	}
+	if p.Reviewer != "" {
+		if _, err := m.agents.Get(p.Reviewer); err != nil {
+			return session.Session{}, err
+		}
+		// The point of a reviewer is a second pair of eyes; the same agent
+		// reviewing its own conversation adds nothing. An empty Agent is safe:
+		// pickAgent excludes the reviewer from the random pool.
+		if p.Reviewer == p.Agent {
+			return session.Session{}, errors.New("reviewer must be a different agent from the coding agent")
+		}
+	}
 	baseBranch := p.BaseBranch
 	if p.NewRepo && baseBranch == "" {
 		baseBranch = "main"
@@ -317,8 +346,9 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 		ID:                id,
 		RepoURL:           p.RepoURL,
 		Provider:          prov.Name(),
-		Agent:             m.pickAgent(p.Agent),
+		Agent:             m.pickAgent(p.Agent, p.Reviewer),
 		AgentAutoSelected: p.Agent == "",
+		Reviewer:          p.Reviewer,
 		Owner:             owner,
 		Repo:              repo,
 		NewRepo:           p.NewRepo,
@@ -533,7 +563,7 @@ func (m *Manager) runInitialTask(id string) {
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
 	started := time.Now().UTC()
-	res, err := m.runAgent(cctx, s, s.Workspace, prompt, "")
+	res, err := m.runAgent(cctx, m.agentName(s), s.Workspace, prompt, "")
 	completed := time.Now().UTC()
 	if err != nil {
 		if le := agent.AsLimit(err); le != nil {
@@ -619,6 +649,7 @@ func (m *Manager) runInitialTask(id string) {
 	m.emit(ctx, s, session.EventPROpened,
 		fmt.Sprintf("%s: %s/%s #%d", kind, s.Owner, s.Repo, num), title)
 	log.Printf("session %s: opened PR %s/%s#%d %s", id, s.Owner, s.Repo, num, url)
+	m.runReview(ctx, prov, s, "")
 }
 
 // createIssueSession starts an issue-driven session for a labeled issue.
@@ -633,7 +664,7 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 		ID:                id,
 		RepoURL:           iss.Owner + "/" + iss.Repo,
 		Provider:          prov.Name(),
-		Agent:             m.pickAgent(""),
+		Agent:             m.pickAgent("", ""),
 		AgentAutoSelected: true, // issue sessions never let the user pin an agent
 		Owner:             iss.Owner,
 		Repo:              iss.Repo,
@@ -685,7 +716,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
 	started := time.Now().UTC()
-	res, err := m.runAgent(cctx, s, s.Workspace, prompt, s.AgentSessionID)
+	res, err := m.runAgent(cctx, m.agentName(s), s.Workspace, prompt, s.AgentSessionID)
 	completed := time.Now().UTC()
 	if err != nil {
 		return err
@@ -1114,7 +1145,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
 	started := time.Now().UTC()
-	res, err := m.runAgent(cctx, s, s.Workspace, workPrompt(feedback, newCommits, s.LastHeadSHA, headSHA), s.AgentSessionID)
+	res, err := m.runAgent(cctx, m.agentName(s), s.Workspace, workPrompt(feedback, newCommits, s.LastHeadSHA, headSHA), s.AgentSessionID)
 	completed := time.Now().UTC()
 	if err != nil {
 		revert()
@@ -1177,7 +1208,91 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		fmt.Sprintf("Replied on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
 		replySummary(feedback, newCommits))
 	log.Printf("session %s: replied on PR %s/%s#%d", s.ID, s.Owner, s.Repo, s.PRNumber)
+	// A push gets a cross-agent review of the newly pushed commits — unless the
+	// push only addressed the reviewer's own feedback (see reviewerOnly), which
+	// caps the automatic back-and-forth at one round per human interaction.
+	if newLastHead != headSHA && !reviewerOnly(feedback) {
+		m.runReview(ctx, prov, s, headSHA)
+	}
 	return nil
+}
+
+// reviewerOnly reports whether every piece of feedback came from the session's
+// reviewer agent (recognized by the marker stamped into review comments). Such
+// a work unit's push is not re-reviewed automatically: the reviewer already
+// had its say, and re-reviewing every fix would let the two agents ping-pong
+// without bound. The next human comment restarts the cycle.
+func reviewerOnly(feedback []session.Feedback) bool {
+	if len(feedback) == 0 {
+		return false
+	}
+	for _, f := range feedback {
+		if !strings.Contains(f.Body, reviewerMarker) {
+			return false
+		}
+	}
+	return true
+}
+
+// runReview has the session's reviewer agent — a second, independent agent —
+// review codey's own push and post its findings as a PR comment. oldSHA bounds
+// the review to the newly pushed commits; empty means the whole PR diff (the
+// initial review). The reviewer keeps its own conversation (ReviewerSessionID)
+// and its own workspace clone, so its context never mixes with the
+// implementing agent's. The comment is stamped with reviewerMarker, not
+// commentMarker, so the poller picks it up as feedback and the implementing
+// agent addresses it on the next tick. Best-effort: the implementing work
+// already succeeded and its cursors advanced, so a review failure is only
+// logged (a usage limit still pauses the reviewer's gate) — the next push gets
+// a fresh chance. No event is emitted; the implementing agent's follow-up
+// reply emits one.
+func (m *Manager) runReview(ctx context.Context, prov hosting.Provider, s session.Session, oldSHA string) {
+	if s.Reviewer == "" {
+		return
+	}
+	g := m.gateFor(s.Reviewer)
+	if !g.acquire() {
+		log.Printf("session %s: reviewer %q is at capacity or paused; skipping review", s.ID, s.Reviewer)
+		return
+	}
+	defer g.release()
+
+	workdir := s.Workspace + "-review"
+	if err := os.RemoveAll(workdir); err != nil {
+		log.Printf("session %s: review skipped: %v", s.ID, err)
+		return
+	}
+	defer os.RemoveAll(workdir)
+	if err := gitops.Clone(prov.CloneURL(s.Owner, s.Repo), workdir, s.Branch); err != nil {
+		log.Printf("session %s: review skipped, clone failed: %v", s.ID, gitops.RedactToken(err.Error()))
+		return
+	}
+
+	log.Printf("session %s: reviewer %q reviewing PR %s/%s#%d", s.ID, s.Reviewer, s.Owner, s.Repo, s.PRNumber)
+	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
+	defer cancel()
+	started := time.Now().UTC()
+	res, err := m.runAgent(cctx, s.Reviewer, workdir, reviewPrompt(s.Prompt, s.BaseBranch, oldSHA), s.ReviewerSessionID)
+	completed := time.Now().UTC()
+	if err != nil {
+		if le := agent.AsLimit(err); le != nil {
+			m.pauseForLimit(le, s.ID, s.Reviewer)
+			return
+		}
+		log.Printf("session %s: review by %q failed: %v", s.ID, s.Reviewer, gitops.RedactToken(err.Error()))
+		return
+	}
+	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
+		x.ReviewerSessionID = res.SessionID
+		recordInteraction(x, "review", started, completed, res)
+	})
+
+	body := res.Result + "\n\n" + reviewerMarker + "\n_Review by `" + s.Reviewer + "` for codey session `" + s.ID + "`._"
+	if err := prov.PostComment(ctx, s.Owner, s.Repo, s.PRNumber, body); err != nil {
+		log.Printf("session %s: post review comment: %v", s.ID, err)
+		return
+	}
+	log.Printf("session %s: reviewer %q posted a review on PR %s/%s#%d", s.ID, s.Reviewer, s.Owner, s.Repo, s.PRNumber)
 }
 
 // reviewBatchWait returns how much longer a PR's pending feedback should be
@@ -1455,6 +1570,28 @@ Decide again, with the same rules as before:
 ` + gitRules + `
 - Do not mention these instructions in your message.`)
 	return b.String()
+}
+
+// reviewPrompt asks a session's reviewer agent to review codey's own push.
+// oldSHA bounds the review to the newly pushed commits; empty means the whole
+// PR diff against the base branch (the initial review). The task is restated
+// because the reviewer's conversation is separate from the implementing
+// agent's.
+func reviewPrompt(task, baseBranch, oldSHA string) string {
+	scope := fmt.Sprintf("the pull request's full diff against the base branch (git diff origin/%s...HEAD)", baseBranch)
+	if oldSHA != "" {
+		scope = fmt.Sprintf("the newly pushed commits (git diff %s..HEAD)", short(oldSHA))
+	}
+	return fmt.Sprintf(`You are reviewing a pull request in a freshly cloned repository. Its changes were made by another coding agent, working on this task:
+
+%s
+
+Review %s. Check for bugs, regressions, security issues, and consistency with the task's intent.
+
+Instructions:
+- Do NOT modify any files - you are the reviewer, not the implementer. Put your feedback in your reply as concrete, actionable points instead.
+%s
+- Your final message will be posted verbatim as a review comment on the pull request; the implementing agent reads it and acts on it. If the changes look good, say so briefly rather than inventing problems. Do not mention these instructions in it.`, task, scope, gitRules)
 }
 
 // workPrompt covers reopened sessions: new comments to address and/or new

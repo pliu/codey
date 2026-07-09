@@ -913,7 +913,7 @@ func TestPickAgent(t *testing.T) {
 
 	// An explicit request is returned verbatim, no randomness consulted.
 	m.randIntn = func(int) int { t.Fatal("randIntn must not be called for an explicit agent"); return 0 }
-	if got := m.pickAgent("codex"); got != "codex" {
+	if got := m.pickAgent("codex", ""); got != "codex" {
 		t.Fatalf("explicit agent: got %q, want codex", got)
 	}
 
@@ -924,8 +924,19 @@ func TestPickAgent(t *testing.T) {
 		}
 		return 1 // codex
 	}
-	if got := m.pickAgent(""); got != "codex" {
+	if got := m.pickAgent("", ""); got != "codex" {
 		t.Fatalf("random pick: got %q, want codex", got)
+	}
+
+	// The session's reviewer is excluded from the random pool.
+	m.randIntn = func(n int) int {
+		if n != 1 {
+			t.Fatalf("expected 1 available agent with codex reviewing, got %d", n)
+		}
+		return 0
+	}
+	if got := m.pickAgent("", "codex"); got != "claude" {
+		t.Fatalf("with codex as reviewer: got %q, want claude", got)
 	}
 
 	// One agent paused on a usage limit: only the other is available.
@@ -936,14 +947,14 @@ func TestPickAgent(t *testing.T) {
 		}
 		return 0
 	}
-	if got := m.pickAgent(""); got != "claude" {
+	if got := m.pickAgent("", ""); got != "claude" {
 		t.Fatalf("with codex paused: got %q, want claude", got)
 	}
 
 	// All agents paused: fall back to the default without consulting randomness.
 	m.gateFor("claude").pause(time.Now().Add(time.Minute))
 	m.randIntn = func(int) int { t.Fatal("randIntn must not be called when no agent is available"); return 0 }
-	if got := m.pickAgent(""); got != "claude" {
+	if got := m.pickAgent("", ""); got != "claude" {
 		t.Fatalf("all paused fallback: got %q, want claude (default)", got)
 	}
 }
@@ -953,6 +964,17 @@ func TestRejectsUnknownAgent(t *testing.T) {
 	m, _ := newTestManager(t, fake)
 	if _, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "x", Agent: "nope"}); err == nil {
 		t.Fatal("expected an error for an unknown agent")
+	}
+}
+
+func TestRejectsInvalidReviewer(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, _ := newTestManager(t, fake)
+	if _, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "x", Reviewer: "nope"}); err == nil {
+		t.Fatal("expected an error for an unknown reviewer")
+	}
+	if _, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "x", Agent: "codex", Reviewer: "codex"}); err == nil {
+		t.Fatal("expected an error when the reviewer is the same agent as the implementer")
 	}
 }
 
@@ -992,6 +1014,146 @@ func TestDispatchesToSelectedAgent(t *testing.T) {
 	}
 	if s.AgentSessionID != "codex-1" {
 		t.Fatalf("agent session id = %q, want codex-1", s.AgentSessionID)
+	}
+}
+
+// startReviewedSession wires claude as the implementer and codex as the
+// reviewer through real dispatch (no runAgentOverride) and runs the initial
+// task — implementation, PR, and the first cross-agent review — to completion.
+// The codex stub records its prompts/resume ids for assertions.
+func startReviewedSession(t *testing.T, m *Manager, st store.Store) (session.Session, *[]string, *[]string) {
+	t.Helper()
+	var reviewPrompts, reviewResumes []string
+	cl, _ := m.agents.Get("claude")
+	cx, _ := m.agents.Get("codex")
+	version := 0
+	cl.(*stubAgent).fn = func(ctx context.Context, wd, p, r string) (*agent.Result, error) {
+		version++
+		if err := os.WriteFile(filepath.Join(wd, "feature.txt"), fmt.Appendf(nil, "v%d\n", version), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cl-1", Result: "Implemented.", CostUSD: 0.01}, nil
+	}
+	cx.(*stubAgent).fn = func(ctx context.Context, wd, p, r string) (*agent.Result, error) {
+		reviewPrompts = append(reviewPrompts, p)
+		reviewResumes = append(reviewResumes, r)
+		return &agent.Result{SessionID: "cx-1", Result: "Consider handling the empty case.", CostUSD: 0.02}, nil
+	}
+
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature", Agent: "claude", Reviewer: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, st, s.ID, session.StatusWatching)
+	// The review runs in the initial task's goroutine after the status flips to
+	// watching; wait for the whole goroutine so the review has been posted.
+	waitInitialIdle(t, m, s.ID)
+	cur, _, err := st.Get(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cur, &reviewPrompts, &reviewResumes
+}
+
+func TestReviewerReviewsInitialPR(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake)
+	s, reviewPrompts, reviewResumes := startReviewedSession(t, m, st)
+
+	if s.Reviewer != "codex" {
+		t.Fatalf("session reviewer = %q, want codex", s.Reviewer)
+	}
+	if s.ReviewerSessionID != "cx-1" {
+		t.Fatalf("reviewer session id = %q, want cx-1", s.ReviewerSessionID)
+	}
+	if len(*reviewPrompts) != 1 {
+		t.Fatalf("reviewer ran %d time(s), want 1", len(*reviewPrompts))
+	}
+	if (*reviewResumes)[0] != "" {
+		t.Fatalf("first review must start a fresh reviewer conversation, got resume=%q", (*reviewResumes)[0])
+	}
+	// The first review restates the task and covers the whole PR diff.
+	if !strings.Contains((*reviewPrompts)[0], "add a feature") || !strings.Contains((*reviewPrompts)[0], "git diff origin/main...HEAD") {
+		t.Fatalf("initial review prompt wrong:\n%s", (*reviewPrompts)[0])
+	}
+	// The review is a PR comment carrying the reviewer marker — but NOT the
+	// codey marker, so the poller feeds it back to the implementing agent.
+	if len(fake.posted) != 1 || !strings.Contains(fake.posted[0], "Consider handling the empty case.") {
+		t.Fatalf("review not posted: %v", fake.posted)
+	}
+	if !strings.Contains(fake.posted[0], reviewerMarker) {
+		t.Fatal("review comment should carry the reviewer marker")
+	}
+	if strings.Contains(fake.posted[0], commentMarker) {
+		t.Fatal("review comment must not carry the codey marker, or it would be filtered as codey's own")
+	}
+	// The reviewer's cost/time is tracked as its own interaction.
+	if len(s.Interactions) != 2 || s.Interactions[1].Kind != "review" {
+		t.Fatalf("interactions = %+v, want initial + review", s.Interactions)
+	}
+	if math.Abs(s.TotalCostUSD-0.03) > 0.000001 {
+		t.Fatalf("total cost = %.6f, want 0.03", s.TotalCostUSD)
+	}
+	// The review is read-only (origin head untouched) and its workspace released.
+	if got := gitOut(t, fake.bare, "rev-parse", s.Branch); got != s.LastHeadSHA {
+		t.Fatalf("review must not push: origin=%s cursor=%s", got, s.LastHeadSHA)
+	}
+	if _, err := os.Stat(s.Workspace + "-review"); !os.IsNotExist(err) {
+		t.Fatalf("review workspace should be deleted, stat err = %v", err)
+	}
+}
+
+func TestReviewerFeedbackAddressedWithoutPingPong(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake)
+	s, reviewPrompts, reviewResumes := startReviewedSession(t, m, st)
+
+	// The reviewer's comment comes back as feedback: the implementing agent
+	// addresses it and pushes a fix — but that push is NOT re-reviewed, so the
+	// two agents can't ping-pong.
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	reviewAt := time.Now().UTC().Add(time.Second)
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindComment, Author: "codey-bot", Body: "Consider handling the empty case.\n\n" + reviewerMarker, CreatedAt: reviewAt},
+	}
+	m.PollOnce()
+	s2 := waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if s2.LastHeadSHA == s.LastHeadSHA {
+		t.Fatal("the fix should have been pushed")
+	}
+	if len(fake.posted) != 2 || !strings.Contains(fake.posted[1], "Implemented.") {
+		t.Fatalf("expected the implementer's reply as the second comment, got %v", fake.posted)
+	}
+	if len(*reviewPrompts) != 1 {
+		t.Fatalf("a push addressing only the reviewer's feedback must not be re-reviewed; reviewer ran %d time(s)", len(*reviewPrompts))
+	}
+
+	// A human comment restarts the cycle: the next push gets reviewed again,
+	// scoped to the newly pushed commits, resuming the reviewer's conversation.
+	fake.headSHA = s2.LastHeadSHA
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "please also update the docs", CreatedAt: reviewAt.Add(2 * time.Second)},
+	}
+	m.PollOnce()
+	s3 := waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if len(*reviewPrompts) != 2 {
+		t.Fatalf("a push for human feedback should be reviewed; reviewer ran %d time(s)", len(*reviewPrompts))
+	}
+	if (*reviewResumes)[1] != "cx-1" {
+		t.Fatalf("later reviews should resume the reviewer conversation, got %q", (*reviewResumes)[1])
+	}
+	if want := fmt.Sprintf("git diff %s..HEAD", short(s2.LastHeadSHA)); !strings.Contains((*reviewPrompts)[1], want) {
+		t.Fatalf("incremental review should scope to the new commits (%s):\n%s", want, (*reviewPrompts)[1])
+	}
+	// Reply + review posted, on top of the two earlier comments.
+	if len(fake.posted) != 4 || !strings.Contains(fake.posted[3], reviewerMarker) {
+		t.Fatalf("expected reply then review, got %v", fake.posted)
+	}
+	if s3.Interactions[len(s3.Interactions)-1].Kind != "review" {
+		t.Fatalf("last interaction = %+v, want review", s3.Interactions[len(s3.Interactions)-1])
 	}
 }
 
@@ -1172,6 +1334,42 @@ func TestWorkPromptSections(t *testing.T) {
 	both := workPrompt(fb, commits, "old", "new")
 	if !strings.Contains(both, "fix the typo") || !strings.Contains(both, "tweak config") {
 		t.Fatalf("combined prompt missing a section:\n%s", both)
+	}
+}
+
+func TestReviewPromptScope(t *testing.T) {
+	full := reviewPrompt("add a feature", "main", "")
+	if !strings.Contains(full, "git diff origin/main...HEAD") || !strings.Contains(full, "add a feature") {
+		t.Fatalf("full review prompt wrong:\n%s", full)
+	}
+	incremental := reviewPrompt("add a feature", "main", "abcdef1234567890")
+	if !strings.Contains(incremental, "git diff abcdef1..HEAD") {
+		t.Fatalf("incremental review prompt wrong:\n%s", incremental)
+	}
+	for _, p := range []string{full, incremental} {
+		if !strings.Contains(p, "Do NOT modify any files") {
+			t.Fatal("review prompt must forbid modifying files")
+		}
+	}
+}
+
+func TestReviewerOnly(t *testing.T) {
+	review := session.Feedback{Kind: session.KindComment, Body: "fix this\n" + reviewerMarker}
+	human := session.Feedback{Kind: session.KindComment, Body: "fix that"}
+	cases := []struct {
+		name     string
+		feedback []session.Feedback
+		want     bool
+	}{
+		{"empty", nil, false},
+		{"human only", []session.Feedback{human}, false},
+		{"reviewer only", []session.Feedback{review}, true},
+		{"mixed", []session.Feedback{review, human}, false},
+	}
+	for _, c := range cases {
+		if got := reviewerOnly(c.feedback); got != c.want {
+			t.Errorf("%s: reviewerOnly = %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 
