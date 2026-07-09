@@ -1168,6 +1168,8 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		x.Status = session.StatusWatching
 		x.LastCheckedAt = newLastChecked
 		x.LastHeadSHA = newLastHead
+		x.ConsecutiveErrors = 0
+		x.Error = ""
 	})
 	if err != nil {
 		revert()
@@ -1200,7 +1202,7 @@ func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.
 		x.LastCheckedAt = newLastChecked
 		x.LastHeadSHA = headSHA
 		x.ConsecutiveErrors = 0
-		x.Error = ""
+		x.Error = msg
 	})
 	if err != nil {
 		return err
