@@ -70,8 +70,8 @@ func main() {
 }
 
 // buildNotifier assembles the chat-app notifiers from the environment. By
-// default only "needs review" events (PR opened / replied) are delivered; set
-// NOTIFY_ALL_EVENTS to also receive merged/closed/error.
+// default only attention-needed events (PR opened / replied / error) are
+// delivered; set NOTIFY_ALL_EVENTS to also receive merged/closed.
 func buildNotifier() notify.Notifier {
 	var chans []notify.Notifier
 

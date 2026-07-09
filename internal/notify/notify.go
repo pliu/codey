@@ -36,9 +36,9 @@ func (m *Multi) Notify(ctx context.Context, e session.Event) {
 	}
 }
 
-// OnlyNeedsReview wraps a notifier so it only forwards events that mean the PR
-// is waiting on the user (PR opened / replied) — the rest (merged/closed/
-// error) are dropped.
+// OnlyNeedsReview wraps a notifier so it only forwards events that mean codey
+// is waiting on the user (PR opened / replied / error) — the rest
+// (merged/closed) are dropped.
 func OnlyNeedsReview(n Notifier) Notifier {
 	return needsReviewFilter{inner: n}
 }

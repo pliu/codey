@@ -17,7 +17,7 @@ Open `http://localhost:8080/` in a browser to view sessions and create new ones.
 
 ## Notifications (chat apps)
 
-Whenever a session reaches a point worth a look — a pull request opened, or a reply/review posted on an existing PR — codey sends a notification to your configured chat apps. Delivery is fire-and-forget (failures are logged, not retried or stored). Notification channels implement the `notify.Notifier` interface; one is built in:
+Whenever a session reaches a point worth a look — a pull request opened, a reply/review posted on an existing PR, or an error that needs user attention — codey sends a notification to your configured chat apps. Delivery is fire-and-forget (failures are logged, not retried or stored). Notification channels implement the `notify.Notifier` interface; one is built in:
 
 - **Discord** — set `DISCORD_WEBHOOK_URL` to a channel's incoming webhook URL (Server Settings → Integrations → Webhooks → New Webhook → Copy Webhook URL). No tokens, windows, or approvals — codey just POSTs each notification to the URL.
 
@@ -164,7 +164,7 @@ working -> watching <-> working -> merged | closed
 Sessions are persisted through a `store.Store` interface; the concrete implementation is SQLite (`DATA_DIR/sessions.db`, WAL mode, each session stored as a JSON document keyed by id). Swapping in another backend (Postgres, etc.) means implementing the interface in `internal/store`. On startup:
 
 - Sessions interrupted mid-**initial implementation** are restarted from a fresh clone.
-- Sessions interrupted mid-**work unit** go back to `watching`; cursors only advance on success, so the poller re-discovers and re-handles the same activity. If a crash lost the cursor update after a push, the committer-identity guard recognizes codey's own commits and just advances the cursor instead of re-reviewing them.
+- Sessions interrupted mid-**work unit** go back to `watching`; cursors only advance on success, so the poller re-discovers and re-handles the same activity. If a crash lost the cursor update after a push, the committer-identity guard recognizes codey's own commits and just advances the cursor instead of re-reviewing them. Non-retryable GitHub workflow-scope push rejections are surfaced on the PR and in chat, then the cursor advances so codey waits for new activity instead of retrying the same rejected push forever.
 - Agent conversation history is stored by each agent CLI itself (keyed by session id / workspace path), so resume works across restarts and across workspace re-clones.
 
 ## Resource limits & concurrency
