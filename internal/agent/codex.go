@@ -40,6 +40,8 @@ type codexItem struct {
 	Text string `json:"text"`
 }
 
+// codexUsage holds token counts from a usage event. Codex reports these as
+// cumulative totals for the run, not per-event increments.
 type codexUsage struct {
 	InputTokens           int64 `json:"input_tokens"`
 	CachedInputTokens     int64 `json:"cached_input_tokens"`
@@ -129,11 +131,15 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID string) (*Resu
 
 // parseCodexOutput scans the JSONL stream for the thread id, the last agent
 // message, token usage, and any error. Lines that don't parse as JSON are skipped.
+// Codex reports usage as cumulative totals for the run, so each event is priced
+// on its increment over the previous one (at the model in effect at that point);
+// the increments sum to the run's true total.
 func parseCodexOutput(out []byte, configuredModel string) (sessionID, message string, costUSD float64, errMsg string) {
 	model := configuredModel
 	if model == "" {
 		model = codexDefaultModel
 	}
+	var prevUsage codexUsage
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024) // allow long lines
 	for sc.Scan() {
@@ -149,7 +155,8 @@ func parseCodexOutput(out []byte, configuredModel string) (sessionID, message st
 			model = e.Model
 		}
 		if e.Usage != nil {
-			costUSD += codexUsageCostUSD(*e.Usage, model)
+			costUSD += codexUsageCostUSD(codexUsageDelta(*e.Usage, prevUsage), model)
+			prevUsage = *e.Usage
 		}
 		switch {
 		case e.ThreadID != "":
@@ -169,6 +176,17 @@ func parseCodexOutput(out []byte, configuredModel string) (sessionID, message st
 		}
 	}
 	return sessionID, message, costUSD, errMsg
+}
+
+// codexUsageDelta returns the increment between two cumulative usage
+// snapshots. Components are clamped at zero in case a counter ever resets.
+func codexUsageDelta(cur, prev codexUsage) codexUsage {
+	return codexUsage{
+		InputTokens:           maxInt64(0, cur.InputTokens-prev.InputTokens),
+		CachedInputTokens:     maxInt64(0, cur.CachedInputTokens-prev.CachedInputTokens),
+		OutputTokens:          maxInt64(0, cur.OutputTokens-prev.OutputTokens),
+		ReasoningOutputTokens: maxInt64(0, cur.ReasoningOutputTokens-prev.ReasoningOutputTokens),
+	}
 }
 
 func codexUsageCostUSD(u codexUsage, model string) float64 {
