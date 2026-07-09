@@ -178,6 +178,17 @@ func seedOrigin(t *testing.T, dir string) string {
 	return bare
 }
 
+func rejectPushesWithWorkflowScopeError(t *testing.T, bare string) {
+	t.Helper()
+	hook := filepath.Join(bare, "hooks", "pre-receive")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' 'refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope' >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(hook, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // recordingNotifier captures emitted events for assertions.
 type recordingNotifier struct {
 	mu     sync.Mutex
@@ -455,6 +466,56 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 	m.PollOnce()
 	if called {
 		t.Fatal("already-handled feedback must not trigger another work unit")
+	}
+}
+
+func TestWorkflowScopePushErrorCommentsAndAdvancesCursor(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, rec := newTestManagerN(t, fake)
+	s := startSession(t, m, st)
+	rejectPushesWithWorkflowScopeError(t, fake.bare)
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	commentAt := time.Now().UTC().Add(time.Second)
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "please add CI", CreatedAt: commentAt},
+	}
+	var calls atomic.Int32
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		calls.Add(1)
+		path := filepath.Join(workdir, ".github", "workflows")
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(path, "ci.yml"), []byte("name: CI\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-1", Result: "Added CI."}, nil
+	}
+
+	m.PollOnce()
+	cur := waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if len(fake.posted) != 1 {
+		t.Fatalf("expected one PR comment with the push error, got %d", len(fake.posted))
+	}
+	if !strings.Contains(fake.posted[0], "without `workflow` scope") || !strings.Contains(fake.posted[0], commentMarker) {
+		t.Fatalf("push error comment missing details or marker:\n%s", fake.posted[0])
+	}
+	if !cur.LastCheckedAt.After(commentAt) {
+		t.Fatal("comment cursor should advance past the handled feedback")
+	}
+	if cur.LastHeadSHA != s.LastHeadSHA {
+		t.Fatalf("head cursor = %s, want original head %s", cur.LastHeadSHA, s.LastHeadSHA)
+	}
+	if !slices.Contains(rec.types(), session.EventError) {
+		t.Fatalf("expected an error notification event, got %v", rec.types())
+	}
+
+	m.PollOnce()
+	if calls.Load() != 1 {
+		t.Fatalf("same feedback should not be retried after workflow-scope push rejection, agent ran %d times", calls.Load())
 	}
 }
 

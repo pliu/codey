@@ -40,8 +40,8 @@ func TestOnlyNeedsReview(t *testing.T) {
 	} {
 		n.Notify(context.Background(), session.Event{Type: ty})
 	}
-	if len(r.events) != 2 {
-		t.Fatalf("delivered %d, want 2 (pr_opened + replied)", len(r.events))
+	if len(r.events) != 3 {
+		t.Fatalf("delivered %d, want 3 (pr_opened + replied + error)", len(r.events))
 	}
 	for _, e := range r.events {
 		if !e.Type.NeedsReview() {

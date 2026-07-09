@@ -87,10 +87,10 @@ const (
 	EventError EventType = "error"
 )
 
-// NeedsReview reports whether an event of this type means the PR is waiting on
-// the user (a fresh PR or a new codey reply).
+// NeedsReview reports whether an event of this type means codey is waiting on
+// the user (a fresh PR, a new reply, or an error that needs attention).
 func (t EventType) NeedsReview() bool {
-	return t == EventPROpened || t == EventReplied
+	return t == EventPROpened || t == EventReplied || t == EventError
 }
 
 // Event is a notification about something that happened to a session. The

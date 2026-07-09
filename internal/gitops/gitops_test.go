@@ -1,6 +1,7 @@
 package gitops
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -33,6 +34,17 @@ func TestRedactToken(t *testing.T) {
 		if got := RedactToken(c.in); got != c.want {
 			t.Errorf("RedactToken(%q) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+func TestIsWorkflowScopePushError(t *testing.T) {
+	err := errors.New("git push -u origin codey/abc: exit status 1: To https://github.com/o/r.git\n" +
+		" ! [remote rejected] codey/abc -> codey/abc (refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope)")
+	if !IsWorkflowScopePushError(err) {
+		t.Fatal("expected workflow-scope push rejection to match")
+	}
+	if IsWorkflowScopePushError(errors.New("git push -u origin codey/abc: exit status 1: fatal: Authentication failed")) {
+		t.Fatal("generic push failure must not match")
 	}
 }
 

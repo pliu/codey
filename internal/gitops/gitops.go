@@ -25,6 +25,21 @@ func RedactToken(s string) string {
 	return tokenRe.ReplaceAllString(s, "${1}***@")
 }
 
+// IsWorkflowScopePushError reports whether git push was rejected by GitHub
+// because the token cannot create or update files under .github/workflows.
+// This is not transient: retrying the same work unit just repeats the same
+// rejection until the token's workflow scope or the proposed change changes.
+func IsWorkflowScopePushError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "remote rejected") &&
+		strings.Contains(msg, "personal access token") &&
+		strings.Contains(msg, "workflow") &&
+		strings.Contains(msg, ".github/workflows")
+}
+
 func run(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	if dir != "" {
