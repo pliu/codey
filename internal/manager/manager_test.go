@@ -514,6 +514,9 @@ func TestNonRetryablePushErrorCommentsAndAdvancesCursor(t *testing.T) {
 	if cur.LastHeadSHA != s.LastHeadSHA {
 		t.Fatalf("head cursor = %s, want original head %s", cur.LastHeadSHA, s.LastHeadSHA)
 	}
+	if !strings.Contains(cur.Error, "refusing to allow") {
+		t.Fatalf("session error should retain the push failure, got %q", cur.Error)
+	}
 	if !slices.Contains(rec.types(), session.EventError) {
 		t.Fatalf("expected an error notification event, got %v", rec.types())
 	}
@@ -553,6 +556,9 @@ func TestRetryablePushErrorLeavesCursorForRetry(t *testing.T) {
 	}
 	if !cur.LastCheckedAt.Equal(s.LastCheckedAt) {
 		t.Fatalf("comment cursor advanced on retryable push error: got %s want %s", cur.LastCheckedAt, s.LastCheckedAt)
+	}
+	if cur.Error != "" {
+		t.Fatalf("retryable push error should not be stored on the session, got %q", cur.Error)
 	}
 	if slices.Contains(rec.types(), session.EventError) {
 		t.Fatalf("retryable push error should not emit error event, got %v", rec.types())
