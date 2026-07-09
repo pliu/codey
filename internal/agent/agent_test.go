@@ -130,6 +130,43 @@ func TestCodexNonZeroExit(t *testing.T) {
 	}
 }
 
+func TestCodexCumulativeUsagePricedIncrementally(t *testing.T) {
+	// Codex reports usage as cumulative totals, so two snapshots must cost the
+	// same as the final one priced once, not the sum of both.
+	_, _, cost, errMsg := parseCodexOutput([]byte(`
+{"type":"thread.started","thread_id":"th-1"}
+{"type":"turn.started","model":"gpt-5.4-mini"}
+{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50}}
+{"type":"turn.completed","usage":{"input_tokens":3000,"cached_input_tokens":1400,"output_tokens":600,"reasoning_output_tokens":150}}
+`), "")
+	if errMsg != "" {
+		t.Fatalf("unexpected error: %s", errMsg)
+	}
+	// Final cumulative totals at gpt-5.4-mini prices:
+	// (1600 uncached * 0.75 + 1400 cached * 0.075 + 600 output * 4.5) / 1M.
+	if !closeEnough(cost, 0.004005) {
+		t.Fatalf("cost = %.8f, want %.8f", cost, 0.004005)
+	}
+}
+
+func TestCodexCumulativeUsagePricesEachIncrementAtCurrentModel(t *testing.T) {
+	_, _, cost, errMsg := parseCodexOutput([]byte(`
+{"type":"thread.started","thread_id":"th-1"}
+{"type":"turn.started","model":"gpt-5.4-mini"}
+{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50}}
+{"type":"turn.started","model":"o4-mini"}
+{"type":"turn.completed","usage":{"input_tokens":3000,"cached_input_tokens":900,"output_tokens":300,"reasoning_output_tokens":150}}
+`), "")
+	if errMsg != "" {
+		t.Fatalf("unexpected error: %s", errMsg)
+	}
+	// First snapshot at gpt-5.4-mini: (600*0.75 + 400*0.075 + 200*4.5) / 1M = 0.00138.
+	// Increment at o4-mini: (1500*1.1 + 500*0.275 + 100*4.4) / 1M = 0.0022275.
+	if !closeEnough(cost, 0.0036075) {
+		t.Fatalf("cost = %.8f, want %.8f", cost, 0.0036075)
+	}
+}
+
 func TestCodexUnknownModelLeavesCostZero(t *testing.T) {
 	_, _, cost, errMsg := parseCodexOutput([]byte(`
 {"type":"thread.started","thread_id":"th-1"}
