@@ -196,6 +196,26 @@ func (m *Manager) runAgent(ctx context.Context, s session.Session, workdir, prom
 	return ag.Run(ctx, workdir, prompt, resumeID)
 }
 
+func recordInteraction(s *session.Session, kind string, started, completed time.Time, res *agent.Result) {
+	if completed.Before(started) {
+		completed = started
+	}
+	duration := completed.Sub(started).Seconds()
+	cost := 0.0
+	if res != nil {
+		cost = res.CostUSD
+	}
+	s.TotalCostUSD += cost
+	s.TotalTimeSeconds += duration
+	s.Interactions = append(s.Interactions, session.Interaction{
+		Kind:            kind,
+		CostUSD:         cost,
+		DurationSeconds: duration,
+		StartedAt:       started,
+		CompletedAt:     completed,
+	})
+}
+
 func isTerminal(st session.Status) bool {
 	return st == session.StatusMerged || st == session.StatusClosed
 }
@@ -512,7 +532,9 @@ func (m *Manager) runInitialTask(id string) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
+	started := time.Now().UTC()
 	res, err := m.runAgent(cctx, s, s.Workspace, prompt, "")
+	completed := time.Now().UTC()
 	if err != nil {
 		if le := agent.AsLimit(err); le != nil {
 			// Leave the session pending (working, no PR); the poll loop retries
@@ -526,7 +548,7 @@ func (m *Manager) runInitialTask(id string) {
 	}
 	_, _ = m.updateUnlessTerminal(id, func(x *session.Session) {
 		x.AgentSessionID = res.SessionID
-		x.TotalCostUSD += res.CostUSD
+		recordInteraction(x, "initial", started, completed, res)
 	})
 
 	title := titleFromPrompt(s.Prompt)
@@ -662,13 +684,15 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
+	started := time.Now().UTC()
 	res, err := m.runAgent(cctx, s, s.Workspace, prompt, s.AgentSessionID)
+	completed := time.Now().UTC()
 	if err != nil {
 		return err
 	}
 	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 		x.AgentSessionID = res.SessionID
-		x.TotalCostUSD += res.CostUSD
+		recordInteraction(x, "issue", started, completed, res)
 	})
 
 	changed, err := gitops.HasChanges(s.Workspace)
@@ -1089,14 +1113,16 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
+	started := time.Now().UTC()
 	res, err := m.runAgent(cctx, s, s.Workspace, workPrompt(feedback, newCommits, s.LastHeadSHA, headSHA), s.AgentSessionID)
+	completed := time.Now().UTC()
 	if err != nil {
 		revert()
 		return err
 	}
 	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 		x.AgentSessionID = res.SessionID
-		x.TotalCostUSD += res.CostUSD
+		recordInteraction(x, "feedback", started, completed, res)
 	})
 
 	changed, err := gitops.HasChanges(s.Workspace)

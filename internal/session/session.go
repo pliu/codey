@@ -32,29 +32,42 @@ type Session struct {
 	// didn't pin one. Such a session may be switched to a different available
 	// agent if its agent is throttled before the first turn establishes a
 	// conversation; a pinned agent is never switched.
-	AgentAutoSelected bool      `json:"agent_auto_selected,omitempty"`
-	Owner             string    `json:"owner"`
-	Repo              string    `json:"repo"`
-	NewRepo           bool      `json:"new_repo,omitempty"`
-	Private           bool      `json:"private,omitempty"`
-	WebhookURL        string    `json:"webhook_url,omitempty"` // per-session notification webhook
-	Prompt            string    `json:"prompt"`
-	BaseBranch        string    `json:"base_branch"`
-	Branch            string    `json:"branch"`
-	Workspace         string    `json:"workspace"`
-	AgentSessionID    string    `json:"agent_session_id,omitempty"`
-	PRNumber          int       `json:"pr_number,omitempty"`
-	PRURL             string    `json:"pr_url,omitempty"`
-	IssueNumber       int       `json:"issue_number,omitempty"` // issue that triggered the session (0 = prompt-driven)
-	IssueURL          string    `json:"issue_url,omitempty"`
-	Status            Status    `json:"status"`
-	LastCheckedAt     time.Time `json:"last_checked_at"`
-	LastHeadSHA       string    `json:"last_head_sha,omitempty"`
-	ConsecutiveErrors int       `json:"consecutive_errors"`
-	Error             string    `json:"error,omitempty"`
-	TotalCostUSD      float64   `json:"total_cost_usd"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	AgentAutoSelected bool          `json:"agent_auto_selected,omitempty"`
+	Owner             string        `json:"owner"`
+	Repo              string        `json:"repo"`
+	NewRepo           bool          `json:"new_repo,omitempty"`
+	Private           bool          `json:"private,omitempty"`
+	WebhookURL        string        `json:"webhook_url,omitempty"` // per-session notification webhook
+	Prompt            string        `json:"prompt"`
+	BaseBranch        string        `json:"base_branch"`
+	Branch            string        `json:"branch"`
+	Workspace         string        `json:"workspace"`
+	AgentSessionID    string        `json:"agent_session_id,omitempty"`
+	PRNumber          int           `json:"pr_number,omitempty"`
+	PRURL             string        `json:"pr_url,omitempty"`
+	IssueNumber       int           `json:"issue_number,omitempty"` // issue that triggered the session (0 = prompt-driven)
+	IssueURL          string        `json:"issue_url,omitempty"`
+	Status            Status        `json:"status"`
+	LastCheckedAt     time.Time     `json:"last_checked_at"`
+	LastHeadSHA       string        `json:"last_head_sha,omitempty"`
+	ConsecutiveErrors int           `json:"consecutive_errors"`
+	Error             string        `json:"error,omitempty"`
+	TotalCostUSD      float64       `json:"total_cost_usd"`
+	TotalTimeSeconds  float64       `json:"total_time_seconds"`
+	Interactions      []Interaction `json:"interactions,omitempty"`
+	CreatedAt         time.Time     `json:"created_at"`
+	UpdatedAt         time.Time     `json:"updated_at"`
+}
+
+// Interaction records the cost and elapsed wall time for one completed agent
+// turn in a session. Sessions can be resumed many times, so these entries make
+// the aggregate session totals inspectable per turn.
+type Interaction struct {
+	Kind            string    `json:"kind"`
+	CostUSD         float64   `json:"cost_usd"`
+	DurationSeconds float64   `json:"duration_seconds"`
+	StartedAt       time.Time `json:"started_at"`
+	CompletedAt     time.Time `json:"completed_at"`
 }
 
 // EventType classifies a notification about a session's progress.

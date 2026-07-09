@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -317,6 +318,21 @@ func TestInitialTaskOpensPR(t *testing.T) {
 	if s.AgentSessionID != "cs-1" {
 		t.Fatalf("claude session id = %q", s.AgentSessionID)
 	}
+	if math.Abs(s.TotalCostUSD-0.01) > 0.000001 {
+		t.Fatalf("total cost = %.6f, want 0.01", s.TotalCostUSD)
+	}
+	if len(s.Interactions) != 1 {
+		t.Fatalf("interactions = %+v, want one initial run", s.Interactions)
+	}
+	if s.Interactions[0].Kind != "initial" || math.Abs(s.Interactions[0].CostUSD-0.01) > 0.000001 {
+		t.Fatalf("initial interaction = %+v", s.Interactions[0])
+	}
+	if s.Interactions[0].StartedAt.IsZero() || s.Interactions[0].CompletedAt.IsZero() || s.Interactions[0].CompletedAt.Before(s.Interactions[0].StartedAt) {
+		t.Fatalf("initial interaction timestamps = %+v", s.Interactions[0])
+	}
+	if math.Abs(s.TotalTimeSeconds-s.Interactions[0].DurationSeconds) > 0.000001 {
+		t.Fatalf("total time %.6f != interaction duration %.6f", s.TotalTimeSeconds, s.Interactions[0].DurationSeconds)
+	}
 	if s.BaseBranch != "main" {
 		t.Fatalf("base branch = %q", s.BaseBranch)
 	}
@@ -389,7 +405,7 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(workdir, "feature.txt"), []byte("v2\n"), 0o644); err != nil {
 			return nil, err
 		}
-		return &agent.Result{SessionID: "cs-1", Result: "Renamed as requested."}, nil
+		return &agent.Result{SessionID: "cs-1", Result: "Renamed as requested.", CostUSD: 0.02}, nil
 	}
 
 	m.PollOnce()
@@ -415,6 +431,18 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 	}
 	if !s2.LastCheckedAt.After(commentAt) {
 		t.Fatal("comment cursor should advance past the handled comment")
+	}
+	if len(s2.Interactions) != 2 {
+		t.Fatalf("interactions = %+v, want initial + feedback", s2.Interactions)
+	}
+	if s2.Interactions[1].Kind != "feedback" || math.Abs(s2.Interactions[1].CostUSD-0.02) > 0.000001 {
+		t.Fatalf("feedback interaction = %+v", s2.Interactions[1])
+	}
+	if math.Abs(s2.TotalCostUSD-0.03) > 0.000001 {
+		t.Fatalf("total cost = %.6f, want 0.03", s2.TotalCostUSD)
+	}
+	if s2.TotalTimeSeconds+0.000001 < s2.Interactions[0].DurationSeconds+s2.Interactions[1].DurationSeconds {
+		t.Fatalf("total time %.6f, interactions = %+v", s2.TotalTimeSeconds, s2.Interactions)
 	}
 
 	// Same feedback again: now filtered by the cursor, no new work.
