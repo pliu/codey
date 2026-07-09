@@ -180,8 +180,28 @@ func seedOrigin(t *testing.T, dir string) string {
 
 func rejectPushesWithMessage(t *testing.T, bare, message string) {
 	t.Helper()
+	rejectPushesWithMessageForAttempts(t, bare, message, -1)
+}
+
+func rejectPushesWithMessageForAttempts(t *testing.T, bare, message string, attempts int) {
+	t.Helper()
 	hook := filepath.Join(bare, "hooks", "pre-receive")
-	script := fmt.Sprintf("#!/bin/sh\ncat >&2 <<'CODEY_EOF'\n%s\nCODEY_EOF\nexit 1\n", message)
+	script := fmt.Sprintf(`#!/bin/sh
+count_file="$(dirname "$0")/pre-receive.count"
+count=0
+if [ -f "$count_file" ]; then
+	count=$(cat "$count_file")
+fi
+count=$((count + 1))
+printf '%%s\n' "$count" > "$count_file"
+if [ %d -lt 0 ] || [ "$count" -le %d ]; then
+	cat >&2 <<'CODEY_EOF'
+%s
+CODEY_EOF
+	exit 1
+fi
+exit 0
+`, attempts, attempts, message)
 	if err := os.WriteFile(hook, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -527,11 +547,19 @@ func TestNonRetryablePushErrorCommentsAndAdvancesCursor(t *testing.T) {
 	}
 }
 
-func TestRetryablePushErrorLeavesCursorForRetry(t *testing.T) {
+func TestRetryablePushErrorRetriesWithoutRegenerating(t *testing.T) {
+	oldInitial, oldMax := retryablePushInitialBackoff, retryablePushMaxBackoff
+	retryablePushInitialBackoff = time.Millisecond
+	retryablePushMaxBackoff = time.Millisecond
+	t.Cleanup(func() {
+		retryablePushInitialBackoff = oldInitial
+		retryablePushMaxBackoff = oldMax
+	})
+
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st, rec := newTestManagerN(t, fake)
 	s := startSession(t, m, st)
-	rejectPushesWithMessage(t, fake.bare, "fatal: unable to access 'https://github.com/owner/repo.git/': Could not resolve host: github.com")
+	rejectPushesWithMessageForAttempts(t, fake.bare, "fatal: unable to access 'https://github.com/owner/repo.git/': Could not resolve host: github.com", 1)
 
 	fake.state = hosting.PROpen
 	fake.headSHA = s.LastHeadSHA
@@ -551,22 +579,28 @@ func TestRetryablePushErrorLeavesCursorForRetry(t *testing.T) {
 	m.PollOnce()
 	cur := waitStatus(t, st, s.ID, session.StatusWatching)
 
-	if len(fake.posted) != 0 {
-		t.Fatalf("retryable push error should not post a PR comment, got %v", fake.posted)
+	if calls.Load() != 1 {
+		t.Fatalf("agent should not rerun for retryable push retry, ran %d times", calls.Load())
 	}
-	if !cur.LastCheckedAt.Equal(s.LastCheckedAt) {
-		t.Fatalf("comment cursor advanced on retryable push error: got %s want %s", cur.LastCheckedAt, s.LastCheckedAt)
+	if countRaw, err := os.ReadFile(filepath.Join(fake.bare, "hooks", "pre-receive.count")); err != nil {
+		t.Fatal(err)
+	} else if strings.TrimSpace(string(countRaw)) != "2" {
+		t.Fatalf("expected two push attempts, got %q", strings.TrimSpace(string(countRaw)))
+	}
+	if len(fake.posted) != 1 || !strings.Contains(fake.posted[0], "Updated.") {
+		t.Fatalf("retryable push should eventually post the agent reply, got %v", fake.posted)
+	}
+	if !cur.LastCheckedAt.After(commentAt) {
+		t.Fatal("comment cursor should advance after retryable push eventually succeeds")
+	}
+	if cur.LastHeadSHA == s.LastHeadSHA {
+		t.Fatal("head cursor should advance after retryable push eventually succeeds")
 	}
 	if cur.Error != "" {
-		t.Fatalf("retryable push error should not be stored on the session, got %q", cur.Error)
+		t.Fatalf("retryable push error should not remain on the session after success, got %q", cur.Error)
 	}
 	if slices.Contains(rec.types(), session.EventError) {
 		t.Fatalf("retryable push error should not emit error event, got %v", rec.types())
-	}
-
-	m.PollOnce()
-	if calls.Load() != 2 {
-		t.Fatalf("same feedback should retry after retryable push error, agent ran %d times", calls.Load())
 	}
 }
 

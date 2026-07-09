@@ -41,6 +41,9 @@ const commentMarker = "<!-- codey -->"
 // PRs with no pending inline comments are unaffected. See checkSession.
 const reviewCommentBatchWindow = 15 * time.Minute
 
+var retryablePushInitialBackoff = time.Second
+var retryablePushMaxBackoff = time.Minute
+
 type Config struct {
 	Port                 string
 	GitHubToken          string
@@ -1139,7 +1142,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	newLastHead := headSHA
 	ahead, err := gitops.AheadCount(s.Workspace, "origin/"+s.Branch)
 	if err == nil && ahead > 0 {
-		if err := m.push(prov, s); err != nil {
+		if err := m.pushWithRetry(ctx, prov, s); err != nil {
 			if gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
 				if err := m.handleNonRetryablePushError(ctx, prov, s, feedback, headSHA, err); err != nil {
 					revert()
@@ -1184,6 +1187,41 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		replySummary(feedback, newCommits))
 	log.Printf("session %s: replied on PR %s/%s#%d", s.ID, s.Owner, s.Repo, s.PRNumber)
 	return nil
+}
+
+func (m *Manager) pushWithRetry(ctx context.Context, prov hosting.Provider, s session.Session) error {
+	backoff := retryablePushInitialBackoff
+	for {
+		err := m.push(prov, s)
+		if err == nil {
+			return nil
+		}
+		if gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
+			return err
+		}
+		log.Printf("session %s: retryable push error, retrying in %s: %v", s.ID, backoff, err)
+		if backoff > 0 {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		backoff = nextPushBackoff(backoff)
+	}
+}
+
+func nextPushBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	next := d * 2
+	if retryablePushMaxBackoff > 0 && next > retryablePushMaxBackoff {
+		return retryablePushMaxBackoff
+	}
+	return next
 }
 
 func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, headSHA string, pushErr error) error {
