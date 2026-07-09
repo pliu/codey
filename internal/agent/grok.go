@@ -1,0 +1,77 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+)
+
+// Grok drives the Grok Build CLI (`grok -p`).
+type Grok struct {
+	// Model is an optional model override (grok's default is used if empty).
+	Model string
+}
+
+var _ Agent = Grok{}
+
+func (Grok) Name() string { return "grok" }
+
+// grokResult is the JSON the Grok CLI prints with --output-format json.
+// Success objects carry text/sessionId; failures use type "error" with message.
+type grokResult struct {
+	Type      string `json:"type"`
+	Text      string `json:"text"`
+	SessionID string `json:"sessionId"`
+	Message   string `json:"message"`
+}
+
+// Run executes one Grok turn. Grok persists sessions on disk itself, so
+// --resume works across server restarts. --yolo auto-approves tool use
+// because this runs unattended.
+func (g Grok) Run(ctx context.Context, workdir, prompt, resumeID string) (*Result, error) {
+	// -p takes the prompt as its value (not a trailing positional like claude).
+	args := []string{"-p", prompt, "--output-format", "json", "--yolo"}
+	if resumeID != "" {
+		args = append(args, "--resume", resumeID)
+	}
+	if g.Model != "" {
+		args = append(args, "--model", g.Model)
+	}
+
+	cmd := exec.CommandContext(ctx, "grok", args...)
+	cmd.Dir = workdir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	runErr := cmd.Run()
+
+	var res grokResult
+	parseErr := json.Unmarshal(stdout.Bytes(), &res)
+
+	if runErr != nil {
+		detail := stderr.String()
+		if parseErr == nil && res.Type == "error" && res.Message != "" {
+			detail = res.Message
+		}
+		if le := limitErrorFor("grok", detail+"\n"+stdout.String()); le != nil {
+			return nil, le
+		}
+		return nil, fmt.Errorf("grok failed: %w: %s", runErr, truncate(detail, 2000))
+	}
+	if parseErr != nil {
+		return nil, fmt.Errorf("parse grok output: %w: %s", parseErr, truncate(stdout.String(), 2000))
+	}
+	if res.Type == "error" {
+		if le := limitErrorFor("grok", res.Message); le != nil {
+			return nil, le
+		}
+		return nil, fmt.Errorf("grok run ended with error: %s", truncate(res.Message, 2000))
+	}
+	if res.SessionID == "" {
+		return nil, fmt.Errorf("grok output missing sessionId")
+	}
+	return &Result{SessionID: res.SessionID, Result: res.Text}, nil
+}

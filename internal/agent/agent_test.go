@@ -20,18 +20,21 @@ func stubBin(t *testing.T, name, script string) {
 }
 
 func TestRegistry(t *testing.T) {
-	r := NewRegistry("claude", ClaudeCode{}, Codex{})
+	r := NewRegistry("claude", ClaudeCode{}, Codex{}, Grok{})
 	if got := r.Default(); got != "claude" {
 		t.Fatalf("default = %q", got)
 	}
-	if names := r.Names(); len(names) != 2 || names[0] != "claude" || names[1] != "codex" {
-		t.Fatalf("names = %v (want sorted [claude codex])", names)
+	if names := r.Names(); len(names) != 3 || names[0] != "claude" || names[1] != "codex" || names[2] != "grok" {
+		t.Fatalf("names = %v (want sorted [claude codex grok])", names)
 	}
 	if a, err := r.Get(""); err != nil || a.Name() != "claude" {
 		t.Fatalf("Get(\"\") = %v, %v (want default claude)", a, err)
 	}
 	if a, err := r.Get("codex"); err != nil || a.Name() != "codex" {
 		t.Fatalf("Get(codex) = %v, %v", a, err)
+	}
+	if a, err := r.Get("grok"); err != nil || a.Name() != "grok" {
+		t.Fatalf("Get(grok) = %v, %v", a, err)
 	}
 	if _, err := r.Get("nope"); err == nil {
 		t.Fatal("Get(nope) should error")
@@ -138,6 +141,47 @@ func TestCodexUnknownModelLeavesCostZero(t *testing.T) {
 	}
 	if cost != 0 {
 		t.Fatalf("cost = %.8f, want zero for unknown model", cost)
+	}
+}
+
+func TestGrokRun(t *testing.T) {
+	stubBin(t, "grok", `printf '{"text":"args: %s","stopReason":"EndTurn","sessionId":"sess-g1"}' "$*"`)
+	res, err := Grok{Model: "grok-4.5"}.Run(context.Background(), t.TempDir(), "do it", "prev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SessionID != "sess-g1" {
+		t.Fatalf("result = %+v", res)
+	}
+	for _, want := range []string{"-p do it", "--output-format json", "--yolo", "--resume prev", "--model grok-4.5"} {
+		if !strings.Contains(res.Result, want) {
+			t.Errorf("grok args missing %q: %s", want, res.Result)
+		}
+	}
+}
+
+func TestGrokReportsErrorObject(t *testing.T) {
+	stubBin(t, "grok", `printf '{"type":"error","message":"boom"}'; exit 1`)
+	if _, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", ""); err == nil {
+		t.Fatal("grok error object should surface as an error")
+	} else if !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error should include the message: %v", err)
+	}
+}
+
+func TestGrokMissingSessionID(t *testing.T) {
+	stubBin(t, "grok", `printf '{"text":"hi","stopReason":"EndTurn"}'`)
+	if _, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", ""); err == nil {
+		t.Fatal("missing sessionId should error")
+	}
+}
+
+func TestGrokNonZeroExit(t *testing.T) {
+	stubBin(t, "grok", `echo "fatal: nope" >&2; exit 1`)
+	if _, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", ""); err == nil {
+		t.Fatal("non-zero exit should error")
+	} else if !strings.Contains(err.Error(), "nope") {
+		t.Fatalf("error should include stderr: %v", err)
 	}
 }
 

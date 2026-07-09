@@ -25,7 +25,7 @@ func newTestServer(t *testing.T) (http.Handler, store.Store) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	agents := agent.NewRegistry("claude", agent.ClaudeCode{}, agent.Codex{})
+	agents := agent.NewRegistry("claude", agent.ClaudeCode{}, agent.Codex{}, agent.Grok{})
 	m := manager.New(st, hosting.NewRegistry(hosting.NewGitHub("dummy")), agents, nil, manager.Config{
 		DataDir: t.TempDir(), AgentTimeout: time.Minute, MaxConsecutiveErrors: 3,
 	})
@@ -145,7 +145,7 @@ func TestListAgents(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Default != "claude" || len(resp.Agents) != 2 {
+	if resp.Default != "claude" || len(resp.Agents) != 3 {
 		t.Fatalf("agents response = %+v", resp)
 	}
 }

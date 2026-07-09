@@ -1,7 +1,7 @@
 // Package agent abstracts the coding agent that implements features and
-// addresses feedback. Each implementation drives a CLI (Claude Code, Codex)
-// in a workspace and can resume a prior conversation by id. A Registry holds
-// the configured agents and resolves them by name.
+// addresses feedback. Each implementation drives a CLI (Claude Code, Codex,
+// Grok) in a workspace and can resume a prior conversation by id. A Registry
+// holds the configured agents and resolves them by name.
 package agent
 
 import (

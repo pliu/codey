@@ -5,7 +5,7 @@ A server that hosts coding-agent sessions, with a web UI and notifications. Give
 - **New comments** are fed back into the *same* agent session (full prior context); code changes are pushed and a reply is posted. A burst of inline review comments is batched into a single pass — codey waits for a brief lull before acting, rather than reopening once per line.
 - **New commits by someone else** are code-reviewed by the session, which posts feedback and suggestions (review only — it doesn't rewrite other people's code).
 
-The coding agent is pluggable: **Claude Code** and **OpenAI Codex** are built in, selectable per session (default configurable via `DEFAULT_AGENT`). Adding another is one `agent.Agent` implementation in `internal/agent`.
+The coding agent is pluggable: **Claude Code**, **OpenAI Codex**, and **Grok** are built in, selectable per session (default configurable via `DEFAULT_AGENT`). Adding another is one `agent.Agent` implementation in `internal/agent`.
 
 codey also **watches your repositories for labeled issues**: label an issue `codey` and it starts an issue-driven session that either asks clarifying questions on the issue or opens a PR that auto-closes it (`Closes #N`). See [Issue watching](#issue-watching).
 
@@ -53,6 +53,7 @@ Notes:
 - At least one coding-agent CLI on PATH, authenticated:
   - [Claude Code](https://code.claude.com) — `claude` (`claude login` or `ANTHROPIC_API_KEY`)
   - [OpenAI Codex](https://developers.openai.com/codex) — `codex` (`codex login` or `OPENAI_API_KEY`)
+  - Grok Build — `grok` (`grok login` or `XAI_API_KEY`)
   - Only the agents you actually use need to be installed; a session fails with a clear error if its agent's CLI is missing.
 - `GITHUB_TOKEN` — a GitHub token with **Contents: read & write** and **Pull requests: read & write** on the target repos (plus **Administration: write** / repo-creation permission if you use `new_repo`)
 
@@ -73,9 +74,10 @@ Configuration (env vars):
 | `DATA_DIR` | `data` | Holds `sessions.db` (SQLite) and per-session workspaces |
 | `POLL_INTERVAL` | `1m` | How often to check PRs for comments/merge |
 | `AGENT_TIMEOUT` | `30m` | Max wall time for a single coding-agent run |
-| `DEFAULT_AGENT` | `claude` | Agent for sessions that don't specify one (`claude` or `codex`) |
+| `DEFAULT_AGENT` | `claude` | Agent for sessions that don't specify one (`claude`, `codex`, or `grok`) |
 | `CLAUDE_MODEL` | *(claude default)* | Optional model override for Claude Code |
 | `CODEX_MODEL` | *(codex default)* | Optional model override for Codex |
+| `GROK_MODEL` | *(grok default)* | Optional model override for Grok |
 | `ISSUE_LABEL` | `codey` | Label that makes codey pick up an issue (empty disables issue watching) |
 | `MAX_CONSECUTIVE_ERRORS` | `5` | Consecutive failures (initial task or poll) before a session is marked `error` |
 | `MAX_CONCURRENCY` | `1` | Max sessions per agent running at once (`0` = unlimited) |
@@ -101,9 +103,9 @@ curl -X POST localhost:8080/api/sessions \
 
 `repo_url` accepts `owner/repo`, an HTTPS URL, or an SSH URL. `base_branch` is optional (defaults to the repo's default branch). Returns `202` with the session record; implementation happens asynchronously.
 
-**Choosing the agent.** Pass `"agent"` (`"claude"` or `"codex"`) to pick the coding agent for the session; omit it to use `DEFAULT_AGENT`. An unknown agent is rejected. `GET /api/agents` returns the available agents and the default (the web UI uses it to populate the agent dropdown).
+**Choosing the agent.** Pass `"agent"` (`"claude"`, `"codex"`, or `"grok"`) to pick the coding agent for the session; omit it to use `DEFAULT_AGENT`. An unknown agent is rejected. `GET /api/agents` returns the available agents and the default (the web UI uses it to populate the agent dropdown).
 
-**Cost tracking.** Claude reports run cost directly. Codex reports token usage in its JSONL stream, so codey estimates USD using standard OpenAI API token prices for known OpenAI models. Unknown or custom Codex models leave cost at `0`; set `CODEX_MODEL` when you want the estimate tied to a specific model.
+**Cost tracking.** Claude reports run cost directly. Codex reports token usage in its JSONL stream, so codey estimates USD using standard OpenAI API token prices for known OpenAI models. Unknown or custom Codex models leave cost at `0`; set `CODEX_MODEL` when you want the estimate tied to a specific model. Grok does not currently report cost, so its runs leave cost at `0`.
 
 **Per-session webhook.** Pass `"webhook_url"` to also receive *that session's* notifications at your own endpoint, in addition to any globally configured chat apps:
 
@@ -152,9 +154,9 @@ working -> watching <-> working -> merged | closed
     \_____________________________-> error
 ```
 
-1. **working (initial)** — clone repo into `DATA_DIR/workspaces/{id}`, branch `codey/{id}`, run the session's coding agent (`claude -p` or `codex exec`) with the prompt. The server commits, pushes, and opens the PR; the agent's final message becomes the PR description. The workspace is then deleted. A failed attempt (e.g. the agent exits non-zero) isn't fatal on its own: the session stays pending and the poll loop relaunches it, only marking the session `error` after `MAX_CONSECUTIVE_ERRORS` consecutive failures. Usage-limit failures are handled separately (see below) and don't count toward that.
+1. **working (initial)** — clone repo into `DATA_DIR/workspaces/{id}`, branch `codey/{id}`, run the session's coding agent (`claude -p`, `codex exec`, or `grok -p`) with the prompt. The server commits, pushes, and opens the PR; the agent's final message becomes the PR description. The workspace is then deleted. A failed attempt (e.g. the agent exits non-zero) isn't fatal on its own: the session stays pending and the poll loop relaunches it, only marking the session `error` after `MAX_CONSECUTIVE_ERRORS` consecutive failures. Usage-limit failures are handled separately (see below) and don't count toward that.
 2. **watching** — no workspace; a poller checks the PR every `POLL_INTERVAL` for merge/close, new feedback (conversation comments, inline review comments, review summaries — ignoring codey's own, which it recognizes by a hidden `<!-- codey -->` marker stamped into every comment it posts, *not* by author — so you can run codey under your own account and it still picks up your comments), and new commits (head SHA changed; codey's own commits are filtered out by committer identity). To avoid reopening once per line of a review, **inline review comments are debounced**: while any are pending, the work unit waits until they've been quiet for 15 minutes (each new inline comment resets the timer), then handles the whole batch — sweeping up any conversation comments or commits that arrived in the meantime — in a single pass. A lone conversation comment or new commit, with no inline comments pending, is acted on at the next poll as before.
-3. **working (reopened)** — on new activity, the PR branch is re-cloned and the same Claude Code conversation is resumed via `claude --resume <session-id>`. Comments are addressed (with code changes pushed if needed); external commits are reviewed with feedback only. Claude's reply is posted as a single PR comment, cursors (comment timestamp + head SHA) advance, and the workspace is deleted again.
+3. **working (reopened)** — on new activity, the PR branch is re-cloned and the same agent conversation is resumed (`claude --resume`, `codex exec resume`, or `grok --resume`). Comments are addressed (with code changes pushed if needed); external commits are reviewed with feedback only. The agent's reply is posted as a single PR comment, cursors (comment timestamp + head SHA) advance, and the workspace is deleted again.
 4. **merged / closed** — the PR was merged or closed; the session ends.
 
 ## Persistence & restart recovery
@@ -163,13 +165,13 @@ Sessions are persisted through a `store.Store` interface; the concrete implement
 
 - Sessions interrupted mid-**initial implementation** are restarted from a fresh clone.
 - Sessions interrupted mid-**work unit** go back to `watching`; cursors only advance on success, so the poller re-discovers and re-handles the same activity. If a crash lost the cursor update after a push, the committer-identity guard recognizes codey's own commits and just advances the cursor instead of re-reviewing them.
-- Claude Code conversation history is stored by Claude Code itself, keyed to the workspace *path* — which is deterministic per session — so `--resume` works across restarts and across workspace re-clones.
+- Agent conversation history is stored by each agent CLI itself (keyed by session id / workspace path), so resume works across restarts and across workspace re-clones.
 
 ## Resource limits & concurrency
 
 Coding agents share a provider token/usage budget, so two things are guarded:
 
-- **Usage limits.** When an agent (Claude Code, Codex) fails because it hit a usage/rate/token limit — as opposed to a genuine error — codey recognizes it and *pauses every session on that agent* instead of marking them failed. The pause lasts until the limit is expected to refresh: the reset time the agent reports when it has one (Claude Code prints a reset time, e.g. `resets 7:30pm (America/New_York)`, which is parsed to the next occurrence of that time), otherwise `LIMIT_COOLDOWN`. While an agent is paused, its watched sessions aren't polled and its pending initial tasks aren't started; once the pause lifts they retry automatically (cursors only advance on success, so the same work is rediscovered). Limit hits don't count toward `MAX_CONSECUTIVE_ERRORS`.
+- **Usage limits.** When an agent (Claude Code, Codex, Grok) fails because it hit a usage/rate/token limit — as opposed to a genuine error — codey recognizes it and *pauses every session on that agent* instead of marking them failed. The pause lasts until the limit is expected to refresh: the reset time the agent reports when it has one (Claude Code prints a reset time, e.g. `resets 7:30pm (America/New_York)`, which is parsed to the next occurrence of that time), otherwise `LIMIT_COOLDOWN`. While an agent is paused, its watched sessions aren't polled and its pending initial tasks aren't started; once the pause lifts they retry automatically (cursors only advance on success, so the same work is rediscovered). Limit hits don't count toward `MAX_CONSECUTIVE_ERRORS`.
 - **Concurrency.** `MAX_CONCURRENCY` caps how many sessions run *per agent* at once, so a single agent's shared token budget isn't split across more sessions than can complete (which would make them all fail). Each agent has its own cap and its own pause, since their budgets are independent. Work that can't get a slot waits and is picked up on a later poll. Set it to `0` for no limit.
 
 A new agent gets this for free by returning `*agent.LimitError` from `Run` when it detects a limit (see `internal/agent/limit.go`); the manager handles the pause/retry centrally.
@@ -182,7 +184,7 @@ internal/session/   domain types (Session, Status, Feedback, Event)
 internal/store/     Store interface + SQLite implementation
 internal/gitops/    git clone/branch/commit/push (token-redacting)
 internal/hosting/   Provider interface + registry; GitHub (PRs + issue search)
-internal/agent/     Agent interface + registry; Claude Code & Codex; usage-limit detection
+internal/agent/     Agent interface + registry; Claude Code, Codex & Grok; usage-limit detection
 internal/notify/    Notifier interface + Discord channel; generic webhook
 internal/manager/   session lifecycle orchestration; emits events; concurrency + usage-limit gate
 internal/server/    HTTP API + embedded web UI (internal/server/web/)
@@ -190,5 +192,5 @@ internal/server/    HTTP API + embedded web UI (internal/server/web/)
 
 ## Security notes
 
-- Claude Code runs with `--dangerously-skip-permissions` and will execute code from the cloned repository (builds, tests). Only point codey at repositories you trust, and prefer running it in a container or VM.
+- Agents run unattended (Claude with `--dangerously-skip-permissions`, Codex with `--dangerously-bypass-approvals-and-sandbox`, Grok with `--yolo`) and will execute code from the cloned repository (builds, tests). Only point codey at repositories you trust, and prefer running it in a container or VM.
 - The GitHub token is embedded in the git remote URL inside each workspace; workspaces live under `DATA_DIR`. The token is redacted from logs and error messages.

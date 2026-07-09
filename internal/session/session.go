@@ -27,7 +27,7 @@ type Session struct {
 	ID       string `json:"id"`
 	RepoURL  string `json:"repo_url"`
 	Provider string `json:"provider"` // hosting provider name, e.g. "github"
-	Agent    string `json:"agent"`    // coding agent name, e.g. "claude" or "codex"
+	Agent    string `json:"agent"`    // coding agent name, e.g. "claude", "codex", or "grok"
 	// AgentAutoSelected is true when Agent was chosen at random because the user
 	// didn't pin one. Such a session may be switched to a different available
 	// agent if its agent is throttled before the first turn establishes a
