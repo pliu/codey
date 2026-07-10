@@ -828,6 +828,187 @@ func TestCommentsFilteredByMarkerNotAuthor(t *testing.T) {
 	}
 }
 
+func TestReviewTriggerOnlyCommentDoesNotStartImplementWork(t *testing.T) {
+	dir := t.TempDir()
+	bare := seedOrigin(t, dir)
+	fake := &fakeProvider{bare: bare}
+	m, st := newTestManager(t, fake)
+	m.cfg.PRReviewTrigger = "/codey review"
+	s := startSession(t, m, st)
+	// Review sessions clone pull/N/head; point it at the implement branch tip.
+	_ = seedPullRef(t, bare, s.PRNumber)
+	before := s.LastCheckedAt
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	at := time.Now().UTC().Add(time.Second)
+	// Implement feedback path sees only the review trigger.
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "/codey review", CreatedAt: at},
+	}
+	// Review-trigger discovery (separate from implement feedback).
+	fake.searchPRs = []session.PullRequest{
+		{Owner: "owner", Repo: "repo", Number: s.PRNumber, HTMLURL: s.PRURL},
+	}
+	fake.prComments = []session.Comment{
+		{ID: 501, Author: "codey-bot", Body: "/codey review", CreatedAt: at},
+	}
+	fake.diffLines = map[string]map[int]bool{"feature.txt": {1: true}}
+
+	// Review agent returns structured JSON; implement agent must not run.
+	implementRan := false
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		if strings.Contains(prompt, "Produce only valid JSON") {
+			return &agent.Result{SessionID: "rev-1", Result: `{"event":"COMMENT","summary":"LGTM","comments":[]}`}, nil
+		}
+		implementRan = true
+		return &agent.Result{SessionID: "cs-1", Result: "should not run"}, nil
+	}
+
+	// One poll should: claim review session + skip implement work unit +
+	// advance implement cursor past the trigger-only comments.
+	m.PollOnce()
+	cur := waitStatus(t, st, s.ID, session.StatusWatching)
+	if implementRan {
+		t.Fatal("review-trigger-only comments must not start implement work")
+	}
+	if !cur.LastCheckedAt.After(before) {
+		t.Fatalf("implement cursor should advance past trigger-only comments: before=%v after=%v", before, cur.LastCheckedAt)
+	}
+	if !cur.LastCheckedAt.After(at) {
+		t.Fatalf("implement cursor should pass the trigger timestamp %v, got %v", at, cur.LastCheckedAt)
+	}
+
+	// Drive the review task to completion (async via startReview).
+	deadline := time.Now().Add(15 * time.Second)
+	var review session.Session
+	for time.Now().Before(deadline) {
+		list, _ := st.List()
+		for _, x := range list {
+			if x.Mode == session.ModeReview && x.ReviewTriggerCommentID == 501 {
+				review = x
+				if x.Status == session.StatusReviewed {
+					goto done
+				}
+			}
+		}
+		m.PollOnce()
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected a completed review session for the trigger comment, last=%+v", review)
+done:
+	if len(fake.postedReviews) != 1 {
+		t.Fatalf("expected one posted review, got %d", len(fake.postedReviews))
+	}
+	// Implement session still watching; it never ran a work unit.
+	cur, _, _ = st.Get(s.ID)
+	if cur.Status != session.StatusWatching {
+		t.Fatalf("implement session status = %s", cur.Status)
+	}
+	if implementRan {
+		t.Fatal("implement work unit ran while completing the review session")
+	}
+}
+
+func TestReviewTriggerInMiddleDoesNotDropEarlierComments(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	m.cfg.PRReviewTrigger = "/codey review"
+	s := startSession(t, m, st)
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	at := time.Now().UTC().Add(time.Second)
+	// Real comment, then trigger, then another real comment — all in one poll.
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "please fix the typo in foo", CreatedAt: at},
+		{Kind: session.KindComment, Author: "bob", Body: "/codey review", CreatedAt: at.Add(time.Second)},
+		{Kind: session.KindComment, Author: "carol", Body: "and add a unit test", CreatedAt: at.Add(2 * time.Second)},
+	}
+	var gotPrompt string
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		gotPrompt = prompt
+		return &agent.Result{SessionID: "cs-1", Result: "Fixed and tested."}, nil
+	}
+
+	m.PollOnce()
+	cur := waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if !strings.Contains(gotPrompt, "please fix the typo in foo") {
+		t.Fatalf("earlier real comment lost from prompt:\n%s", gotPrompt)
+	}
+	if !strings.Contains(gotPrompt, "and add a unit test") {
+		t.Fatalf("later real comment lost from prompt:\n%s", gotPrompt)
+	}
+	if strings.Contains(gotPrompt, "/codey review") {
+		t.Fatalf("review trigger must be stripped from prompt:\n%s", gotPrompt)
+	}
+	// After a successful work unit, cursor may pass the whole batch (including the middle trigger).
+	if !cur.LastCheckedAt.After(at.Add(2 * time.Second)) {
+		t.Fatalf("cursor should pass latest real comment, got %v", cur.LastCheckedAt)
+	}
+}
+
+func TestReviewTriggerStrippedFromMixedFeedbackPrompt(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	m.cfg.PRReviewTrigger = "/codey review"
+	s := startSession(t, m, st)
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	at := time.Now().UTC().Add(time.Second)
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "please rename the helper", CreatedAt: at},
+		{Kind: session.KindComment, Author: "bob", Body: "/codey review", CreatedAt: at.Add(time.Second)},
+		{Kind: session.KindComment, Author: "carol", Body: "/codey review codex", CreatedAt: at.Add(2 * time.Second)},
+	}
+	var gotPrompt string
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		gotPrompt = prompt
+		return &agent.Result{SessionID: "cs-1", Result: "Renamed."}, nil
+	}
+
+	m.PollOnce()
+	cur := waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if !strings.Contains(gotPrompt, "please rename the helper") {
+		t.Fatalf("real feedback missing from prompt:\n%s", gotPrompt)
+	}
+	if strings.Contains(gotPrompt, "/codey review") {
+		t.Fatalf("review trigger comments must be stripped from prompt:\n%s", gotPrompt)
+	}
+	// Cursor must advance past the trailing trigger comments too (same successful batch).
+	if !cur.LastCheckedAt.After(at.Add(2 * time.Second)) {
+		t.Fatalf("cursor should pass latest trigger comment, got %v", cur.LastCheckedAt)
+	}
+}
+
+func TestSplitReviewTriggerFeedback(t *testing.T) {
+	in := []session.Feedback{
+		{Kind: session.KindComment, Body: "fix the bug"},
+		{Kind: session.KindComment, Body: "/codey review"},
+		{Kind: session.KindComment, Body: "/codey review grok"},
+		{Kind: session.KindReviewComment, Body: "/codey review", Path: "a.go", Line: 1},
+		{Kind: session.KindComment, Body: "/codey reviewer"}, // not a match (no space after trigger)
+	}
+	actionable, triggers := splitReviewTriggerFeedback(in, "/codey review")
+	if len(triggers) != 2 {
+		t.Fatalf("triggers = %d, want 2: %+v", len(triggers), triggers)
+	}
+	if len(actionable) != 3 {
+		t.Fatalf("actionable = %d, want 3: %+v", len(actionable), actionable)
+	}
+	// Default trigger when config is empty.
+	_, triggers = splitReviewTriggerFeedback(
+		[]session.Feedback{{Kind: session.KindComment, Body: "/codey review"}},
+		"",
+	)
+	if len(triggers) != 1 {
+		t.Fatalf("empty config should still strip /codey review, got %d", len(triggers))
+	}
+}
+
 func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T) {
 	dir := t.TempDir()
 	bare := seedOrigin(t, dir)
@@ -1371,6 +1552,36 @@ func TestAgentReplyBodyNamesResolvedAgent(t *testing.T) {
 	}
 }
 
+func TestAgentPRBodyNamesResolvedAgent(t *testing.T) {
+	m, _ := newTestManager(t, &fakeProvider{})
+	got := m.agentPRBody(session.Session{Agent: "codex", ID: "abc"}, "Implemented the feature.", "Opened by codey session `abc`")
+	if !strings.Contains(got, "Implemented the feature.") {
+		t.Fatalf("missing description: %q", got)
+	}
+	if !strings.Contains(got, commentMarker) {
+		t.Fatalf("missing marker: %q", got)
+	}
+	if !strings.Contains(got, "Opened by codey session `abc` via `codex`") {
+		t.Fatalf("PR body should name the agent: %q", got)
+	}
+}
+
+func TestInitialPRBodyNamesAgent(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+	if len(fake.prBodies) != 1 {
+		t.Fatalf("expected one PR body, got %d", len(fake.prBodies))
+	}
+	body := fake.prBodies[0]
+	if !strings.Contains(body, "via `"+s.Agent+"`") {
+		t.Fatalf("PR body should name agent %q: %q", s.Agent, body)
+	}
+	if !strings.Contains(body, "Opened by codey session `"+s.ID+"`") {
+		t.Fatalf("PR body should name session: %q", body)
+	}
+}
+
 func TestRejectsUnknownAgent(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, _ := newTestManager(t, fake)
@@ -1681,6 +1892,9 @@ func TestIssueClarifyThenImplement(t *testing.T) {
 	}
 	if len(fake.prBodies) != 1 || !strings.Contains(fake.prBodies[0], "Closes #7") {
 		t.Fatalf("PR body must auto-link the issue with Closes #7: %v", fake.prBodies)
+	}
+	if !strings.Contains(fake.prBodies[0], "via `"+s.Agent+"`") {
+		t.Fatalf("issue PR body should name the agent: %q", fake.prBodies[0])
 	}
 }
 

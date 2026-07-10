@@ -134,6 +134,13 @@ func (m *Manager) agentReplyBody(s session.Session, body string) string {
 	return fmt.Sprintf("%s\n\n%s\n_Reply by `%s`._", body, commentMarker, m.agentName(s))
 }
 
+// agentPRBody formats the pull request description from the agent's final
+// message. Like agentReplyBody, it names the agent so the PR conversation
+// (whose first post is the description) shows who implemented the change.
+func (m *Manager) agentPRBody(s session.Session, body, footer string) string {
+	return fmt.Sprintf("%s\n\n%s\n_%s via `%s`._", body, commentMarker, footer, m.agentName(s))
+}
+
 // pickAgent resolves the coding agent for a new session. A caller-specified
 // agent is honored verbatim. When none is specified, one is chosen at random
 // from the agents that are currently available — registered and not paused on a
@@ -777,7 +784,7 @@ func (m *Manager) runInitialTask(id string) {
 		return
 	}
 
-	body := res.Result + "\n\n" + commentMarker + "\n_Opened by codey session `" + id + "`._"
+	body := m.agentPRBody(s, res.Result, "Opened by codey session `"+id+"`")
 	num, url, err := prov.CreatePR(ctx, s.Owner, s.Repo, title, body, s.Branch, s.BaseBranch)
 	if err != nil {
 		fail(err)
@@ -939,8 +946,10 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	if err != nil {
 		return err
 	}
-	body := fmt.Sprintf("%s\n\nCloses #%d\n\n%s\n_Opened by codey session `%s` for issue #%d._",
-		res.Result, s.IssueNumber, commentMarker, s.ID, s.IssueNumber)
+	// Closes #N must appear in the PR body for GitHub auto-linking; keep it
+	// above the codey marker/footer so it stays a normal prose trailer.
+	desc := res.Result + fmt.Sprintf("\n\nCloses #%d", s.IssueNumber)
+	body := m.agentPRBody(s, desc, fmt.Sprintf("Opened by codey session `%s` for issue #%d", s.ID, s.IssueNumber))
 	num, url, err := prov.CreatePR(ctx, s.Owner, s.Repo, titleFromPrompt(s.Prompt), body, s.Branch, s.BaseBranch)
 	if err != nil {
 		return err
@@ -1384,6 +1393,15 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		}
 		feedback = append(feedback, f)
 	}
+	// PR review trigger comments ("/codey review" [agent]) are handled by
+	// pollReviewTriggers as one-shot review sessions. The implement session
+	// must not try to "address" them: alone they cause no work unit (cursor
+	// still advances past them so we don't re-poll forever), and mixed with
+	// real feedback they are stripped from the agent prompt. When mixed, the
+	// successful work unit advances past the whole batch (actionable +
+	// triggers) so a middle/trailing trigger is consumed without dropping
+	// earlier reals that were in promptFeedback this tick.
+	promptFeedback, triggerFeedback := splitReviewTriggerFeedback(feedback, m.cfg.PRReviewTrigger)
 
 	// New commits since the SHA cursor, excluding our own (self-trigger
 	// guard: our pushes also move the head).
@@ -1407,7 +1425,17 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		}
 	}
 
-	if len(feedback) == 0 && len(newCommits) == 0 {
+	if len(promptFeedback) == 0 && len(newCommits) == 0 {
+		if len(triggerFeedback) > 0 {
+			// Trigger-only: no implement work, but consume the comments so the
+			// next poll does not keep rediscovering them. Safe because this
+			// branch only runs when every non-marker item in the batch was a
+			// review trigger (no actionable comments to skip).
+			cursor := lastCheckedAfterFeedback(s.LastCheckedAt, triggerFeedback)
+			_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
+				x.LastCheckedAt = cursor
+			})
+		}
 		return nil
 	}
 
@@ -1415,7 +1443,7 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	// reviewBatchWait). Cursors only advance on a completed work unit, so
 	// returning here just defers — the same feedback is re-fetched on each poll
 	// until the window passes.
-	if wait := reviewBatchWait(feedback, time.Now()); wait > 0 {
+	if wait := reviewBatchWait(promptFeedback, time.Now()); wait > 0 {
 		log.Printf("session %s: PR %s/%s#%d holding %s after newest inline comment to batch review feedback",
 			s.ID, s.Owner, s.Repo, s.PRNumber, wait.Round(time.Second))
 		return nil
@@ -1431,7 +1459,11 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		return nil
 	}
 	defer g.release()
-	if err := m.runWorkUnit(ctx, prov, s, feedback, newCommits, headSHA); err != nil {
+	// On success, advance past actionable feedback and any review triggers in
+	// the same batch so a middle/trailing "/codey review" isn't left behind
+	// without skipping earlier reals (they were in promptFeedback this tick).
+	cursorFeedback := append(append([]session.Feedback{}, promptFeedback...), triggerFeedback...)
+	if err := m.runWorkUnit(ctx, prov, s, promptFeedback, cursorFeedback, newCommits, headSHA); err != nil {
 		if le := agent.AsLimit(err); le != nil {
 			// Not a real failure: hold this agent and retry once it refreshes.
 			m.pauseForLimit(le, s.ID, agentName)
@@ -1442,12 +1474,36 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	return nil
 }
 
+// splitReviewTriggerFeedback partitions PR feedback into comments the implement
+// session should act on and top-level review-trigger comments to ignore.
+// trigger is PR_REVIEW_TRIGGER; when empty, "/codey review" is still stripped
+// so bare review requests never reopen implement work. Review sessions are
+// started separately by pollReviewTriggers when the feature is enabled.
+func splitReviewTriggerFeedback(feedback []session.Feedback, trigger string) (actionable, triggers []session.Feedback) {
+	trigger = strings.TrimSpace(trigger)
+	if trigger == "" {
+		trigger = "/codey review"
+	}
+	for _, f := range feedback {
+		if f.Kind == session.KindComment || f.Kind == "" {
+			if _, matches := parseReviewTrigger(f.Body, trigger); matches {
+				triggers = append(triggers, f)
+				continue
+			}
+		}
+		actionable = append(actionable, f)
+	}
+	return actionable, triggers
+}
+
 // runWorkUnit reopens the session for new activity: re-clone the PR branch,
 // resume the Claude Code conversation with the new comments and/or commits,
 // push any resulting changes, and post Claude's reply on the PR.
-func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, newCommits []session.Commit, headSHA string) error {
+// promptFeedback is what the agent sees; cursorFeedback is used to advance
+// LastCheckedAt (actionable feedback plus any review triggers in the same batch).
+func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s session.Session, promptFeedback, cursorFeedback []session.Feedback, newCommits []session.Commit, headSHA string) error {
 	log.Printf("session %s: reopening for PR %s/%s#%d on agent %q (%d comment(s), %d external commit(s))",
-		s.ID, s.Owner, s.Repo, s.PRNumber, m.agentName(s), len(feedback), len(newCommits))
+		s.ID, s.Owner, s.Repo, s.PRNumber, m.agentName(s), len(promptFeedback), len(newCommits))
 	updated, err := m.updateIfStatus(s.ID, session.StatusWatching, func(x *session.Session) { x.Status = session.StatusWorking })
 	if err != nil || !updated {
 		return err
@@ -1471,7 +1527,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
 	started := time.Now().UTC()
-	res, err := m.runAgent(cctx, s, s.Workspace, workPrompt(feedback, newCommits, s.LastHeadSHA, headSHA), s.AgentSessionID)
+	res, err := m.runAgent(cctx, s, s.Workspace, workPrompt(promptFeedback, newCommits, s.LastHeadSHA, headSHA), s.AgentSessionID)
 	completed := time.Now().UTC()
 	if err != nil {
 		revert()
@@ -1498,7 +1554,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	if err == nil && ahead > 0 {
 		if err := m.pushWithRetry(ctx, prov, s); err != nil {
 			if gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
-				if err := m.handleNonRetryablePushError(ctx, prov, s, feedback, headSHA, err); err != nil {
+				if err := m.handleNonRetryablePushError(ctx, prov, s, cursorFeedback, headSHA, err); err != nil {
 					revert()
 					return err
 				}
@@ -1517,10 +1573,10 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		return err
 	}
 
-	// Advance cursors. Comments: past the newest one handled (+1s, the API's
-	// `since` filter is inclusive at the boundary). Head: what we pushed, or
-	// the head we just reviewed.
-	newLastChecked := lastCheckedAfterFeedback(s.LastCheckedAt, feedback)
+	// Advance cursors. Comments: past the newest one in this batch (+1s, the
+	// API's `since` filter is inclusive at the boundary). Head: what we pushed,
+	// or the head we just reviewed.
+	newLastChecked := lastCheckedAfterFeedback(s.LastCheckedAt, cursorFeedback)
 	updated, err = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
 		x.Status = session.StatusWatching
 		x.LastCheckedAt = newLastChecked
@@ -1538,7 +1594,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	}
 	m.emit(ctx, s, session.EventReplied,
 		fmt.Sprintf("Replied on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
-		replySummary(feedback, newCommits))
+		replySummary(promptFeedback, newCommits))
 	log.Printf("session %s: replied on PR %s/%s#%d", s.ID, s.Owner, s.Repo, s.PRNumber)
 	return nil
 }
@@ -1615,7 +1671,16 @@ func lastCheckedAfterFeedback(current time.Time, feedback []session.Feedback) ti
 	if len(feedback) == 0 {
 		return current
 	}
-	return feedback[len(feedback)-1].CreatedAt.Add(time.Second)
+	// Use the newest timestamp, not the last slice element: callers may pass
+	// concatenated partitions (actionable + stripped triggers) that are not
+	// time-ordered.
+	newest := feedback[0].CreatedAt
+	for _, f := range feedback[1:] {
+		if f.CreatedAt.After(newest) {
+			newest = f.CreatedAt
+		}
+	}
+	return newest.Add(time.Second)
 }
 
 // reviewBatchWait returns how much longer a PR's pending feedback should be
