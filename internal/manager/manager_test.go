@@ -1009,6 +1009,70 @@ func TestSplitReviewTriggerFeedback(t *testing.T) {
 	}
 }
 
+func TestPRReviewTriggerFullBackfillOnEmptyCursor(t *testing.T) {
+	// A trigger comment older than the former now-10m default window must still
+	// be claimed on the first poll when no meta cursor exists.
+	dir := t.TempDir()
+	bare := seedOrigin(t, dir)
+	head := seedPullRef(t, bare, 1)
+	old := time.Now().UTC().Add(-24 * time.Hour)
+	fake := &fakeProvider{
+		bare:    bare,
+		state:   hosting.PROpen,
+		headSHA: head,
+		searchPRs: []session.PullRequest{{
+			Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1",
+		}},
+		prComments: []session.Comment{{
+			ID: 777, Author: "codey-bot", Body: "/codey review", CreatedAt: old,
+		}},
+		diffLines: map[string]map[int]bool{"README.md": {1: true}},
+	}
+	m, st := newTestManager(t, fake)
+	m.cfg.PRReviewTrigger = "/codey review"
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		return &agent.Result{SessionID: "rev-old", Result: `{"event":"COMMENT","summary":"ok","comments":[]}`}, nil
+	}
+
+	m.PollOnce()
+	deadline := time.Now().Add(15 * time.Second)
+	var review session.Session
+	for time.Now().Before(deadline) {
+		list, _ := st.List()
+		for _, s := range list {
+			if s.Mode == session.ModeReview && s.ReviewTriggerCommentID == 777 {
+				review = s
+				if s.Status == session.StatusReviewed {
+					goto done
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected backfill to claim old trigger comment 777, last=%+v", review)
+done:
+	raw, ok, err := st.GetMeta(prReviewCursorKey)
+	if err != nil || !ok {
+		t.Fatalf("cursor should lock after successful backfill: ok=%v err=%v", ok, err)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, raw); err != nil {
+		t.Fatalf("cursor value %q: %v", raw, err)
+	}
+
+	// Incremental poll must not create another session for the same comment.
+	m.PollOnce()
+	n := 0
+	list, _ := st.List()
+	for _, s := range list {
+		if s.ReviewTriggerCommentID == 777 {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("expected one session for comment 777, got %d", n)
+	}
+}
+
 func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T) {
 	dir := t.TempDir()
 	bare := seedOrigin(t, dir)

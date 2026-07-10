@@ -47,6 +47,12 @@ const (
 	prReviewLag       = 5 * time.Minute
 )
 
+// prReviewBackfillSince is used when no discovery cursor exists yet: scan
+// essentially all history, claim matching trigger comments, then lock the
+// cursor to "now". GitHub rejects year-0001 timestamps, so pick a date before
+// public GitHub issues existed. A var so tests can shrink the window if needed.
+var prReviewBackfillSince = time.Date(2008, 1, 1, 0, 0, 0, 0, time.UTC)
+
 var retryablePushInitialBackoff = time.Second
 var retryablePushMaxBackoff = time.Minute
 
@@ -1225,18 +1231,11 @@ func (m *Manager) pollReviewTriggers(ctx context.Context) {
 		return
 	}
 	now := time.Now().UTC()
-	cursor := now.Add(-prReviewLag)
-	if raw, ok, err := m.store.GetMeta(prReviewCursorKey); err != nil {
+	since, _, err := m.reviewTriggerSince()
+	if err != nil {
 		log.Printf("PR review trigger poll: get cursor: %v", err)
 		return
-	} else if ok {
-		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-			cursor = t
-		} else {
-			log.Printf("PR review trigger poll: bad cursor %q: %v", raw, err)
-		}
 	}
-	since := cursor.Add(-prReviewLag)
 
 	allOK := true
 	for _, prov := range m.registry.All() {
@@ -1280,10 +1279,32 @@ func (m *Manager) pollReviewTriggers(ctx context.Context) {
 		}
 	}
 	if allOK {
+		// Lock the watermark only after a complete successful scan (including
+		// the first full backfill). Failures leave meta unset/unchanged so the
+		// next tick retries the same window.
 		if err := m.store.PutMeta(prReviewCursorKey, now.Format(time.RFC3339Nano)); err != nil {
 			log.Printf("PR review trigger poll: advance cursor: %v", err)
 		}
 	}
+}
+
+// reviewTriggerSince returns the lower bound for PR/comment discovery.
+// No stored cursor → full backfill from prReviewBackfillSince ("start empty").
+// Stored cursor → cursor minus prReviewLag (overlap for search lag).
+func (m *Manager) reviewTriggerSince() (since time.Time, mode string, err error) {
+	raw, ok, err := m.store.GetMeta(prReviewCursorKey)
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	if !ok {
+		return prReviewBackfillSince, "backfill", nil
+	}
+	cursor, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		log.Printf("PR review trigger poll: bad cursor %q: %v; falling back to full backfill", raw, err)
+		return prReviewBackfillSince, "backfill", nil
+	}
+	return cursor.Add(-prReviewLag), "incremental", nil
 }
 
 // parseReviewTrigger matches either the configured trigger by itself or the
