@@ -108,3 +108,37 @@ func TestSQLitePersistsAcrossReopen(t *testing.T) {
 		t.Fatalf("after reopen: %+v", got)
 	}
 }
+
+func TestSQLiteIssueClaimIsUnique(t *testing.T) {
+	st := newTestStore(t, filepath.Join(t.TempDir(), "s.db"))
+	now := time.Now().UTC()
+	first := session.Session{
+		ID: "first", Provider: "github", Owner: "owner", Repo: "repo",
+		IssueNumber: 42, Status: session.StatusWorking, CreatedAt: now,
+	}
+	if err := st.Put(first); err != nil {
+		t.Fatal(err)
+	}
+
+	duplicate := first
+	duplicate.ID = "duplicate"
+	if err := st.Put(duplicate); err == nil {
+		t.Fatal("a second session should not be able to claim the same issue")
+	}
+
+	got, ok, err := st.GetByIssue("github", "owner", "repo", 42)
+	if err != nil || !ok {
+		t.Fatalf("GetByIssue: ok=%v err=%v", ok, err)
+	}
+	if got.ID != first.ID {
+		t.Fatalf("GetByIssue returned session %q, want %q", got.ID, first.ID)
+	}
+
+	// Issue numbers are repository-local, so the same number in another repo
+	// remains a distinct claim.
+	otherRepo := duplicate
+	otherRepo.Repo = "other"
+	if err := st.Put(otherRepo); err != nil {
+		t.Fatalf("claim same issue number in another repo: %v", err)
+	}
+}

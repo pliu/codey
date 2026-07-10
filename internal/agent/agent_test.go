@@ -167,6 +167,42 @@ func TestCodexCumulativeUsagePricesEachIncrementAtCurrentModel(t *testing.T) {
 	}
 }
 
+func TestCodexTokenPrices(t *testing.T) {
+	// Standard API text-token prices per 1M tokens, verified against the
+	// official OpenAI model pages. Pro models have no cached-input discount.
+	want := map[string]codexTokenPrice{
+		"gpt-5.6-sol":   {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
+		"gpt-5.6-terra": {InputPerM: 2.5, CachedInputPerM: 0.25, OutputPerM: 15},
+		"gpt-5.6-luna":  {InputPerM: 1, CachedInputPerM: 0.1, OutputPerM: 6},
+		"gpt-5.5":       {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
+		"gpt-5.5-pro":   {InputPerM: 30, CachedInputPerM: 30, OutputPerM: 180},
+		"gpt-5.4":       {InputPerM: 2.5, CachedInputPerM: 0.25, OutputPerM: 15},
+		"gpt-5.4-mini":  {InputPerM: 0.75, CachedInputPerM: 0.075, OutputPerM: 4.5},
+		"gpt-5.4-nano":  {InputPerM: 0.2, CachedInputPerM: 0.02, OutputPerM: 1.25},
+		"gpt-5.4-pro":   {InputPerM: 30, CachedInputPerM: 30, OutputPerM: 180},
+		"gpt-5.2":       {InputPerM: 1.75, CachedInputPerM: 0.175, OutputPerM: 14},
+		"gpt-5.2-pro":   {InputPerM: 21, CachedInputPerM: 21, OutputPerM: 168},
+		"gpt-5.1":       {InputPerM: 1.25, CachedInputPerM: 0.125, OutputPerM: 10},
+		"gpt-5":         {InputPerM: 1.25, CachedInputPerM: 0.125, OutputPerM: 10},
+		"gpt-5-mini":    {InputPerM: 0.25, CachedInputPerM: 0.025, OutputPerM: 2},
+		"gpt-5-nano":    {InputPerM: 0.05, CachedInputPerM: 0.005, OutputPerM: 0.4},
+		"gpt-5-pro":     {InputPerM: 15, CachedInputPerM: 15, OutputPerM: 120},
+		"gpt-4.1":       {InputPerM: 2, CachedInputPerM: 0.5, OutputPerM: 8},
+		"gpt-4.1-mini":  {InputPerM: 0.4, CachedInputPerM: 0.1, OutputPerM: 1.6},
+		"gpt-4.1-nano":  {InputPerM: 0.1, CachedInputPerM: 0.025, OutputPerM: 0.4},
+		"o3":            {InputPerM: 2, CachedInputPerM: 0.5, OutputPerM: 8},
+		"o4-mini":       {InputPerM: 1.1, CachedInputPerM: 0.275, OutputPerM: 4.4},
+	}
+	if len(codexTokenPrices) != len(want) {
+		t.Fatalf("price table has %d entries, want %d", len(codexTokenPrices), len(want))
+	}
+	for model, wantPrice := range want {
+		if got := codexTokenPrices[model]; got != wantPrice {
+			t.Errorf("%s price = %+v, want %+v", model, got, wantPrice)
+		}
+	}
+}
+
 func TestCodexUnknownModelLeavesCostZero(t *testing.T) {
 	_, _, cost, errMsg := parseCodexOutput([]byte(`
 {"type":"thread.started","thread_id":"th-1"}

@@ -67,6 +67,7 @@ func (st *SQLite) migrate() error {
 		{"provider", "TEXT"},
 		{"owner", "TEXT"},
 		{"repo", "TEXT"},
+		{"issue_number", "INTEGER"},
 		{"review_trigger_comment_id", "INTEGER"},
 	} {
 		ok, err := st.hasColumn("sessions", c.name)
@@ -81,6 +82,12 @@ func (st *SQLite) migrate() error {
 	}
 	if err := st.backfillSessionColumns(); err != nil {
 		return err
+	}
+	if _, err := st.db.Exec(`
+		CREATE UNIQUE INDEX IF NOT EXISTS sessions_issue_unique
+		ON sessions(provider, owner, repo, issue_number)
+		WHERE issue_number IS NOT NULL`); err != nil {
+		return fmt.Errorf("create issue index: %w", err)
 	}
 	if _, err := st.db.Exec(`
 		CREATE UNIQUE INDEX IF NOT EXISTS sessions_review_trigger_unique
@@ -141,10 +148,10 @@ func (st *SQLite) backfillSessionColumns() error {
 	for _, r := range rowsToUpdate {
 		if _, err := st.db.Exec(`
 			UPDATE sessions
-			SET provider = ?, owner = ?, repo = ?, review_trigger_comment_id = ?
+			SET provider = ?, owner = ?, repo = ?, issue_number = ?, review_trigger_comment_id = ?
 			WHERE id = ?`,
 			nullString(r.s.Provider), nullString(r.s.Owner), nullString(r.s.Repo),
-			nullReviewTriggerID(r.s), r.id); err != nil {
+			nullIssueNumber(r.s), nullReviewTriggerID(r.s), r.id); err != nil {
 			return fmt.Errorf("backfill session %s: %w", r.id, err)
 		}
 	}
@@ -188,22 +195,42 @@ func (st *SQLite) Get(id string) (session.Session, bool, error) {
 	return s, true, nil
 }
 
+func (st *SQLite) GetByIssue(provider, owner, repo string, issueNumber int) (session.Session, bool, error) {
+	var data string
+	err := st.db.QueryRow(`
+		SELECT data FROM sessions
+		WHERE provider = ? AND owner = ? AND repo = ? AND issue_number = ?`,
+		provider, owner, repo, issueNumber).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return session.Session{}, false, nil
+	}
+	if err != nil {
+		return session.Session{}, false, fmt.Errorf("get session for issue %s:%s/%s#%d: %w", provider, owner, repo, issueNumber, err)
+	}
+	var s session.Session
+	if err := json.Unmarshal([]byte(data), &s); err != nil {
+		return session.Session{}, false, fmt.Errorf("decode session for issue %s:%s/%s#%d: %w", provider, owner, repo, issueNumber, err)
+	}
+	return s, true, nil
+}
+
 func (st *SQLite) Put(s session.Session) error {
 	data, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
 	_, err = st.db.Exec(`
-		INSERT INTO sessions (id, data, created_at, provider, owner, repo, review_trigger_comment_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO sessions (id, data, created_at, provider, owner, repo, issue_number, review_trigger_comment_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			data = excluded.data,
 			provider = excluded.provider,
 			owner = excluded.owner,
 			repo = excluded.repo,
+			issue_number = excluded.issue_number,
 			review_trigger_comment_id = excluded.review_trigger_comment_id`,
 		s.ID, string(data), s.CreatedAt.UTC().Format(time.RFC3339Nano),
-		nullString(s.Provider), nullString(s.Owner), nullString(s.Repo), nullReviewTriggerID(s))
+		nullString(s.Provider), nullString(s.Owner), nullString(s.Repo), nullIssueNumber(s), nullReviewTriggerID(s))
 	if err != nil {
 		return fmt.Errorf("put session %s: %w", s.ID, err)
 	}
@@ -239,10 +266,10 @@ func (st *SQLite) Update(id string, fn func(*session.Session)) error {
 	}
 	if _, err := tx.Exec(`
 		UPDATE sessions
-		SET data = ?, provider = ?, owner = ?, repo = ?, review_trigger_comment_id = ?
+		SET data = ?, provider = ?, owner = ?, repo = ?, issue_number = ?, review_trigger_comment_id = ?
 		WHERE id = ?`,
 		string(updated), nullString(s.Provider), nullString(s.Owner), nullString(s.Repo),
-		nullReviewTriggerID(s), id); err != nil {
+		nullIssueNumber(s), nullReviewTriggerID(s), id); err != nil {
 		return fmt.Errorf("update session %s: %w", id, err)
 	}
 	return tx.Commit()
@@ -272,6 +299,10 @@ func (st *SQLite) PutMeta(key, value string) error {
 
 func nullString(v string) sql.NullString {
 	return sql.NullString{String: v, Valid: v != ""}
+}
+
+func nullIssueNumber(s session.Session) sql.NullInt64 {
+	return sql.NullInt64{Int64: int64(s.IssueNumber), Valid: s.IssueNumber != 0}
 }
 
 func nullReviewTriggerID(s session.Session) sql.NullInt64 {

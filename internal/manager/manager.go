@@ -803,8 +803,9 @@ func (m *Manager) runInitialTask(id string) {
 	log.Printf("session %s: opened PR %s/%s#%d %s", id, s.Owner, s.Repo, num, url)
 }
 
-// createIssueSession starts an issue-driven session for a labeled issue.
-func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (session.Session, error) {
+// createIssueSession atomically claims a labeled issue. claimed is false when
+// another session already owns the issue.
+func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (session.Session, bool, error) {
 	id := newID()
 	now := time.Now().UTC()
 	body := iss.Title
@@ -830,11 +831,13 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 		UpdatedAt:         now,
 	}
 	if err := m.store.Put(s); err != nil {
-		return session.Session{}, err
+		if isDuplicateClaim(err) {
+			return session.Session{}, false, nil
+		}
+		return session.Session{}, false, err
 	}
 	log.Printf("session %s: created for issue %s/%s#%d", id, iss.Owner, iss.Repo, iss.Number)
-	m.startInitial(id)
-	return s, nil
+	return s, true, nil
 }
 
 // handleIssueTurn runs one agent turn for an issue-driven session: clone,
@@ -1132,17 +1135,6 @@ func (m *Manager) pollIssues(ctx context.Context) {
 	if m.cfg.IssueLabel == "" {
 		return
 	}
-	sessions, err := m.store.List()
-	if err != nil {
-		log.Printf("issue poll: list sessions: %v", err)
-		return
-	}
-	byIssue := map[string]session.Session{}
-	for _, s := range sessions {
-		if s.IssueNumber != 0 {
-			byIssue[issueKey(s.Provider, s.Owner, s.Repo, s.IssueNumber)] = s
-		}
-	}
 	for _, prov := range m.registry.All() {
 		issues, err := prov.SearchOpenIssuesByLabel(ctx, m.cfg.IssueLabel)
 		if err != nil {
@@ -1150,8 +1142,22 @@ func (m *Manager) pollIssues(ctx context.Context) {
 			continue
 		}
 		for _, iss := range issues {
-			key := issueKey(prov.Name(), iss.Owner, iss.Repo, iss.Number)
-			if existing, ok := byIssue[key]; ok {
+			s, claimed, err := m.createIssueSession(prov, iss)
+			if err != nil {
+				log.Printf("create issue session for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
+				continue
+			}
+			if claimed {
+				m.startInitial(s.ID)
+				continue
+			}
+
+			existing, ok, err := m.store.GetByIssue(prov.Name(), iss.Owner, iss.Repo, iss.Number)
+			if err != nil {
+				log.Printf("get existing issue session for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
+				continue
+			}
+			if ok {
 				// One session per issue — never create a second. If that
 				// session has finished but the issue still carries the label,
 				// the earlier label cleanup didn't take; strip it now
@@ -1161,18 +1167,9 @@ func (m *Manager) pollIssues(ctx context.Context) {
 						log.Printf("remove stale label from %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
 					}
 				}
-				continue
-			}
-			byIssue[key] = session.Session{IssueNumber: iss.Number} // mark seen within this tick
-			if _, err := m.createIssueSession(prov, iss); err != nil {
-				log.Printf("create issue session for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
 			}
 		}
 	}
-}
-
-func issueKey(provider, owner, repo string, number int) string {
-	return fmt.Sprintf("%s:%s/%s#%d", provider, owner, repo, number)
 }
 
 func (m *Manager) pollReviewTriggers(ctx context.Context) {
@@ -1273,7 +1270,7 @@ func (m *Manager) createReviewSession(ctx context.Context, prov hosting.Provider
 		UpdatedAt:              now,
 	}
 	if err := m.store.Put(s); err != nil {
-		if isDuplicateReviewClaim(err) {
+		if isDuplicateClaim(err) {
 			return session.Session{}, false, nil
 		}
 		return session.Session{}, false, err
@@ -1282,7 +1279,7 @@ func (m *Manager) createReviewSession(ctx context.Context, prov hosting.Provider
 	return s, true, nil
 }
 
-func isDuplicateReviewClaim(err error) bool {
+func isDuplicateClaim(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unique")
 }
 
