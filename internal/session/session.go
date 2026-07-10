@@ -149,7 +149,7 @@ type Comment struct {
 }
 
 // Review is a structured pull request review to submit to the hosting
-// provider. Event should be COMMENT, REQUEST_CHANGES, or APPROVE.
+// provider. Event is always COMMENT (never APPROVE or REQUEST_CHANGES).
 type Review struct {
 	Body     string
 	Event    string

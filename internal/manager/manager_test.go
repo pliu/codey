@@ -1182,6 +1182,53 @@ func TestParseReviewTrigger(t *testing.T) {
 	}
 }
 
+func TestParseReviewResultAlwaysComment(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{name: "no event field", raw: `{"summary":"Looks fine.","comments":[]}`},
+		{name: "explicit comment", raw: `{"event":"COMMENT","summary":"Looks fine.","comments":[]}`},
+		{name: "request changes ignored", raw: `{"event":"REQUEST_CHANGES","summary":"Please fix.","comments":[]}`},
+		{name: "approve ignored", raw: `{"event":"APPROVE","summary":"LGTM","comments":[]}`},
+		{name: "lowercase approve ignored", raw: `{"event":"approve","summary":"LGTM","comments":[]}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseReviewResult(tt.raw)
+			if err != nil {
+				t.Fatalf("parseReviewResult: %v", err)
+			}
+			if got.Event != "COMMENT" {
+				t.Fatalf("Event = %q, want COMMENT", got.Event)
+			}
+		})
+	}
+}
+
+func TestValidateReviewAlwaysComment(t *testing.T) {
+	diffLines := map[string]map[int]bool{
+		"a.go": {10: true},
+	}
+	for _, event := range []string{"", "COMMENT", "REQUEST_CHANGES", "APPROVE", "approve", "bogus"} {
+		t.Run(event, func(t *testing.T) {
+			got := validateReview(session.Review{
+				Event: event,
+				Body:  "summary",
+				Comments: []session.ReviewComment{
+					{Path: "a.go", Line: 10, Body: "nits"},
+				},
+			}, diffLines)
+			if got.Event != "COMMENT" {
+				t.Fatalf("Event = %q, want COMMENT", got.Event)
+			}
+			if len(got.Comments) != 1 {
+				t.Fatalf("valid comment dropped: %+v", got.Comments)
+			}
+		})
+	}
+}
+
 func TestCreateReviewSessionAgentSelection(t *testing.T) {
 	tests := []struct {
 		name          string

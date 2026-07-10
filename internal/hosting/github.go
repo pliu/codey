@@ -238,14 +238,11 @@ func (c *GitHub) PRDiffLines(ctx context.Context, owner, repo string, number int
 }
 
 func (c *GitHub) PostReview(ctx context.Context, owner, repo string, number int, headSHA string, review session.Review) error {
-	event := strings.ToUpper(strings.TrimSpace(review.Event))
-	if event == "" {
-		event = "COMMENT"
-	}
+	// Always submit as COMMENT so codey never approves or requests changes.
 	req := &github.PullRequestReviewRequest{
 		CommitID: github.Ptr(headSHA),
 		Body:     github.Ptr(review.Body),
-		Event:    github.Ptr(event),
+		Event:    github.Ptr("COMMENT"),
 	}
 	for _, cm := range review.Comments {
 		side := strings.ToUpper(strings.TrimSpace(cm.Side))
