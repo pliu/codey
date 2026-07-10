@@ -48,7 +48,7 @@ Notes:
 
 ## PR review triggers
 
-If `PR_REVIEW_TRIGGER` is set, every poll tick codey also searches open PRs for a matching **top-level PR conversation comment** by `PR_REVIEW_AUTHOR` (or the authenticated GitHub user when unset). Each matching comment creates a one-shot review session: codey clones the PR head, asks the agent for a structured review, validates inline comment locations against the PR diff, and submits one GitHub PR review. Review sessions end after posting and do not watch the PR afterward.
+If `PR_REVIEW_TRIGGER` is set, every poll tick codey also searches open PRs for a matching **top-level PR conversation comment** by `PR_REVIEW_AUTHOR` (or the authenticated GitHub user when unset). With the usual `/codey review` trigger, use `/codey review <agent>` to select a configured agent for that review. The bare trigger randomly selects a non-throttled agent, and an unknown agent name falls back to the same automatic selection. Each matching comment creates a one-shot review session: codey clones the PR head, asks the selected agent for a structured review, validates inline comment locations against the PR diff, and submits one GitHub PR review. Review sessions end after posting and do not watch the PR afterward.
 
 The discovery cursor is stored in SQLite and re-queries with a 5-minute overlap to tolerate GitHub search lag. The trigger comment ID is stored on the review session and indexed, so the same comment cannot trigger duplicate review sessions. The submitted review body carries a hidden session marker; if codey restarts after posting the review but before marking the session complete, startup recovery detects the marker and finishes the session without posting again.
 
@@ -85,7 +85,7 @@ Configuration (env vars):
 | `CODEX_MODEL` | *(codex default)* | Optional model override for Codex |
 | `GROK_MODEL` | *(grok default)* | Optional model override for Grok |
 | `ISSUE_LABEL` | `codey` | Label that makes codey pick up an issue (empty disables issue watching) |
-| `PR_REVIEW_TRIGGER` | *(unset)* | Top-level PR comment text that triggers a one-shot codey review (unset disables review triggers) |
+| `PR_REVIEW_TRIGGER` | *(unset)* | Top-level PR comment command that triggers a one-shot codey review; append a configured agent name to select it (unset disables review triggers) |
 | `PR_REVIEW_AUTHOR` | authenticated GitHub user | GitHub login allowed to trigger PR reviews |
 | `MAX_CONSECUTIVE_ERRORS` | `5` | Consecutive failures (initial task or poll) before a session is marked `error` |
 | `MAX_CONCURRENCY` | `1` | Max sessions per agent running at once (`0` = unlimited) |

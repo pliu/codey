@@ -1248,10 +1248,11 @@ func (m *Manager) pollReviewTriggers(ctx context.Context) {
 				continue
 			}
 			for _, cm := range comments {
-				if cm.Author != author || strings.TrimSpace(cm.Body) != trigger {
+				requestedAgent, matches := parseReviewTrigger(cm.Body, trigger)
+				if cm.Author != author || !matches {
 					continue
 				}
-				s, claimed, err := m.createReviewSession(ctx, prov, pr, cm)
+				s, claimed, err := m.createReviewSession(ctx, prov, pr, cm, requestedAgent)
 				if err != nil {
 					log.Printf("create review session for %s/%s#%d comment %d: %v", pr.Owner, pr.Repo, pr.Number, cm.ID, err)
 					continue
@@ -1269,7 +1270,28 @@ func (m *Manager) pollReviewTriggers(ctx context.Context) {
 	}
 }
 
-func (m *Manager) createReviewSession(ctx context.Context, prov hosting.Provider, pr session.PullRequest, cm session.Comment) (session.Session, bool, error) {
+// parseReviewTrigger matches either the configured trigger by itself or the
+// trigger followed by an agent name. Requiring whitespace before the optional
+// name prevents a comment such as "/codey reviewer" from matching a
+// "/codey review" trigger.
+func parseReviewTrigger(body, trigger string) (requestedAgent string, matches bool) {
+	body = strings.TrimSpace(body)
+	trigger = strings.TrimSpace(trigger)
+	if body == trigger {
+		return "", true
+	}
+	rest, ok := strings.CutPrefix(body, trigger)
+	if !ok {
+		return "", false
+	}
+	withoutLeadingSpace := strings.TrimLeft(rest, " \t\r\n")
+	if withoutLeadingSpace == rest {
+		return "", false
+	}
+	return strings.TrimSpace(withoutLeadingSpace), true
+}
+
+func (m *Manager) createReviewSession(ctx context.Context, prov hosting.Provider, pr session.PullRequest, cm session.Comment, requestedAgent string) (session.Session, bool, error) {
 	state, headSHA, err := prov.PRInfo(ctx, pr.Owner, pr.Repo, pr.Number)
 	if err != nil {
 		return session.Session{}, false, err
@@ -1279,13 +1301,21 @@ func (m *Manager) createReviewSession(ctx context.Context, prov hosting.Provider
 	}
 	id := newID()
 	now := time.Now().UTC()
+	autoSelected := requestedAgent == ""
+	if requestedAgent != "" {
+		if _, err := m.agents.Get(requestedAgent); err != nil {
+			log.Printf("PR review trigger comment %d requested unknown agent %q; selecting an available agent", cm.ID, requestedAgent)
+			requestedAgent = ""
+			autoSelected = true
+		}
+	}
 	s := session.Session{
 		ID:                     id,
 		Mode:                   session.ModeReview,
 		RepoURL:                pr.Owner + "/" + pr.Repo,
 		Provider:               prov.Name(),
-		Agent:                  m.pickAgent(""),
-		AgentAutoSelected:      true,
+		Agent:                  m.pickAgent(requestedAgent),
+		AgentAutoSelected:      autoSelected,
 		Owner:                  pr.Owner,
 		Repo:                   pr.Repo,
 		Prompt:                 fmt.Sprintf("Review pull request %s/%s#%d after trigger comment %d.", pr.Owner, pr.Repo, pr.Number, cm.ID),
