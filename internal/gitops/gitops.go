@@ -72,6 +72,18 @@ func Clone(url, dir, branch string) error {
 	return err
 }
 
+func ClonePullRequest(url, dir string, number int) error {
+	if err := Clone(url, dir, ""); err != nil {
+		return err
+	}
+	branch := fmt.Sprintf("codey-review-pr-%d", number)
+	ref := fmt.Sprintf("pull/%d/head:%s", number, branch)
+	if _, err := run(dir, "fetch", "origin", ref); err != nil {
+		return err
+	}
+	return Checkout(dir, branch)
+}
+
 func CurrentBranch(dir string) (string, error) {
 	return run(dir, "rev-parse", "--abbrev-ref", "HEAD")
 }

@@ -47,6 +47,20 @@ type Provider interface {
 	// PRInfo returns the PR's state (PROpen/PRMerged/PRClosed) and its
 	// current head commit SHA.
 	PRInfo(ctx context.Context, owner, repo string, number int) (state, headSHA string, err error)
+	// SearchOpenPRsByComment finds open PRs whose top-level conversation
+	// comments match trigger/commenter/update filters.
+	SearchOpenPRsByComment(ctx context.Context, trigger, commenter string, updatedSince time.Time) ([]session.PullRequest, error)
+	// ListPRConversationCommentsSince returns top-level PR conversation
+	// comments created strictly after since, oldest first.
+	ListPRConversationCommentsSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Comment, error)
+	// PRDiffLines returns final-file line numbers that can receive inline
+	// review comments, keyed by path.
+	PRDiffLines(ctx context.Context, owner, repo string, number int) (map[string]map[int]bool, error)
+	// PostReview submits a pull request review.
+	PostReview(ctx context.Context, owner, repo string, number int, headSHA string, review session.Review) error
+	// ReviewWithMarkerExists reports whether a submitted review body already
+	// carries marker.
+	ReviewWithMarkerExists(ctx context.Context, owner, repo string, number int, marker string) (bool, error)
 	// ListFeedbackSince returns comments and reviews on a PR created strictly
 	// after since, oldest first.
 	ListFeedbackSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Feedback, error)

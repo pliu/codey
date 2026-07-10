@@ -32,23 +32,28 @@ import (
 // so clone/push in the manager hit a real git remote while the PR surface is
 // scripted by the test.
 type fakeProvider struct {
-	bare                string // clone URL: path of the local bare repo
-	state               string // PRInfo state
-	headSHA             string // PRInfo head
-	prInfoErr           error  // when set, PRInfo returns this error
-	feedback            []session.Feedback
-	commits             []session.Commit // CompareCommits result
-	posted              []string
-	prCount             int
-	prBodies            []string // captured PR bodies
-	createPRStarted     chan struct{}
-	continueCreatePR    chan struct{}
-	searchIssues        []session.Issue
-	issueState          string // IssueState ("" = open)
-	issueComments       []session.Feedback
-	removedLabels       []string
-	postCommentStarted  chan struct{}
-	continuePostComment chan struct{}
+	bare                  string // clone URL: path of the local bare repo
+	state                 string // PRInfo state
+	headSHA               string // PRInfo head
+	prInfoErr             error  // when set, PRInfo returns this error
+	feedback              []session.Feedback
+	commits               []session.Commit // CompareCommits result
+	posted                []string
+	prCount               int
+	prBodies              []string // captured PR bodies
+	createPRStarted       chan struct{}
+	continueCreatePR      chan struct{}
+	searchIssues          []session.Issue
+	issueState            string // IssueState ("" = open)
+	issueComments         []session.Feedback
+	removedLabels         []string
+	postCommentStarted    chan struct{}
+	continuePostComment   chan struct{}
+	searchPRs             []session.PullRequest
+	prComments            []session.Comment
+	diffLines             map[string]map[int]bool
+	postedReviews         []session.Review
+	existingReviewMarkers []string
 }
 
 func (f *fakeProvider) Name() string { return "fake" }
@@ -102,6 +107,38 @@ func (f *fakeProvider) PRInfo(ctx context.Context, owner, repo string, number in
 		return "", "", f.prInfoErr
 	}
 	return f.state, f.headSHA, nil
+}
+func (f *fakeProvider) SearchOpenPRsByComment(ctx context.Context, trigger, commenter string, updatedSince time.Time) ([]session.PullRequest, error) {
+	return f.searchPRs, nil
+}
+func (f *fakeProvider) ListPRConversationCommentsSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Comment, error) {
+	var out []session.Comment
+	for _, cm := range f.prComments {
+		if cm.CreatedAt.After(since) {
+			out = append(out, cm)
+		}
+	}
+	return out, nil
+}
+func (f *fakeProvider) PRDiffLines(ctx context.Context, owner, repo string, number int) (map[string]map[int]bool, error) {
+	return f.diffLines, nil
+}
+func (f *fakeProvider) PostReview(ctx context.Context, owner, repo string, number int, headSHA string, review session.Review) error {
+	f.postedReviews = append(f.postedReviews, review)
+	return nil
+}
+func (f *fakeProvider) ReviewWithMarkerExists(ctx context.Context, owner, repo string, number int, marker string) (bool, error) {
+	for _, m := range f.existingReviewMarkers {
+		if m == marker {
+			return true, nil
+		}
+	}
+	for _, r := range f.postedReviews {
+		if strings.Contains(r.Body, marker) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 func (f *fakeProvider) ListFeedbackSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Feedback, error) {
 	var out []session.Feedback
@@ -176,6 +213,21 @@ func seedOrigin(t *testing.T, dir string) string {
 	gitT(t, seed, "-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-m", "seed")
 	gitT(t, seed, "push", "-u", "origin", "main")
 	return bare
+}
+
+func seedPullRef(t *testing.T, bare string, number int) string {
+	t.Helper()
+	work := filepath.Join(t.TempDir(), "pr")
+	gitT(t, "", "clone", bare, work)
+	gitT(t, work, "checkout", "-B", "feature")
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("# seed\n\nreview me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, work, "add", "-A")
+	gitT(t, work, "-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-m", "feature")
+	sha := gitOut(t, work, "rev-parse", "HEAD")
+	gitT(t, work, "push", "origin", fmt.Sprintf("HEAD:refs/pull/%d/head", number))
+	return sha
 }
 
 func rejectPushesWithMessage(t *testing.T, bare, message string) {
@@ -770,6 +822,125 @@ func TestCommentsFilteredByMarkerNotAuthor(t *testing.T) {
 	}
 	if strings.Contains(gotPrompt, commentMarker) {
 		t.Fatal("marker-stamped comment should be filtered out")
+	}
+}
+
+func TestPRReviewTriggerCreatesSessionAndPostsStructuredReviewOnce(t *testing.T) {
+	dir := t.TempDir()
+	bare := seedOrigin(t, dir)
+	head := seedPullRef(t, bare, 1)
+	now := time.Now().UTC()
+	fake := &fakeProvider{
+		bare:    bare,
+		state:   hosting.PROpen,
+		headSHA: head,
+		searchPRs: []session.PullRequest{{
+			Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1",
+		}},
+		prComments: []session.Comment{{
+			ID: 101, Author: "codey-bot", Body: "/codey review", CreatedAt: now,
+		}},
+		diffLines: map[string]map[int]bool{"README.md": {1: true}},
+	}
+	m, st := newTestManager(t, fake)
+	m.cfg.PRReviewTrigger = "/codey review"
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		if !strings.Contains(prompt, "Produce only valid JSON") {
+			t.Fatalf("review prompt should require JSON:\n%s", prompt)
+		}
+		return &agent.Result{SessionID: "review-1", Result: `{
+			"event": "COMMENT",
+			"summary": "Looks mostly good.",
+			"comments": [
+				{"path":"README.md","line":1,"body":"Consider a clearer heading."},
+				{"path":"README.md","line":999,"body":"This cannot be placed."}
+			]
+		}`}, nil
+	}
+
+	m.PollOnce()
+	var reviewSession session.Session
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := st.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range list {
+			if s.Mode == session.ModeReview {
+				reviewSession = s
+				break
+			}
+		}
+		if reviewSession.ID != "" && reviewSession.Status == session.StatusReviewed {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if reviewSession.Status != session.StatusReviewed {
+		t.Fatalf("review session not completed: %+v", reviewSession)
+	}
+	if reviewSession.ReviewTriggerCommentID != 101 {
+		t.Fatalf("trigger comment id not stored: %+v", reviewSession)
+	}
+	if len(fake.postedReviews) != 1 {
+		t.Fatalf("expected one posted review, got %d", len(fake.postedReviews))
+	}
+	got := fake.postedReviews[0]
+	if got.Event != "COMMENT" || !strings.Contains(got.Body, reviewMarker(reviewSession)) {
+		t.Fatalf("review missing event/marker: %+v", got)
+	}
+	if len(got.Comments) != 1 || got.Comments[0].Path != "README.md" || got.Comments[0].Line != 1 {
+		t.Fatalf("valid inline comment not preserved: %+v", got.Comments)
+	}
+	if !strings.Contains(got.Body, "Unplaced inline comments") || !strings.Contains(got.Body, "This cannot be placed") {
+		t.Fatalf("invalid inline comment not folded into body:\n%s", got.Body)
+	}
+
+	m.PollOnce()
+	if len(fake.postedReviews) != 1 {
+		t.Fatalf("same trigger comment should not post another review, got %d", len(fake.postedReviews))
+	}
+}
+
+func TestPRReviewRecoveryUsesExistingMarker(t *testing.T) {
+	dir := t.TempDir()
+	bare := seedOrigin(t, dir)
+	head := seedPullRef(t, bare, 1)
+	fake := &fakeProvider{bare: bare, state: hosting.PROpen, headSHA: head}
+	m, st := newTestManager(t, fake)
+	now := time.Now().UTC()
+	s := session.Session{
+		ID:                     "review-recover",
+		Mode:                   session.ModeReview,
+		RepoURL:                "owner/repo",
+		Provider:               fake.Name(),
+		Agent:                  "claude",
+		Owner:                  "owner",
+		Repo:                   "repo",
+		Workspace:              filepath.Join(m.cfg.DataDir, "workspaces", "review-recover"),
+		PRNumber:               1,
+		PRURL:                  "http://fake/pr/1",
+		ReviewTriggerCommentID: 202,
+		Status:                 session.StatusWorking,
+		LastHeadSHA:            head,
+		CreatedAt:              now,
+		UpdatedAt:              now,
+	}
+	fake.existingReviewMarkers = []string{reviewMarker(s)}
+	if err := st.Put(s); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.RecoverOnStartup(); err != nil {
+		t.Fatal(err)
+	}
+	cur := waitStatus(t, st, s.ID, session.StatusReviewed)
+	if cur.Status != session.StatusReviewed {
+		t.Fatalf("not recovered: %+v", cur)
+	}
+	if len(fake.postedReviews) != 0 {
+		t.Fatalf("existing marker should avoid duplicate post, got %d reviews", len(fake.postedReviews))
 	}
 }
 

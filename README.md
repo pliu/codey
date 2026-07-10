@@ -46,6 +46,12 @@ Notes:
 - Scope is repos you **own or are an org member of** (the search qualifiers). Repos where you're only an outside collaborator aren't covered yet.
 - Requires the token to have issues read access (the classic `repo` scope covers it).
 
+## PR review triggers
+
+If `PR_REVIEW_TRIGGER` is set, every poll tick codey also searches open PRs for a matching **top-level PR conversation comment** by `PR_REVIEW_AUTHOR` (or the authenticated GitHub user when unset). Each matching comment creates a one-shot review session: codey clones the PR head, asks the agent for a structured review, validates inline comment locations against the PR diff, and submits one GitHub PR review. Review sessions end after posting and do not watch the PR afterward.
+
+The discovery cursor is stored in SQLite and re-queries with a 5-minute overlap to tolerate GitHub search lag. The trigger comment ID is stored on the review session and indexed, so the same comment cannot trigger duplicate review sessions. The submitted review body carries a hidden session marker; if codey restarts after posting the review but before marking the session complete, startup recovery detects the marker and finishes the session without posting again.
+
 ## Requirements
 
 - Go 1.22+
@@ -79,6 +85,8 @@ Configuration (env vars):
 | `CODEX_MODEL` | *(codex default)* | Optional model override for Codex |
 | `GROK_MODEL` | *(grok default)* | Optional model override for Grok |
 | `ISSUE_LABEL` | `codey` | Label that makes codey pick up an issue (empty disables issue watching) |
+| `PR_REVIEW_TRIGGER` | *(unset)* | Top-level PR comment text that triggers a one-shot codey review (unset disables review triggers) |
+| `PR_REVIEW_AUTHOR` | authenticated GitHub user | GitHub login allowed to trigger PR reviews |
 | `MAX_CONSECUTIVE_ERRORS` | `5` | Consecutive failures (initial task or poll) before a session is marked `error` |
 | `MAX_CONCURRENCY` | `1` | Max sessions per agent running at once (`0` = unlimited) |
 | `LIMIT_COOLDOWN` | `1h` | How long to pause an agent after a usage limit when no reset time is reported |
@@ -159,12 +167,15 @@ working -> watching <-> working -> merged | closed
 3. **working (reopened)** — on new activity, the PR branch is re-cloned and the same agent conversation is resumed (`claude --resume`, `codex exec resume`, or `grok --resume`). Comments are addressed (with code changes pushed if needed); external commits are reviewed with feedback only. The agent's reply is posted as a single PR comment, cursors (comment timestamp + head SHA) advance, and the workspace is deleted again.
 4. **merged / closed** — the PR was merged or closed; the session ends.
 
+Review-trigger sessions use a shorter lifecycle: `working -> reviewed | error`. They are displayed as sessions, but they do not enter the normal PR `watching` loop after the review is submitted.
+
 ## Persistence & restart recovery
 
 Sessions are persisted through a `store.Store` interface; the concrete implementation is SQLite (`DATA_DIR/sessions.db`, WAL mode, each session stored as a JSON document keyed by id). Swapping in another backend (Postgres, etc.) means implementing the interface in `internal/store`. On startup:
 
 - Sessions interrupted mid-**initial implementation** are restarted from a fresh clone.
 - Sessions interrupted mid-**work unit** go back to `watching`; cursors only advance on success, so the poller re-discovers and re-handles the same activity. If a crash lost the cursor update after a push, the committer-identity guard recognizes codey's own commits and just advances the cursor instead of re-reviewing them. Retryable push failures, such as network/provider outages, are retried from the same generated workspace with exponential backoff. Recognized non-retryable push failures are surfaced on the PR and in chat, then the cursor advances so codey waits for new activity instead of retrying the same rejected push forever.
+- Sessions interrupted mid-**one-shot PR review** are retried unless the already-submitted review marker is found on GitHub, in which case the session is marked `reviewed` without submitting another review.
 - Agent conversation history is stored by each agent CLI itself (keyed by session id / workspace path), so resume works across restarts and across workspace re-clones.
 
 ## Resource limits & concurrency

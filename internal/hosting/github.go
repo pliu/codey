@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -137,6 +138,151 @@ func (c *GitHub) PRInfo(ctx context.Context, owner, repo string, number int) (st
 	default:
 		return PROpen, headSHA, nil
 	}
+}
+
+func (c *GitHub) SearchOpenPRsByComment(ctx context.Context, trigger, commenter string, updatedSince time.Time) ([]session.PullRequest, error) {
+	scope, err := c.searchScope(ctx)
+	if err != nil {
+		return nil, err
+	}
+	q := fmt.Sprintf(`is:pr is:open in:comments %q commenter:%s updated:>=%s %s`,
+		trigger, commenter, updatedSince.UTC().Format("2006-01-02"), scope)
+
+	var out []session.PullRequest
+	opts := &github.SearchOptions{ListOptions: github.ListOptions{PerPage: 100}}
+	for {
+		res, resp, err := c.gh.Search.Issues(ctx, q, opts)
+		if err != nil {
+			return nil, fmt.Errorf("search PR comments: %w", err)
+		}
+		for _, iss := range res.Issues {
+			if !iss.IsPullRequest() {
+				continue
+			}
+			owner, repo := ownerRepoFromURL(iss.GetRepositoryURL())
+			if owner == "" {
+				continue
+			}
+			out = append(out, session.PullRequest{
+				Owner:   owner,
+				Repo:    repo,
+				Number:  iss.GetNumber(),
+				Title:   iss.GetTitle(),
+				Body:    iss.GetBody(),
+				HTMLURL: iss.GetHTMLURL(),
+			})
+		}
+		if resp.NextPage == 0 {
+			break
+		}
+		opts.Page = resp.NextPage
+	}
+	return out, nil
+}
+
+func (c *GitHub) ListPRConversationCommentsSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Comment, error) {
+	var out []session.Comment
+	opts := &github.IssueListCommentsOptions{
+		Since:       github.Ptr(since),
+		ListOptions: github.ListOptions{PerPage: 100},
+	}
+	for {
+		comments, resp, err := c.gh.Issues.ListComments(ctx, owner, repo, number, opts)
+		if err != nil {
+			return nil, fmt.Errorf("list PR conversation comments: %w", err)
+		}
+		for _, cm := range comments {
+			if !cm.GetCreatedAt().Time.After(since) {
+				continue
+			}
+			out = append(out, session.Comment{
+				ID:        cm.GetID(),
+				Author:    cm.GetUser().GetLogin(),
+				Body:      cm.GetBody(),
+				CreatedAt: cm.GetCreatedAt().Time,
+			})
+		}
+		if resp.NextPage == 0 {
+			break
+		}
+		opts.Page = resp.NextPage
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (c *GitHub) PRDiffLines(ctx context.Context, owner, repo string, number int) (map[string]map[int]bool, error) {
+	out := map[string]map[int]bool{}
+	opts := &github.ListOptions{PerPage: 100}
+	for {
+		files, resp, err := c.gh.PullRequests.ListFiles(ctx, owner, repo, number, opts)
+		if err != nil {
+			return nil, fmt.Errorf("list PR files: %w", err)
+		}
+		for _, f := range files {
+			path := f.GetFilename()
+			if path == "" {
+				continue
+			}
+			lines := parsePatchRightLines(f.GetPatch())
+			if len(lines) > 0 {
+				out[path] = lines
+			}
+		}
+		if resp.NextPage == 0 {
+			break
+		}
+		opts.Page = resp.NextPage
+	}
+	return out, nil
+}
+
+func (c *GitHub) PostReview(ctx context.Context, owner, repo string, number int, headSHA string, review session.Review) error {
+	event := strings.ToUpper(strings.TrimSpace(review.Event))
+	if event == "" {
+		event = "COMMENT"
+	}
+	req := &github.PullRequestReviewRequest{
+		CommitID: github.Ptr(headSHA),
+		Body:     github.Ptr(review.Body),
+		Event:    github.Ptr(event),
+	}
+	for _, cm := range review.Comments {
+		side := strings.ToUpper(strings.TrimSpace(cm.Side))
+		if side == "" {
+			side = "RIGHT"
+		}
+		req.Comments = append(req.Comments, &github.DraftReviewComment{
+			Path: github.Ptr(cm.Path),
+			Line: github.Ptr(cm.Line),
+			Side: github.Ptr(side),
+			Body: github.Ptr(cm.Body),
+		})
+	}
+	if _, _, err := c.gh.PullRequests.CreateReview(ctx, owner, repo, number, req); err != nil {
+		return fmt.Errorf("post PR review: %w", err)
+	}
+	return nil
+}
+
+func (c *GitHub) ReviewWithMarkerExists(ctx context.Context, owner, repo string, number int, marker string) (bool, error) {
+	opts := &github.ListOptions{PerPage: 100}
+	for {
+		reviews, resp, err := c.gh.PullRequests.ListReviews(ctx, owner, repo, number, opts)
+		if err != nil {
+			return false, fmt.Errorf("list PR reviews: %w", err)
+		}
+		for _, r := range reviews {
+			if strings.Contains(r.GetBody(), marker) {
+				return true, nil
+			}
+		}
+		if resp.NextPage == 0 {
+			break
+		}
+		opts.Page = resp.NextPage
+	}
+	return false, nil
 }
 
 // ListFeedbackSince gathers issue comments, inline review comments, and review
@@ -329,6 +475,39 @@ func ownerRepoFromURL(repoURL string) (owner, repo string) {
 		return "", ""
 	}
 	return parts[len(parts)-2], parts[len(parts)-1]
+}
+
+var patchHunkRe = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+
+func parsePatchRightLines(patch string) map[int]bool {
+	lines := map[int]bool{}
+	rightLine := 0
+	inHunk := false
+	for _, line := range strings.Split(patch, "\n") {
+		if m := patchHunkRe.FindStringSubmatch(line); m != nil {
+			n, err := strconv.Atoi(m[1])
+			if err != nil {
+				inHunk = false
+				continue
+			}
+			rightLine = n
+			inHunk = true
+			continue
+		}
+		if !inHunk || line == "" {
+			continue
+		}
+		switch line[0] {
+		case ' ', '+':
+			lines[rightLine] = true
+			rightLine++
+		case '-':
+			// Removed lines have no RIGHT-side line number.
+		default:
+			inHunk = false
+		}
+	}
+	return lines
 }
 
 func (c *GitHub) IssueState(ctx context.Context, owner, repo string, number int) (string, error) {

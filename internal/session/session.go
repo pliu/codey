@@ -8,6 +8,14 @@ import "time"
 type Status string
 
 const (
+	// ModeImplement is the default feature/issue lifecycle: codey implements
+	// work, opens a PR, and watches that PR for follow-up feedback.
+	ModeImplement = "implement"
+	// ModeReview is a one-shot PR review triggered by a top-level PR comment.
+	ModeReview = "review"
+)
+
+const (
 	// StatusWorking: a workspace exists and Claude is running (initial
 	// implementation or a follow-up work unit).
 	StatusWorking Status = "working"
@@ -18,6 +26,8 @@ const (
 	StatusMerged Status = "merged"
 	// StatusClosed: PR closed without merge, or session manually closed.
 	StatusClosed Status = "closed"
+	// StatusReviewed: one-shot PR review was posted and the session is done.
+	StatusReviewed Status = "reviewed"
 	// StatusError: gave up after repeated failures; see Error field.
 	StatusError Status = "error"
 )
@@ -25,6 +35,7 @@ const (
 // Session is the persistent record of one feature request -> PR lifecycle.
 type Session struct {
 	ID       string `json:"id"`
+	Mode     string `json:"mode,omitempty"`
 	RepoURL  string `json:"repo_url"`
 	Provider string `json:"provider"` // hosting provider name, e.g. "github"
 	Agent    string `json:"agent"`    // coding agent name, e.g. "claude", "codex", or "grok"
@@ -32,31 +43,33 @@ type Session struct {
 	// didn't pin one. Such a session may be switched to a different available
 	// agent if its agent is throttled before the first turn establishes a
 	// conversation; a pinned agent is never switched.
-	AgentAutoSelected bool          `json:"agent_auto_selected,omitempty"`
-	Owner             string        `json:"owner"`
-	Repo              string        `json:"repo"`
-	NewRepo           bool          `json:"new_repo,omitempty"`
-	Private           bool          `json:"private,omitempty"`
-	WebhookURL        string        `json:"webhook_url,omitempty"` // per-session notification webhook
-	Prompt            string        `json:"prompt"`
-	BaseBranch        string        `json:"base_branch"`
-	Branch            string        `json:"branch"`
-	Workspace         string        `json:"workspace"`
-	AgentSessionID    string        `json:"agent_session_id,omitempty"`
-	PRNumber          int           `json:"pr_number,omitempty"`
-	PRURL             string        `json:"pr_url,omitempty"`
-	IssueNumber       int           `json:"issue_number,omitempty"` // issue that triggered the session (0 = prompt-driven)
-	IssueURL          string        `json:"issue_url,omitempty"`
-	Status            Status        `json:"status"`
-	LastCheckedAt     time.Time     `json:"last_checked_at"`
-	LastHeadSHA       string        `json:"last_head_sha,omitempty"`
-	ConsecutiveErrors int           `json:"consecutive_errors"`
-	Error             string        `json:"error,omitempty"`
-	TotalCostUSD      float64       `json:"total_cost_usd"`
-	TotalTimeSeconds  float64       `json:"total_time_seconds"`
-	Interactions      []Interaction `json:"interactions,omitempty"`
-	CreatedAt         time.Time     `json:"created_at"`
-	UpdatedAt         time.Time     `json:"updated_at"`
+	AgentAutoSelected      bool          `json:"agent_auto_selected,omitempty"`
+	Owner                  string        `json:"owner"`
+	Repo                   string        `json:"repo"`
+	NewRepo                bool          `json:"new_repo,omitempty"`
+	Private                bool          `json:"private,omitempty"`
+	WebhookURL             string        `json:"webhook_url,omitempty"` // per-session notification webhook
+	Prompt                 string        `json:"prompt"`
+	BaseBranch             string        `json:"base_branch"`
+	Branch                 string        `json:"branch"`
+	Workspace              string        `json:"workspace"`
+	AgentSessionID         string        `json:"agent_session_id,omitempty"`
+	PRNumber               int           `json:"pr_number,omitempty"`
+	PRURL                  string        `json:"pr_url,omitempty"`
+	IssueNumber            int           `json:"issue_number,omitempty"` // issue that triggered the session (0 = prompt-driven)
+	IssueURL               string        `json:"issue_url,omitempty"`
+	ReviewTriggerCommentID int64         `json:"review_trigger_comment_id,omitempty"`
+	ReviewTriggerAuthor    string        `json:"review_trigger_author,omitempty"`
+	Status                 Status        `json:"status"`
+	LastCheckedAt          time.Time     `json:"last_checked_at"`
+	LastHeadSHA            string        `json:"last_head_sha,omitempty"`
+	ConsecutiveErrors      int           `json:"consecutive_errors"`
+	Error                  string        `json:"error,omitempty"`
+	TotalCostUSD           float64       `json:"total_cost_usd"`
+	TotalTimeSeconds       float64       `json:"total_time_seconds"`
+	Interactions           []Interaction `json:"interactions,omitempty"`
+	CreatedAt              time.Time     `json:"created_at"`
+	UpdatedAt              time.Time     `json:"updated_at"`
 }
 
 // Interaction records the cost and elapsed wall time for one completed agent
@@ -115,6 +128,40 @@ type Issue struct {
 	Title   string
 	Body    string
 	HTMLURL string
+}
+
+// PullRequest is an open PR discovered via hosting-provider search.
+type PullRequest struct {
+	Owner   string
+	Repo    string
+	Number  int
+	Title   string
+	Body    string
+	HTMLURL string
+}
+
+// Comment is a top-level issue/PR conversation comment.
+type Comment struct {
+	ID        int64
+	Author    string
+	Body      string
+	CreatedAt time.Time
+}
+
+// Review is a structured pull request review to submit to the hosting
+// provider. Event should be COMMENT, REQUEST_CHANGES, or APPROVE.
+type Review struct {
+	Body     string
+	Event    string
+	Comments []ReviewComment
+}
+
+// ReviewComment is one inline comment in a pull request review.
+type ReviewComment struct {
+	Path string
+	Line int
+	Side string
+	Body string
 }
 
 // Commit is a commit pushed to the PR branch by someone other than codey,

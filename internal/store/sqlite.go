@@ -41,13 +41,114 @@ func NewSQLite(path string) (*SQLite, error) {
 			data       TEXT NOT NULL,
 			created_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS meta (
+			key   TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		)`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("init sqlite schema: %w", err)
 		}
 	}
-	return &SQLite{db: db}, nil
+	st := &SQLite{db: db}
+	if err := st.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return st, nil
+}
+
+func (st *SQLite) migrate() error {
+	for _, c := range []struct {
+		name string
+		typ  string
+	}{
+		{"provider", "TEXT"},
+		{"owner", "TEXT"},
+		{"repo", "TEXT"},
+		{"review_trigger_comment_id", "INTEGER"},
+	} {
+		ok, err := st.hasColumn("sessions", c.name)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			if _, err := st.db.Exec(`ALTER TABLE sessions ADD COLUMN ` + c.name + ` ` + c.typ); err != nil {
+				return fmt.Errorf("add sessions.%s: %w", c.name, err)
+			}
+		}
+	}
+	if err := st.backfillSessionColumns(); err != nil {
+		return err
+	}
+	if _, err := st.db.Exec(`
+		CREATE UNIQUE INDEX IF NOT EXISTS sessions_review_trigger_unique
+		ON sessions(provider, owner, repo, review_trigger_comment_id)
+		WHERE review_trigger_comment_id IS NOT NULL`); err != nil {
+		return fmt.Errorf("create review trigger index: %w", err)
+	}
+	return nil
+}
+
+func (st *SQLite) hasColumn(table, column string) (bool, error) {
+	rows, err := st.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func (st *SQLite) backfillSessionColumns() error {
+	rows, err := st.db.Query(`SELECT id, data FROM sessions`)
+	if err != nil {
+		return fmt.Errorf("backfill sessions: %w", err)
+	}
+	defer rows.Close()
+	type row struct {
+		id string
+		s  session.Session
+	}
+	var rowsToUpdate []row
+	for rows.Next() {
+		var id, data string
+		if err := rows.Scan(&id, &data); err != nil {
+			return err
+		}
+		var s session.Session
+		if err := json.Unmarshal([]byte(data), &s); err != nil {
+			return fmt.Errorf("decode session %s during backfill: %w", id, err)
+		}
+		rowsToUpdate = append(rowsToUpdate, row{id: id, s: s})
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range rowsToUpdate {
+		if _, err := st.db.Exec(`
+			UPDATE sessions
+			SET provider = ?, owner = ?, repo = ?, review_trigger_comment_id = ?
+			WHERE id = ?`,
+			nullString(r.s.Provider), nullString(r.s.Owner), nullString(r.s.Repo),
+			nullReviewTriggerID(r.s), r.id); err != nil {
+			return fmt.Errorf("backfill session %s: %w", r.id, err)
+		}
+	}
+	return nil
 }
 
 func (st *SQLite) List() ([]session.Session, error) {
@@ -93,9 +194,16 @@ func (st *SQLite) Put(s session.Session) error {
 		return err
 	}
 	_, err = st.db.Exec(`
-		INSERT INTO sessions (id, data, created_at) VALUES (?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET data = excluded.data`,
-		s.ID, string(data), s.CreatedAt.UTC().Format(time.RFC3339Nano))
+		INSERT INTO sessions (id, data, created_at, provider, owner, repo, review_trigger_comment_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			data = excluded.data,
+			provider = excluded.provider,
+			owner = excluded.owner,
+			repo = excluded.repo,
+			review_trigger_comment_id = excluded.review_trigger_comment_id`,
+		s.ID, string(data), s.CreatedAt.UTC().Format(time.RFC3339Nano),
+		nullString(s.Provider), nullString(s.Owner), nullString(s.Repo), nullReviewTriggerID(s))
 	if err != nil {
 		return fmt.Errorf("put session %s: %w", s.ID, err)
 	}
@@ -129,10 +237,45 @@ func (st *SQLite) Update(id string, fn func(*session.Session)) error {
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE sessions SET data = ? WHERE id = ?`, string(updated), id); err != nil {
+	if _, err := tx.Exec(`
+		UPDATE sessions
+		SET data = ?, provider = ?, owner = ?, repo = ?, review_trigger_comment_id = ?
+		WHERE id = ?`,
+		string(updated), nullString(s.Provider), nullString(s.Owner), nullString(s.Repo),
+		nullReviewTriggerID(s), id); err != nil {
 		return fmt.Errorf("update session %s: %w", id, err)
 	}
 	return tx.Commit()
+}
+
+func (st *SQLite) GetMeta(key string) (string, bool, error) {
+	var value string
+	err := st.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("get meta %s: %w", key, err)
+	}
+	return value, true, nil
+}
+
+func (st *SQLite) PutMeta(key, value string) error {
+	_, err := st.db.Exec(`
+		INSERT INTO meta (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	if err != nil {
+		return fmt.Errorf("put meta %s: %w", key, err)
+	}
+	return nil
+}
+
+func nullString(v string) sql.NullString {
+	return sql.NullString{String: v, Valid: v != ""}
+}
+
+func nullReviewTriggerID(s session.Session) sql.NullInt64 {
+	return sql.NullInt64{Int64: s.ReviewTriggerCommentID, Valid: s.ReviewTriggerCommentID != 0}
 }
 
 func (st *SQLite) Close() error {

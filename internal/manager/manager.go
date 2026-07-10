@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -41,6 +42,11 @@ const commentMarker = "<!-- codey -->"
 // PRs with no pending inline comments are unaffected. See checkSession.
 const reviewCommentBatchWindow = 15 * time.Minute
 
+const (
+	prReviewCursorKey = "pr_review_trigger_cursor"
+	prReviewLag       = 5 * time.Minute
+)
+
 var retryablePushInitialBackoff = time.Second
 var retryablePushMaxBackoff = time.Minute
 
@@ -52,6 +58,8 @@ type Config struct {
 	AgentTimeout         time.Duration
 	MaxConsecutiveErrors int
 	IssueLabel           string        // watch issues with this label ("" disables)
+	PRReviewTrigger      string        // top-level PR comment trigger ("" disables)
+	PRReviewAuthor       string        // GitHub login allowed to trigger PR reviews ("" = authenticated user)
 	MaxConcurrency       int           // max sessions per agent running at once; 0 = unlimited
 	LimitCooldown        time.Duration // pause length when an agent's limit reset time is unknown
 	NotifyAllEvents      bool          // deliver all events, not just attention-needed events
@@ -220,7 +228,7 @@ func recordInteraction(s *session.Session, kind string, started, completed time.
 }
 
 func isTerminal(st session.Status) bool {
-	return st == session.StatusMerged || st == session.StatusClosed
+	return st == session.StatusMerged || st == session.StatusClosed || st == session.StatusReviewed
 }
 
 func (m *Manager) updateIfStatus(id string, want session.Status, fn func(*session.Session)) (bool, error) {
@@ -318,6 +326,7 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 	now := time.Now().UTC()
 	s := session.Session{
 		ID:                id,
+		Mode:              session.ModeImplement,
 		RepoURL:           p.RepoURL,
 		Provider:          prov.Name(),
 		Agent:             m.pickAgent(p.Agent),
@@ -375,6 +384,176 @@ func (m *Manager) startInitial(id string) {
 		}()
 		m.runInitialTask(id)
 	}()
+}
+
+func (m *Manager) startReview(id string) {
+	s, ok, err := m.store.Get(id)
+	if err != nil || !ok {
+		return
+	}
+	if s.Mode != session.ModeReview || s.Status != session.StatusWorking {
+		return
+	}
+	g := m.gateFor(m.agentName(s))
+	m.initialMu.Lock()
+	if m.initialInflight[id] {
+		m.initialMu.Unlock()
+		return
+	}
+	if !g.acquire() {
+		m.initialMu.Unlock()
+		return
+	}
+	m.initialInflight[id] = true
+	m.initialMu.Unlock()
+	go func() {
+		defer func() {
+			g.release()
+			m.initialMu.Lock()
+			delete(m.initialInflight, id)
+			m.initialMu.Unlock()
+		}()
+		m.runReviewTask(id)
+	}()
+}
+
+func (m *Manager) runReviewTask(id string) {
+	ctx := context.Background()
+	fail := func(err error) {
+		gaveUp := false
+		updated, _ := m.updateUnlessTerminal(id, func(s *session.Session) {
+			s.ConsecutiveErrors++
+			if s.ConsecutiveErrors >= m.cfg.MaxConsecutiveErrors {
+				s.Status = session.StatusError
+				s.Error = gitops.RedactToken(err.Error())
+				gaveUp = true
+			}
+		})
+		if !updated {
+			return
+		}
+		if !gaveUp {
+			log.Printf("session %s: PR review failed, will retry: %v", id, err)
+			return
+		}
+		log.Printf("session %s: PR review failed, giving up after %d attempts: %v", id, m.cfg.MaxConsecutiveErrors, err)
+		if cur, ok, _ := m.store.Get(id); ok {
+			m.emit(ctx, cur, session.EventError, "PR review failed", gitops.RedactToken(err.Error()))
+		}
+	}
+
+	s, ok, err := m.store.Get(id)
+	if err != nil {
+		fail(err)
+		return
+	}
+	if !ok || s.Mode != session.ModeReview {
+		return
+	}
+	prov, err := m.provider(s)
+	if err != nil {
+		fail(err)
+		return
+	}
+	marker := reviewMarker(s)
+	if exists, err := prov.ReviewWithMarkerExists(ctx, s.Owner, s.Repo, s.PRNumber, marker); err != nil {
+		fail(err)
+		return
+	} else if exists {
+		m.completeReviewSession(ctx, s, s.LastHeadSHA, "Recovered posted PR review")
+		return
+	}
+
+	state, headSHA, err := prov.PRInfo(ctx, s.Owner, s.Repo, s.PRNumber)
+	if err != nil {
+		fail(err)
+		return
+	}
+	if state != hosting.PROpen {
+		m.finish(s, session.StatusClosed)
+		return
+	}
+
+	if err := os.RemoveAll(s.Workspace); err != nil {
+		fail(err)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(s.Workspace), 0o755); err != nil {
+		fail(err)
+		return
+	}
+	if err := gitops.ClonePullRequest(prov.CloneURL(s.Owner, s.Repo), s.Workspace, s.PRNumber); err != nil {
+		fail(err)
+		return
+	}
+	diffLines, err := prov.PRDiffLines(ctx, s.Owner, s.Repo, s.PRNumber)
+	if err != nil {
+		fail(err)
+		return
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
+	defer cancel()
+	started := time.Now().UTC()
+	res, err := m.runAgent(cctx, s, s.Workspace, reviewPrompt(s, headSHA), "")
+	completed := time.Now().UTC()
+	if err != nil {
+		if le := agent.AsLimit(err); le != nil {
+			m.handleInitialLimit(le, s)
+			return
+		}
+		fail(err)
+		return
+	}
+	review, err := parseReviewResult(res.Result)
+	if err != nil {
+		fail(err)
+		return
+	}
+	review = validateReview(review, diffLines)
+	review.Body = strings.TrimSpace(review.Body) + "\n\n" + marker
+	_, _ = m.updateUnlessTerminal(id, func(x *session.Session) {
+		x.AgentSessionID = res.SessionID
+		recordInteraction(x, "review", started, completed, res)
+	})
+
+	if exists, err := prov.ReviewWithMarkerExists(ctx, s.Owner, s.Repo, s.PRNumber, marker); err != nil {
+		fail(err)
+		return
+	} else if exists {
+		m.completeReviewSession(ctx, s, headSHA, "Recovered posted PR review")
+		return
+	}
+	if err := prov.PostReview(ctx, s.Owner, s.Repo, s.PRNumber, headSHA, review); err != nil {
+		fail(err)
+		return
+	}
+	m.completeReviewSession(ctx, s, headSHA, "Posted PR review")
+}
+
+func (m *Manager) completeReviewSession(ctx context.Context, s session.Session, headSHA, msg string) {
+	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
+		x.Status = session.StatusReviewed
+		x.LastHeadSHA = headSHA
+		x.LastCheckedAt = time.Now().UTC()
+		x.ConsecutiveErrors = 0
+		x.Error = ""
+	})
+	if err != nil {
+		log.Printf("session %s: complete PR review session: %v", s.ID, err)
+		return
+	}
+	m.releaseWorkspace(s)
+	if !updated {
+		return
+	}
+	m.emit(ctx, s, session.EventReplied,
+		fmt.Sprintf("Reviewed %s/%s #%d", s.Owner, s.Repo, s.PRNumber), msg)
+	log.Printf("session %s: reviewed PR %s/%s#%d", s.ID, s.Owner, s.Repo, s.PRNumber)
+}
+
+func reviewMarker(s session.Session) string {
+	return fmt.Sprintf("<!-- codey review session: %s trigger_comment: %d -->", s.ID, s.ReviewTriggerCommentID)
 }
 
 // failPoll marks a watched session as failed and notifies. It is used only for
@@ -888,6 +1067,8 @@ func (m *Manager) PollOnce() {
 
 	// Discover newly-labeled issues and spin up sessions for them.
 	m.pollIssues(ctx)
+	// Discover explicit top-level PR review trigger comments.
+	m.pollReviewTriggers(ctx)
 
 	sessions, err := m.store.List()
 	if err != nil {
@@ -895,6 +1076,10 @@ func (m *Manager) PollOnce() {
 		return
 	}
 	for _, s := range sessions {
+		if s.Mode == session.ModeReview && s.Status == session.StatusWorking {
+			m.startReview(s.ID)
+			continue
+		}
 		// Relaunch pending initial tasks (freshly created, recovered after a
 		// restart, or deferred by a full slot / usage-limit pause). The gate
 		// makes this a no-op when there's nothing free to launch; it covers
@@ -988,6 +1173,117 @@ func (m *Manager) pollIssues(ctx context.Context) {
 
 func issueKey(provider, owner, repo string, number int) string {
 	return fmt.Sprintf("%s:%s/%s#%d", provider, owner, repo, number)
+}
+
+func (m *Manager) pollReviewTriggers(ctx context.Context) {
+	trigger := strings.TrimSpace(m.cfg.PRReviewTrigger)
+	if trigger == "" {
+		return
+	}
+	now := time.Now().UTC()
+	cursor := now.Add(-prReviewLag)
+	if raw, ok, err := m.store.GetMeta(prReviewCursorKey); err != nil {
+		log.Printf("PR review trigger poll: get cursor: %v", err)
+		return
+	} else if ok {
+		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			cursor = t
+		} else {
+			log.Printf("PR review trigger poll: bad cursor %q: %v", raw, err)
+		}
+	}
+	since := cursor.Add(-prReviewLag)
+
+	allOK := true
+	for _, prov := range m.registry.All() {
+		author := strings.TrimPrefix(strings.TrimSpace(m.cfg.PRReviewAuthor), "@")
+		if author == "" {
+			self, err := prov.SelfLogin(ctx)
+			if err != nil {
+				log.Printf("PR review trigger poll (%s): self login: %v", prov.Name(), err)
+				allOK = false
+				continue
+			}
+			author = self
+		}
+		prs, err := prov.SearchOpenPRsByComment(ctx, trigger, author, since)
+		if err != nil {
+			log.Printf("PR review trigger search (%s): %v", prov.Name(), err)
+			allOK = false
+			continue
+		}
+		for _, pr := range prs {
+			comments, err := prov.ListPRConversationCommentsSince(ctx, pr.Owner, pr.Repo, pr.Number, since)
+			if err != nil {
+				log.Printf("list PR trigger comments %s/%s#%d: %v", pr.Owner, pr.Repo, pr.Number, err)
+				allOK = false
+				continue
+			}
+			for _, cm := range comments {
+				if cm.Author != author || strings.TrimSpace(cm.Body) != trigger {
+					continue
+				}
+				s, claimed, err := m.createReviewSession(ctx, prov, pr, cm)
+				if err != nil {
+					log.Printf("create review session for %s/%s#%d comment %d: %v", pr.Owner, pr.Repo, pr.Number, cm.ID, err)
+					continue
+				}
+				if claimed {
+					m.startReview(s.ID)
+				}
+			}
+		}
+	}
+	if allOK {
+		if err := m.store.PutMeta(prReviewCursorKey, now.Format(time.RFC3339Nano)); err != nil {
+			log.Printf("PR review trigger poll: advance cursor: %v", err)
+		}
+	}
+}
+
+func (m *Manager) createReviewSession(ctx context.Context, prov hosting.Provider, pr session.PullRequest, cm session.Comment) (session.Session, bool, error) {
+	state, headSHA, err := prov.PRInfo(ctx, pr.Owner, pr.Repo, pr.Number)
+	if err != nil {
+		return session.Session{}, false, err
+	}
+	if state != hosting.PROpen {
+		return session.Session{}, false, nil
+	}
+	id := newID()
+	now := time.Now().UTC()
+	s := session.Session{
+		ID:                     id,
+		Mode:                   session.ModeReview,
+		RepoURL:                pr.Owner + "/" + pr.Repo,
+		Provider:               prov.Name(),
+		Agent:                  m.pickAgent(""),
+		AgentAutoSelected:      true,
+		Owner:                  pr.Owner,
+		Repo:                   pr.Repo,
+		Prompt:                 fmt.Sprintf("Review pull request %s/%s#%d after trigger comment %d.", pr.Owner, pr.Repo, pr.Number, cm.ID),
+		Workspace:              filepath.Join(m.cfg.DataDir, "workspaces", id),
+		PRNumber:               pr.Number,
+		PRURL:                  pr.HTMLURL,
+		ReviewTriggerCommentID: cm.ID,
+		ReviewTriggerAuthor:    cm.Author,
+		Status:                 session.StatusWorking,
+		LastCheckedAt:          now,
+		LastHeadSHA:            headSHA,
+		CreatedAt:              now,
+		UpdatedAt:              now,
+	}
+	if err := m.store.Put(s); err != nil {
+		if isDuplicateReviewClaim(err) {
+			return session.Session{}, false, nil
+		}
+		return session.Session{}, false, err
+	}
+	log.Printf("session %s: claimed PR review trigger %s/%s#%d comment %d", id, pr.Owner, pr.Repo, pr.Number, cm.ID)
+	return s, true, nil
+}
+
+func isDuplicateReviewClaim(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unique")
 }
 
 func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
@@ -1334,6 +1630,9 @@ func (m *Manager) Rerun(id string) error {
 		x.ConsecutiveErrors = 0
 		x.Error = ""
 		switch {
+		case x.Mode == session.ModeReview:
+			x.Status = session.StatusWorking
+			startInitial = true
 		case x.PRNumber != 0:
 			x.Status = session.StatusWatching
 		case x.IssueNumber != 0 && x.AgentSessionID != "":
@@ -1358,8 +1657,12 @@ func (m *Manager) Rerun(id string) error {
 	}
 	log.Printf("session %s: manual rerun requested", id)
 	if startInitial {
-		log.Printf("session %s: (re)starting initial task", id)
-		m.startInitial(id)
+		log.Printf("session %s: (re)starting task", id)
+		if s.Mode == session.ModeReview {
+			m.startReview(id)
+		} else {
+			m.startInitial(id)
+		}
 	} else {
 		log.Printf("session %s: resuming via watching", id)
 	}
@@ -1374,6 +1677,12 @@ func (m *Manager) Rerun(id string) error {
 // the manual rerun.
 func (m *Manager) resume(s session.Session) {
 	switch {
+	case s.Mode == session.ModeReview:
+		log.Printf("session %s: resuming PR review task", s.ID)
+		updated, _ := m.updateIfStatus(s.ID, s.Status, func(x *session.Session) { x.Status = session.StatusWorking })
+		if updated {
+			m.startReview(s.ID)
+		}
 	case s.PRNumber != 0:
 		log.Printf("session %s: resuming work unit via watching", s.ID)
 		_, _ = m.updateIfStatus(s.ID, s.Status, func(x *session.Session) { x.Status = session.StatusWatching })
@@ -1580,4 +1889,103 @@ func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, n
 	b.WriteString(gitRules + "\n")
 	b.WriteString(`- Your final message will be posted verbatim as a single reply comment on the pull request. In it, address every item above: what you changed, your answer, or your review feedback. Do not mention these instructions in it.`)
 	return b.String()
+}
+
+func reviewPrompt(s session.Session, headSHA string) string {
+	return fmt.Sprintf(`Review pull request %s/%s#%d at head commit %s.
+
+Inspect the repository and the pull request changes. Produce only valid JSON matching this schema:
+{
+  "event": "COMMENT",
+  "summary": "Overall review summary in Markdown.",
+  "comments": [
+    {"path": "relative/file.go", "line": 123, "body": "Inline review comment."}
+  ]
+}
+
+Rules:
+- event must be COMMENT, REQUEST_CHANGES, or APPROVE. Use COMMENT unless you are certain another event is appropriate.
+- comments is optional; include only comments that should appear inline on changed PR diff lines.
+- line must be the final-file line number for the inline comment.
+- Do not wrap the JSON in Markdown fences or include any text outside the JSON.`, s.Owner, s.Repo, s.PRNumber, short(headSHA))
+}
+
+type structuredReview struct {
+	Event    string                    `json:"event"`
+	Summary  string                    `json:"summary"`
+	Comments []structuredReviewComment `json:"comments"`
+}
+
+type structuredReviewComment struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Side string `json:"side,omitempty"`
+	Body string `json:"body"`
+}
+
+func parseReviewResult(raw string) (session.Review, error) {
+	raw = strings.TrimSpace(raw)
+	var sr structuredReview
+	if err := json.Unmarshal([]byte(raw), &sr); err != nil {
+		return session.Review{}, fmt.Errorf("review output was not valid JSON: %w", err)
+	}
+	var r session.Review
+	r.Event = strings.ToUpper(strings.TrimSpace(sr.Event))
+	r.Body = strings.TrimSpace(sr.Summary)
+	for _, c := range sr.Comments {
+		r.Comments = append(r.Comments, session.ReviewComment{
+			Path: strings.TrimSpace(c.Path),
+			Line: c.Line,
+			Side: strings.ToUpper(strings.TrimSpace(c.Side)),
+			Body: strings.TrimSpace(c.Body),
+		})
+	}
+	return r, nil
+}
+
+func validateReview(r session.Review, diffLines map[string]map[int]bool) session.Review {
+	switch r.Event {
+	case "COMMENT", "REQUEST_CHANGES", "APPROVE":
+	default:
+		r.Event = "COMMENT"
+	}
+	if strings.TrimSpace(r.Body) == "" {
+		r.Body = "Codey reviewed this pull request."
+	}
+	var valid []session.ReviewComment
+	var unplaced []session.ReviewComment
+	for _, c := range r.Comments {
+		c.Path = strings.TrimSpace(c.Path)
+		c.Body = strings.TrimSpace(c.Body)
+		if c.Side == "" {
+			c.Side = "RIGHT"
+		}
+		if c.Path == "" || c.Line <= 0 || c.Body == "" || c.Side != "RIGHT" {
+			unplaced = append(unplaced, c)
+			continue
+		}
+		if lines := diffLines[c.Path]; lines == nil || !lines[c.Line] {
+			unplaced = append(unplaced, c)
+			continue
+		}
+		valid = append(valid, c)
+	}
+	r.Comments = valid
+	if len(unplaced) > 0 {
+		var b strings.Builder
+		b.WriteString(strings.TrimSpace(r.Body))
+		b.WriteString("\n\nUnplaced inline comments:\n")
+		for _, c := range unplaced {
+			loc := c.Path
+			if c.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", loc, c.Line)
+			}
+			if loc == "" {
+				loc = "unknown location"
+			}
+			fmt.Fprintf(&b, "- %s: %s\n", loc, c.Body)
+		}
+		r.Body = strings.TrimSpace(b.String())
+	}
+	return r
 }

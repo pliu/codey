@@ -108,6 +108,8 @@ func loadConfig() manager.Config {
 		LimitCooldown:        envDuration("LIMIT_COOLDOWN", time.Hour),
 		NotifyAllEvents:      os.Getenv("NOTIFY_ALL_EVENTS") != "",
 		IssueLabel:           issueLabel(),
+		PRReviewTrigger:      os.Getenv("PR_REVIEW_TRIGGER"),
+		PRReviewAuthor:       os.Getenv("PR_REVIEW_AUTHOR"),
 	}
 }
 

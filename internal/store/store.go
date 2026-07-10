@@ -14,6 +14,11 @@ type Store interface {
 	// Update applies fn to the stored session atomically (read-modify-write
 	// under a transaction or lock), stamps UpdatedAt, and persists it.
 	Update(id string, fn func(*session.Session)) error
+	// GetMeta returns a small persistent metadata value, used for global
+	// poller cursors that don't belong to one session.
+	GetMeta(key string) (value string, ok bool, err error)
+	// PutMeta stores a small persistent metadata value.
+	PutMeta(key, value string) error
 
 	Close() error
 }
