@@ -785,10 +785,11 @@ func (m *Manager) runInitialTask(id string) {
 		fail(err)
 		return
 	}
+	// Stay working through cleanup + emit so a concurrent poll cannot act on
+	// the session (e.g. merge) before EventPROpened is delivered.
 	updated, err := m.updateIfStatus(id, session.StatusWorking, func(x *session.Session) {
 		x.PRNumber = num
 		x.PRURL = url
-		x.Status = session.StatusWatching
 		x.LastHeadSHA = pushedSHA
 		x.LastCheckedAt = time.Now().UTC()
 		x.ConsecutiveErrors = 0
@@ -811,6 +812,9 @@ func (m *Manager) runInitialTask(id string) {
 	m.emit(ctx, s, session.EventPROpened,
 		fmt.Sprintf("%s: %s/%s #%d", kind, s.Owner, s.Repo, num), title)
 	log.Printf("session %s: opened PR %s/%s#%d %s", id, s.Owner, s.Repo, num, url)
+	_, _ = m.updateIfStatus(id, session.StatusWorking, func(x *session.Session) {
+		x.Status = session.StatusWatching
+	})
 }
 
 // createIssueSession atomically claims a labeled issue. claimed is false when
@@ -914,8 +918,9 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 		if len(handled) > 0 {
 			cursor = handled[len(handled)-1].CreatedAt.Add(time.Second)
 		}
+		// Stay working through cleanup + emit so a concurrent poll cannot act
+		// on this session before EventReplied is delivered.
 		updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
-			x.Status = session.StatusWatching
 			x.LastCheckedAt = cursor
 			x.ConsecutiveErrors = 0
 		})
@@ -930,6 +935,9 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 			fmt.Sprintf("Clarification needed on %s/%s#%d", s.Owner, s.Repo, s.IssueNumber),
 			"codey asked clarifying questions on the issue.")
 		log.Printf("session %s: asked clarifying questions on issue %s/%s#%d", s.ID, s.Owner, s.Repo, s.IssueNumber)
+		_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
+			x.Status = session.StatusWatching
+		})
 		return nil
 	}
 
@@ -947,10 +955,10 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	if err != nil {
 		return err
 	}
+	// Stay working through cleanup + emit; release the claim only after.
 	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
 		x.PRNumber = num
 		x.PRURL = url
-		x.Status = session.StatusWatching
 		x.LastHeadSHA = pushedSHA
 		x.LastCheckedAt = time.Now().UTC()
 		x.ConsecutiveErrors = 0
@@ -968,6 +976,9 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 		fmt.Sprintf("Pull request opened for issue #%d: %s/%s #%d", s.IssueNumber, s.Owner, s.Repo, num),
 		titleFromPrompt(s.Prompt))
 	log.Printf("session %s: opened PR %s/%s#%d for issue %s/%s#%d", s.ID, s.Owner, s.Repo, num, s.Owner, s.Repo, s.IssueNumber)
+	_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
+		x.Status = session.StatusWatching
+	})
 	return nil
 }
 
@@ -1025,7 +1036,7 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 	// initial tasks) so a long agent run does not stall the poll loop. Cursors
 	// only advance on success, so a full gate simply retries on a later tick.
 	agentName := m.agentName(s)
-	if !m.launchAsync(s.ID, agentName, func() {
+	return m.launchAsync(s.ID, agentName, func() {
 		log.Printf("session %s: %d new answer(s) on issue %s/%s#%d on agent %q", s.ID, len(answers), s.Owner, s.Repo, s.IssueNumber, agentName)
 		if err := m.handleIssueTurn(context.Background(), prov, s, issueFeedbackPrompt(answers), answers); err != nil {
 			// Leave the comment cursor unadvanced and return to watching so the
@@ -1039,10 +1050,7 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 			}
 			log.Printf("session %s: issue turn error, will retry: %v", s.ID, err)
 		}
-	}) {
-		return nil
-	}
-	return nil
+	})
 }
 
 // push refreshes the remote URL (in case the provider token rotated) and pushes.
@@ -1422,7 +1430,7 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	// advance on success, so a full gate simply retries on a later tick. The
 	// gate slot counts against the same cap as initial tasks.
 	agentName := m.agentName(s)
-	if !m.launchAsync(s.ID, agentName, func() {
+	return m.launchAsync(s.ID, agentName, func() {
 		if err := m.runWorkUnit(context.Background(), prov, s, feedback, newCommits, headSHA); err != nil {
 			if le := agent.AsLimit(err); le != nil {
 				// Not a real failure: hold this agent and retry once it refreshes.
@@ -1431,38 +1439,41 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 			}
 			log.Printf("session %s: work unit error, will retry: %v", s.ID, err)
 		}
-	}) {
-		return nil
-	}
-	return nil
+	})
 }
 
 // launchAsync claims a watching session as working, reserves a gate slot, and
-// runs fn in a goroutine. It returns false (without starting fn) when no
-// concurrency slot is free, the agent is paused, or the session is no longer
-// watching. The watching→working claim is what stops a later poll tick from
+// runs fn in a goroutine. It returns a store error from the claim; a full/paused
+// gate or a session that is no longer watching is not an error (nil) — the next
+// tick retries. The watching→working claim is what stops a later poll tick from
 // starting a second unit for the same session (unlike initial tasks, which stay
-// working until they open a PR and therefore need initialInflight). On success
-// the caller must not release the gate — launchAsync's goroutine does that when
-// fn returns.
-func (m *Manager) launchAsync(id, agentName string, fn func()) bool {
+// working until they open a PR and therefore need initialInflight). Callers must
+// not release the gate — the goroutine does that when fn returns. fn should keep
+// the session in working until all completion side effects (workspace cleanup,
+// events) finish; only then flip back to watching.
+func (m *Manager) launchAsync(id, agentName string, fn func()) error {
 	g := m.gateFor(agentName)
 	if !g.acquire() {
-		return false
+		return nil
 	}
 	// Claim before launching so the next poll tick cannot start another unit for
 	// the same session. If the claim fails (closed/merged mid-poll), free the
-	// slot and treat this as a no-op.
+	// slot and treat this as a no-op. Store errors are returned so PollOnce logs
+	// them rather than silently skipping forever.
 	updated, err := m.updateIfStatus(id, session.StatusWatching, func(x *session.Session) { x.Status = session.StatusWorking })
-	if err != nil || !updated {
+	if err != nil {
 		g.release()
-		return false
+		return err
+	}
+	if !updated {
+		g.release()
+		return nil
 	}
 	go func() {
 		defer g.release()
 		fn()
 	}()
-	return true
+	return nil
 }
 
 // runWorkUnit reopens the session for new activity: re-clone the PR branch,
@@ -1537,12 +1548,14 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		return err
 	}
 
-	// Advance cursors. Comments: past the newest one handled (+1s, the API's
+	// Advance cursors while still claimed as working. Flip to watching only after
+	// workspace cleanup and EventReplied so a concurrent poll cannot merge/close
+	// the session (or start another unit on the same workspace) before those
+	// side effects finish. Comments: past the newest one handled (+1s, the API's
 	// `since` filter is inclusive at the boundary). Head: what we pushed, or
 	// the head we just reviewed.
 	newLastChecked := lastCheckedAfterFeedback(s.LastCheckedAt, feedback)
 	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
-		x.Status = session.StatusWatching
 		x.LastCheckedAt = newLastChecked
 		x.LastHeadSHA = newLastHead
 		x.ConsecutiveErrors = 0
@@ -1560,6 +1573,9 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		fmt.Sprintf("Replied on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
 		replySummary(feedback, newCommits))
 	log.Printf("session %s: replied on PR %s/%s#%d", s.ID, s.Owner, s.Repo, s.PRNumber)
+	_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
+		x.Status = session.StatusWatching
+	})
 	return nil
 }
 
@@ -1609,8 +1625,9 @@ func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.
 	}
 
 	newLastChecked := lastCheckedAfterFeedback(s.LastCheckedAt, feedback)
+	// Stay working through cleanup + emit; release the claim only after so a
+	// concurrent poll cannot interleave with the error event.
 	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
-		x.Status = session.StatusWatching
 		x.LastCheckedAt = newLastChecked
 		x.LastHeadSHA = headSHA
 		x.ConsecutiveErrors = 0
@@ -1628,6 +1645,9 @@ func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.
 		"Git rejected the push with a non-retryable error. I posted the error on the PR and will wait for new activity before retrying.")
 	log.Printf("session %s: non-retryable push rejected on PR %s/%s#%d; advanced cursors and waiting for new activity",
 		s.ID, s.Owner, s.Repo, s.PRNumber)
+	_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
+		x.Status = session.StatusWatching
+	})
 	return nil
 }
 

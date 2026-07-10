@@ -31,7 +31,13 @@ import (
 // fakeProvider implements hosting.Provider backed by a local bare git repo,
 // so clone/push in the manager hit a real git remote while the PR surface is
 // scripted by the test.
+//
+// mu guards mutable result slices/counters written from agent goroutines
+// (PostComment, CreatePR, …) so concurrent work units and the test goroutine
+// do not race under go test -race.
 type fakeProvider struct {
+	mu sync.Mutex
+
 	bare                  string // clone URL: path of the local bare repo
 	state                 string // PRInfo state
 	headSHA               string // PRInfo head
@@ -49,6 +55,7 @@ type fakeProvider struct {
 	removedLabels         []string
 	postCommentStarted    chan struct{}
 	continuePostComment   chan struct{}
+	postCommentFinished   chan struct{} // optional: signaled after each PostComment
 	searchPRs             []session.PullRequest
 	prComments            []session.Comment
 	diffLines             map[string]map[int]bool
@@ -80,9 +87,12 @@ func (f *fakeProvider) CreatePR(ctx context.Context, owner, repo, title, body, h
 	if f.continueCreatePR != nil {
 		<-f.continueCreatePR
 	}
+	f.mu.Lock()
 	f.prCount++
+	n := f.prCount
 	f.prBodies = append(f.prBodies, body)
-	return f.prCount, "http://fake/pr/1", nil
+	f.mu.Unlock()
+	return n, "http://fake/pr/1", nil
 }
 func (f *fakeProvider) SearchOpenIssuesByLabel(ctx context.Context, label string) ([]session.Issue, error) {
 	return f.searchIssues, nil
@@ -124,10 +134,14 @@ func (f *fakeProvider) PRDiffLines(ctx context.Context, owner, repo string, numb
 	return f.diffLines, nil
 }
 func (f *fakeProvider) PostReview(ctx context.Context, owner, repo string, number int, headSHA string, review session.Review) error {
+	f.mu.Lock()
 	f.postedReviews = append(f.postedReviews, review)
+	f.mu.Unlock()
 	return nil
 }
 func (f *fakeProvider) ReviewWithMarkerExists(ctx context.Context, owner, repo string, number int, marker string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, m := range f.existingReviewMarkers {
 		if m == marker {
 			return true, nil
@@ -162,12 +176,29 @@ func (f *fakeProvider) PostComment(ctx context.Context, owner, repo string, numb
 	if f.continuePostComment != nil {
 		<-f.continuePostComment
 	}
+	f.mu.Lock()
 	f.posted = append(f.posted, body)
+	f.mu.Unlock()
+	if f.postCommentFinished != nil {
+		select {
+		case f.postCommentFinished <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 func (f *fakeProvider) RemoveLabel(ctx context.Context, owner, repo string, number int, label string) error {
+	f.mu.Lock()
 	f.removedLabels = append(f.removedLabels, label)
+	f.mu.Unlock()
 	return nil
+}
+
+// postedSnapshot returns a copy of posted comments (safe for concurrent use).
+func (f *fakeProvider) postedSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.posted...)
 }
 
 var _ hosting.Provider = (*fakeProvider)(nil)
@@ -739,6 +770,7 @@ func TestCloseDuringWorkUnitReplyStaysClosed(t *testing.T) {
 	}
 	fake.postCommentStarted = make(chan struct{}, 1)
 	fake.continuePostComment = make(chan struct{})
+	fake.postCommentFinished = make(chan struct{}, 1)
 	m.runAgentOverride = agentStub("Updated.", map[string]string{"feature.txt": "v2\n"})
 
 	// PollOnce only discovers and launches the work unit; the agent runs in a
@@ -756,15 +788,11 @@ func TestCloseDuringWorkUnitReplyStaysClosed(t *testing.T) {
 	waitStatus(t, st, s.ID, session.StatusClosed)
 
 	close(fake.continuePostComment)
-	// Wait for the async work unit to finish posting (session stays closed).
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(fake.posted) > 0 {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if len(fake.posted) == 0 {
+	// Wait for PostComment to finish via an explicit signal (not a racy read of
+	// the posted slice while the work unit may still be appending).
+	select {
+	case <-fake.postCommentFinished:
+	case <-time.After(20 * time.Second):
 		t.Fatal("timed out waiting for in-flight work unit to finish PostComment")
 	}
 
@@ -802,9 +830,9 @@ func TestReviewCommentsBatchedUntilQuiet(t *testing.T) {
 
 	fake.state = hosting.PROpen
 	fake.headSHA = s.LastHeadSHA
-	called := false
+	var called atomic.Bool
 	m.runAgentOverride = func(ctx context.Context, wd, p, r string) (*agent.Result, error) {
-		called = true
+		called.Store(true)
 		return &agent.Result{SessionID: "cs-1", Result: "Addressed review."}, nil
 	}
 
@@ -813,11 +841,11 @@ func TestReviewCommentsBatchedUntilQuiet(t *testing.T) {
 		{Kind: "review_comment", Author: "alice", Body: "nit: rename", CreatedAt: time.Now().UTC().Add(-2 * time.Minute)},
 	}
 	m.PollOnce()
-	if called {
+	if called.Load() {
 		t.Fatal("a recent inline comment should be batched, not run immediately")
 	}
-	if len(fake.posted) != 0 {
-		t.Fatalf("no reply expected while batching, got %v", fake.posted)
+	if len(fake.postedSnapshot()) != 0 {
+		t.Fatalf("no reply expected while batching, got %v", fake.postedSnapshot())
 	}
 	if s2, _, _ := st.Get(s.ID); !s2.LastCheckedAt.Equal(s.LastCheckedAt) {
 		t.Fatal("comment cursor must not advance while batching")
@@ -829,11 +857,12 @@ func TestReviewCommentsBatchedUntilQuiet(t *testing.T) {
 	}
 	m.PollOnce()
 	waitStatus(t, st, s.ID, session.StatusWatching)
-	if !called {
+	if !called.Load() {
 		t.Fatal("an inline comment older than the batch window should run")
 	}
-	if len(fake.posted) != 1 || !strings.Contains(fake.posted[0], "Addressed review.") {
-		t.Fatalf("expected one reply after the window elapsed, got %v", fake.posted)
+	posted := fake.postedSnapshot()
+	if len(posted) != 1 || !strings.Contains(posted[0], "Addressed review.") {
+		t.Fatalf("expected one reply after the window elapsed, got %v", posted)
 	}
 }
 
