@@ -509,6 +509,9 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 	if !strings.Contains(fake.posted[0], commentMarker) {
 		t.Fatal("reply should carry the codey marker")
 	}
+	if !strings.Contains(fake.posted[0], "Reply by `claude`") {
+		t.Fatalf("reply should name the agent that made it: %q", fake.posted[0])
+	}
 	if s2.LastHeadSHA == s.LastHeadSHA {
 		t.Fatal("head cursor should advance after pushing changes")
 	}
@@ -1265,6 +1268,29 @@ func TestPickAgent(t *testing.T) {
 	}
 }
 
+func TestAgentReplyBodyNamesResolvedAgent(t *testing.T) {
+	m, _ := newTestManager(t, &fakeProvider{})
+
+	for _, tt := range []struct {
+		name string
+		s    session.Session
+		want string
+	}{
+		{name: "selected agent", s: session.Session{Agent: "codex"}, want: "Reply by `codex`"},
+		{name: "legacy session uses default", s: session.Session{}, want: "Reply by `claude`"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := m.agentReplyBody(tt.s, "Done.")
+			if !strings.Contains(got, tt.want) {
+				t.Fatalf("agent reply = %q, want it to contain %q", got, tt.want)
+			}
+			if !strings.Contains(got, commentMarker) {
+				t.Fatalf("agent reply missing marker: %q", got)
+			}
+		})
+	}
+}
+
 func TestRejectsUnknownAgent(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, _ := newTestManager(t, fake)
@@ -1544,6 +1570,9 @@ func TestIssueClarifyThenImplement(t *testing.T) {
 	}
 	if !strings.Contains(fake.posted[0], commentMarker) {
 		t.Fatal("issue comment should carry the codey marker")
+	}
+	if !strings.Contains(fake.posted[0], "Reply by `claude`") {
+		t.Fatalf("issue comment should name the agent that made it: %q", fake.posted[0])
 	}
 
 	// Answer arrives; agent now implements.
