@@ -126,6 +126,14 @@ func (m *Manager) agentName(s session.Session) string {
 	return m.agents.Default()
 }
 
+// agentReplyBody formats an agent-authored issue or PR conversation reply.
+// Naming the agent in the visible footer makes the author clear when sessions
+// are distributed across multiple providers. The marker remains in every
+// reply so the poller can filter codey's own comments.
+func (m *Manager) agentReplyBody(s session.Session, body string) string {
+	return fmt.Sprintf("%s\n\n%s\n_Reply by `%s`._", body, commentMarker, m.agentName(s))
+}
+
 // pickAgent resolves the coding agent for a new session. A caller-specified
 // agent is honored verbatim. When none is specified, one is chosen at random
 // from the agents that are currently available — registered and not paused on a
@@ -897,7 +905,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	// No changes → the agent is asking for clarification. Post its message on
 	// the issue and keep watching the issue for answers.
 	if ahead == 0 {
-		if err := prov.PostComment(ctx, s.Owner, s.Repo, s.IssueNumber, res.Result+"\n\n"+commentMarker); err != nil {
+		if err := prov.PostComment(ctx, s.Owner, s.Repo, s.IssueNumber, m.agentReplyBody(s, res.Result)); err != nil {
 			return err
 		}
 		cursor := time.Now().UTC()
@@ -1474,7 +1482,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		}
 	}
 
-	if err := prov.PostComment(ctx, s.Owner, s.Repo, s.PRNumber, res.Result+"\n\n"+commentMarker); err != nil {
+	if err := prov.PostComment(ctx, s.Owner, s.Repo, s.PRNumber, m.agentReplyBody(s, res.Result)); err != nil {
 		revert()
 		return err
 	}
