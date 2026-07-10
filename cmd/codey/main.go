@@ -108,7 +108,7 @@ func loadConfig() manager.Config {
 		LimitCooldown:        envDuration("LIMIT_COOLDOWN", time.Hour),
 		NotifyAllEvents:      os.Getenv("NOTIFY_ALL_EVENTS") != "",
 		IssueLabel:           issueLabel(),
-		PRReviewTrigger:      os.Getenv("PR_REVIEW_TRIGGER"),
+		PRReviewTrigger:      prReviewTrigger(),
 		PRReviewAuthor:       os.Getenv("PR_REVIEW_AUTHOR"),
 	}
 }
@@ -120,6 +120,15 @@ func issueLabel() string {
 		return v
 	}
 	return "codey"
+}
+
+// prReviewTrigger returns the top-level PR comment command. Unset uses the
+// conventional /codey review command; explicitly empty disables discovery.
+func prReviewTrigger() string {
+	if v, ok := os.LookupEnv("PR_REVIEW_TRIGGER"); ok {
+		return v
+	}
+	return "/codey review"
 }
 
 func envOr(key, def string) string {

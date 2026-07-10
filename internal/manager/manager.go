@@ -47,6 +47,12 @@ const (
 	prReviewLag       = 5 * time.Minute
 )
 
+// prReviewBackfillSince is used when no discovery cursor exists yet: scan
+// essentially all history, claim matching trigger comments, then lock the
+// cursor to "now". GitHub rejects year-0001 timestamps, so pick a date before
+// public GitHub issues existed. A var so tests can shrink the window if needed.
+var prReviewBackfillSince = time.Date(2008, 1, 1, 0, 0, 0, 0, time.UTC)
+
 var retryablePushInitialBackoff = time.Second
 var retryablePushMaxBackoff = time.Minute
 
@@ -76,10 +82,10 @@ type Manager struct {
 	// each agent's independent token budget is governed on its own.
 	gatesMu sync.Mutex
 	gates   map[string]*gate
-	// initialInflight dedupes initial-task and PR-review launches (which run in
-	// goroutines): without it, CreateSession and a poll tick could start the
-	// same one twice. Watching work units use status watching→working as their
-	// claim instead (see launchAsync).
+	// initialInflight tracks async tasks (initial implement, PR review, and
+	// watching work units / issue turns). It dedupes launches and lets the poll
+	// loop distinguish an in-flight task from an orphaned working claim that
+	// needs releaseToWatching recovery.
 	initialMu       sync.Mutex
 	initialInflight map[string]bool
 	// runAgentOverride, when non-nil, replaces real agent dispatch — a test
@@ -134,6 +140,20 @@ func (m *Manager) agentName(s session.Session) string {
 // reply so the poller can filter codey's own comments.
 func (m *Manager) agentReplyBody(s session.Session, body string) string {
 	return fmt.Sprintf("%s\n\n%s\n_Reply by `%s`._", body, commentMarker, m.agentName(s))
+}
+
+// agentPRBody formats the pull request description from the agent's final
+// message. Like agentReplyBody, it names the agent so the PR conversation
+// (whose first post is the description) shows who implemented the change.
+func (m *Manager) agentPRBody(s session.Session, body, footer string) string {
+	return fmt.Sprintf("%s\n\n%s\n_%s via `%s`._", body, commentMarker, footer, m.agentName(s))
+}
+
+// agentReviewBody formats the conversation-level summary of a one-shot pull
+// request review. The visible footer identifies which agent performed the
+// review, while the hidden marker preserves restart-safe deduplication.
+func (m *Manager) agentReviewBody(s session.Session, body string) string {
+	return fmt.Sprintf("%s\n\n%s\n_Review by `%s`._", strings.TrimSpace(body), reviewMarker(s), m.agentName(s))
 }
 
 // pickAgent resolves the coding agent for a new session. A caller-specified
@@ -521,7 +541,7 @@ func (m *Manager) runReviewTask(id string) {
 		return
 	}
 	review = validateReview(review, diffLines)
-	review.Body = strings.TrimSpace(review.Body) + "\n\n" + marker
+	review.Body = m.agentReviewBody(s, review.Body)
 	_, _ = m.updateUnlessTerminal(id, func(x *session.Session) {
 		x.AgentSessionID = res.SessionID
 		recordInteraction(x, "review", started, completed, res)
@@ -779,7 +799,7 @@ func (m *Manager) runInitialTask(id string) {
 		return
 	}
 
-	body := res.Result + "\n\n" + commentMarker + "\n_Opened by codey session `" + id + "`._"
+	body := m.agentPRBody(s, res.Result, "Opened by codey session `"+id+"`")
 	num, url, err := prov.CreatePR(ctx, s.Owner, s.Repo, title, body, s.Branch, s.BaseBranch)
 	if err != nil {
 		fail(err)
@@ -812,9 +832,9 @@ func (m *Manager) runInitialTask(id string) {
 	m.emit(ctx, s, session.EventPROpened,
 		fmt.Sprintf("%s: %s/%s #%d", kind, s.Owner, s.Repo, num), title)
 	log.Printf("session %s: opened PR %s/%s#%d %s", id, s.Owner, s.Repo, num, url)
-	_, _ = m.updateIfStatus(id, session.StatusWorking, func(x *session.Session) {
-		x.Status = session.StatusWatching
-	})
+	if err := m.releaseToWatching(id); err != nil {
+		log.Printf("session %s: release to watching after PR open: %v", id, err)
+	}
 }
 
 // createIssueSession atomically claims a labeled issue. claimed is false when
@@ -935,10 +955,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 			fmt.Sprintf("Clarification needed on %s/%s#%d", s.Owner, s.Repo, s.IssueNumber),
 			"codey asked clarifying questions on the issue.")
 		log.Printf("session %s: asked clarifying questions on issue %s/%s#%d", s.ID, s.Owner, s.Repo, s.IssueNumber)
-		_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
-			x.Status = session.StatusWatching
-		})
-		return nil
+		return m.releaseToWatching(s.ID)
 	}
 
 	// Changes → open a PR that auto-closes the issue.
@@ -949,8 +966,10 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	if err != nil {
 		return err
 	}
-	body := fmt.Sprintf("%s\n\nCloses #%d\n\n%s\n_Opened by codey session `%s` for issue #%d._",
-		res.Result, s.IssueNumber, commentMarker, s.ID, s.IssueNumber)
+	// Closes #N must appear in the PR body for GitHub auto-linking; keep it
+	// above the codey marker/footer so it stays a normal prose trailer.
+	desc := res.Result + fmt.Sprintf("\n\nCloses #%d", s.IssueNumber)
+	body := m.agentPRBody(s, desc, fmt.Sprintf("Opened by codey session `%s` for issue #%d", s.ID, s.IssueNumber))
 	num, url, err := prov.CreatePR(ctx, s.Owner, s.Repo, titleFromPrompt(s.Prompt), body, s.Branch, s.BaseBranch)
 	if err != nil {
 		return err
@@ -976,10 +995,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 		fmt.Sprintf("Pull request opened for issue #%d: %s/%s #%d", s.IssueNumber, s.Owner, s.Repo, num),
 		titleFromPrompt(s.Prompt))
 	log.Printf("session %s: opened PR %s/%s#%d for issue %s/%s#%d", s.ID, s.Owner, s.Repo, num, s.Owner, s.Repo, s.IssueNumber)
-	_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
-		x.Status = session.StatusWatching
-	})
-	return nil
+	return m.releaseToWatching(s.ID)
 }
 
 // releaseIssue detaches an issue-driven session from its issue: it posts the
@@ -1042,7 +1058,9 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 			// Leave the comment cursor unadvanced and return to watching so the
 			// next tick retries the same answers.
 			m.releaseWorkspace(s)
-			_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
+			if relErr := m.releaseToWatching(s.ID); relErr != nil {
+				log.Printf("session %s: release to watching after issue turn error: %v", s.ID, relErr)
+			}
 			if le := agent.AsLimit(err); le != nil {
 				// Not a real failure: hold this agent and retry once it refreshes.
 				m.pauseForLimit(le, s.ID, agentName)
@@ -1102,6 +1120,17 @@ func (m *Manager) PollOnce() {
 		if s.Status == session.StatusWorking && s.PRNumber == 0 {
 			m.startInitial(s.ID)
 			continue
+		}
+		// Orphaned working claim: a completed task failed its final flip to
+		// watching and is not currently in-flight. Without this, PollOnce would
+		// skip the session forever (working + PR is not relaunched as initial).
+		if s.Status == session.StatusWorking && s.Mode != session.ModeReview && !m.taskInflight(s.ID) {
+			if s.PRNumber != 0 || (s.IssueNumber != 0 && s.AgentSessionID != "") {
+				if err := m.releaseToWatching(s.ID); err != nil {
+					log.Printf("session %s: recover stuck working claim: %v", s.ID, err)
+				}
+				continue
+			}
 		}
 		if s.Status != session.StatusWatching {
 			continue
@@ -1213,18 +1242,11 @@ func (m *Manager) pollReviewTriggers(ctx context.Context) {
 		return
 	}
 	now := time.Now().UTC()
-	cursor := now.Add(-prReviewLag)
-	if raw, ok, err := m.store.GetMeta(prReviewCursorKey); err != nil {
+	since, _, err := m.reviewTriggerSince()
+	if err != nil {
 		log.Printf("PR review trigger poll: get cursor: %v", err)
 		return
-	} else if ok {
-		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-			cursor = t
-		} else {
-			log.Printf("PR review trigger poll: bad cursor %q: %v", raw, err)
-		}
 	}
-	since := cursor.Add(-prReviewLag)
 
 	allOK := true
 	for _, prov := range m.registry.All() {
@@ -1268,10 +1290,32 @@ func (m *Manager) pollReviewTriggers(ctx context.Context) {
 		}
 	}
 	if allOK {
+		// Lock the watermark only after a complete successful scan (including
+		// the first full backfill). Failures leave meta unset/unchanged so the
+		// next tick retries the same window.
 		if err := m.store.PutMeta(prReviewCursorKey, now.Format(time.RFC3339Nano)); err != nil {
 			log.Printf("PR review trigger poll: advance cursor: %v", err)
 		}
 	}
+}
+
+// reviewTriggerSince returns the lower bound for PR/comment discovery.
+// No stored cursor → full backfill from prReviewBackfillSince ("start empty").
+// Stored cursor → cursor minus prReviewLag (overlap for search lag).
+func (m *Manager) reviewTriggerSince() (since time.Time, mode string, err error) {
+	raw, ok, err := m.store.GetMeta(prReviewCursorKey)
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	if !ok {
+		return prReviewBackfillSince, "backfill", nil
+	}
+	cursor, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		log.Printf("PR review trigger poll: bad cursor %q: %v; falling back to full backfill", raw, err)
+		return prReviewBackfillSince, "backfill", nil
+	}
+	return cursor.Add(-prReviewLag), "incremental", nil
 }
 
 // parseReviewTrigger matches either the configured trigger by itself or the
@@ -1388,6 +1432,15 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		}
 		feedback = append(feedback, f)
 	}
+	// PR review trigger comments ("/codey review" [agent]) are handled by
+	// pollReviewTriggers as one-shot review sessions. The implement session
+	// must not try to "address" them: alone they cause no work unit (cursor
+	// still advances past them so we don't re-poll forever), and mixed with
+	// real feedback they are stripped from the agent prompt. When mixed, the
+	// successful work unit advances past the whole batch (actionable +
+	// triggers) so a middle/trailing trigger is consumed without dropping
+	// earlier reals that were in promptFeedback this tick.
+	promptFeedback, triggerFeedback := splitReviewTriggerFeedback(feedback, m.cfg.PRReviewTrigger)
 
 	// New commits since the SHA cursor, excluding our own (self-trigger
 	// guard: our pushes also move the head).
@@ -1411,7 +1464,17 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		}
 	}
 
-	if len(feedback) == 0 && len(newCommits) == 0 {
+	if len(promptFeedback) == 0 && len(newCommits) == 0 {
+		if len(triggerFeedback) > 0 {
+			// Trigger-only: no implement work, but consume the comments so the
+			// next poll does not keep rediscovering them. Safe because this
+			// branch only runs when every non-marker item in the batch was a
+			// review trigger (no actionable comments to skip).
+			cursor := lastCheckedAfterFeedback(s.LastCheckedAt, triggerFeedback)
+			_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
+				x.LastCheckedAt = cursor
+			})
+		}
 		return nil
 	}
 
@@ -1419,7 +1482,7 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	// reviewBatchWait). Cursors only advance on a completed work unit, so
 	// returning here just defers — the same feedback is re-fetched on each poll
 	// until the window passes.
-	if wait := reviewBatchWait(feedback, time.Now()); wait > 0 {
+	if wait := reviewBatchWait(promptFeedback, time.Now()); wait > 0 {
 		log.Printf("session %s: PR %s/%s#%d holding %s after newest inline comment to batch review feedback",
 			s.ID, s.Owner, s.Repo, s.PRNumber, wait.Round(time.Second))
 		return nil
@@ -1429,9 +1492,13 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	// stall the poll loop (and other sessions behind this one). Cursors only
 	// advance on success, so a full gate simply retries on a later tick. The
 	// gate slot counts against the same cap as initial tasks.
+	// On success, advance past actionable feedback and any review triggers in
+	// the same batch so a middle/trailing "/codey review" isn't left behind
+	// without skipping earlier reals (they were in promptFeedback this tick).
 	agentName := m.agentName(s)
+	cursorFeedback := append(append([]session.Feedback{}, promptFeedback...), triggerFeedback...)
 	return m.launchAsync(s.ID, agentName, func() {
-		if err := m.runWorkUnit(context.Background(), prov, s, feedback, newCommits, headSHA); err != nil {
+		if err := m.runWorkUnit(context.Background(), prov, s, promptFeedback, cursorFeedback, newCommits, headSHA); err != nil {
 			if le := agent.AsLimit(err); le != nil {
 				// Not a real failure: hold this agent and retry once it refreshes.
 				m.pauseForLimit(le, s.ID, agentName)
@@ -1442,18 +1509,60 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	})
 }
 
+// taskInflight reports whether an async task for id is currently running.
+func (m *Manager) taskInflight(id string) bool {
+	m.initialMu.Lock()
+	defer m.initialMu.Unlock()
+	return m.initialInflight[id]
+}
+
+// releaseToWatching flips a claimed working session back to watching. It
+// retries store failures so a transient error cannot leave the session stuck
+// in working (PollOnce skips working sessions that already have a PR, so a
+// single discarded error would strand them until process restart). If the
+// session has already left working (closed/merged/already watching), it is a
+// no-op success. Callers that still see a non-nil error can rely on the next
+// poll tick's orphaned-claim recovery to try again.
+func (m *Manager) releaseToWatching(id string) error {
+	const attempts = 5
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			time.Sleep(time.Duration(i) * 25 * time.Millisecond)
+		}
+		updated, err := m.updateIfStatus(id, session.StatusWorking, func(x *session.Session) {
+			x.Status = session.StatusWatching
+		})
+		if err != nil {
+			lastErr = err
+			log.Printf("session %s: release to watching (attempt %d/%d): %v", id, i+1, attempts, err)
+			continue
+		}
+		if !updated {
+			return nil // already left working
+		}
+		return nil
+	}
+	return lastErr
+}
+
 // launchAsync claims a watching session as working, reserves a gate slot, and
 // runs fn in a goroutine. It returns a store error from the claim; a full/paused
 // gate or a session that is no longer watching is not an error (nil) — the next
-// tick retries. The watching→working claim is what stops a later poll tick from
-// starting a second unit for the same session (unlike initial tasks, which stay
-// working until they open a PR and therefore need initialInflight). Callers must
-// not release the gate — the goroutine does that when fn returns. fn should keep
-// the session in working until all completion side effects (workspace cleanup,
-// events) finish; only then flip back to watching.
+// tick retries. The watching→working claim plus initialInflight stop a later
+// poll from starting a second unit for the same session. Callers must not
+// release the gate — the goroutine does that when fn returns. fn should keep
+// the session in working until all completion side effects finish, then call
+// releaseToWatching.
 func (m *Manager) launchAsync(id, agentName string, fn func()) error {
 	g := m.gateFor(agentName)
+	m.initialMu.Lock()
+	if m.initialInflight[id] {
+		m.initialMu.Unlock()
+		return nil
+	}
 	if !g.acquire() {
+		m.initialMu.Unlock()
 		return nil
 	}
 	// Claim before launching so the next poll tick cannot start another unit for
@@ -1463,31 +1572,66 @@ func (m *Manager) launchAsync(id, agentName string, fn func()) error {
 	updated, err := m.updateIfStatus(id, session.StatusWatching, func(x *session.Session) { x.Status = session.StatusWorking })
 	if err != nil {
 		g.release()
+		m.initialMu.Unlock()
 		return err
 	}
 	if !updated {
 		g.release()
+		m.initialMu.Unlock()
 		return nil
 	}
+	m.initialInflight[id] = true
+	m.initialMu.Unlock()
 	go func() {
-		defer g.release()
+		defer func() {
+			g.release()
+			m.initialMu.Lock()
+			delete(m.initialInflight, id)
+			m.initialMu.Unlock()
+		}()
 		fn()
 	}()
 	return nil
 }
 
+// splitReviewTriggerFeedback partitions PR feedback into comments the implement
+// session should act on and top-level review-trigger comments to ignore.
+// trigger is PR_REVIEW_TRIGGER; when empty, "/codey review" is still stripped
+// so bare review requests never reopen implement work. Review sessions are
+// started separately by pollReviewTriggers when the feature is enabled.
+func splitReviewTriggerFeedback(feedback []session.Feedback, trigger string) (actionable, triggers []session.Feedback) {
+	trigger = strings.TrimSpace(trigger)
+	if trigger == "" {
+		trigger = "/codey review"
+	}
+	for _, f := range feedback {
+		if f.Kind == session.KindComment || f.Kind == "" {
+			if _, matches := parseReviewTrigger(f.Body, trigger); matches {
+				triggers = append(triggers, f)
+				continue
+			}
+		}
+		actionable = append(actionable, f)
+	}
+	return actionable, triggers
+}
+
 // runWorkUnit reopens the session for new activity: re-clone the PR branch,
 // resume the Claude Code conversation with the new comments and/or commits,
 // push any resulting changes, and post Claude's reply on the PR.
+// promptFeedback is what the agent sees; cursorFeedback is used to advance
+// LastCheckedAt (actionable feedback plus any review triggers in the same batch).
 // The session must already be StatusWorking (claimed by launchAsync).
-func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, newCommits []session.Commit, headSHA string) error {
+func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s session.Session, promptFeedback, cursorFeedback []session.Feedback, newCommits []session.Commit, headSHA string) error {
 	log.Printf("session %s: reopening for PR %s/%s#%d on agent %q (%d comment(s), %d external commit(s))",
-		s.ID, s.Owner, s.Repo, s.PRNumber, m.agentName(s), len(feedback), len(newCommits))
+		s.ID, s.Owner, s.Repo, s.PRNumber, m.agentName(s), len(promptFeedback), len(newCommits))
 	// On failure, release the workspace and go back to watching; cursors only
 	// advance on success, so the next poll retries the same activity.
 	revert := func() {
 		m.releaseWorkspace(s)
-		_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
+		if err := m.releaseToWatching(s.ID); err != nil {
+			log.Printf("session %s: release to watching after work unit error: %v", s.ID, err)
+		}
 	}
 
 	if err := os.RemoveAll(s.Workspace); err != nil {
@@ -1502,7 +1646,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
 	started := time.Now().UTC()
-	res, err := m.runAgent(cctx, s, s.Workspace, workPrompt(feedback, newCommits, s.LastHeadSHA, headSHA), s.AgentSessionID)
+	res, err := m.runAgent(cctx, s, s.Workspace, workPrompt(promptFeedback, newCommits, s.LastHeadSHA, headSHA), s.AgentSessionID)
 	completed := time.Now().UTC()
 	if err != nil {
 		revert()
@@ -1529,7 +1673,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	if err == nil && ahead > 0 {
 		if err := m.pushWithRetry(ctx, prov, s); err != nil {
 			if gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
-				if err := m.handleNonRetryablePushError(ctx, prov, s, feedback, headSHA, err); err != nil {
+				if err := m.handleNonRetryablePushError(ctx, prov, s, cursorFeedback, headSHA, err); err != nil {
 					revert()
 					return err
 				}
@@ -1551,10 +1695,10 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	// Advance cursors while still claimed as working. Flip to watching only after
 	// workspace cleanup and EventReplied so a concurrent poll cannot merge/close
 	// the session (or start another unit on the same workspace) before those
-	// side effects finish. Comments: past the newest one handled (+1s, the API's
-	// `since` filter is inclusive at the boundary). Head: what we pushed, or
-	// the head we just reviewed.
-	newLastChecked := lastCheckedAfterFeedback(s.LastCheckedAt, feedback)
+	// side effects finish. Comments: past the newest one in this batch (+1s, the
+	// API's `since` filter is inclusive at the boundary). Head: what we pushed,
+	// or the head we just reviewed.
+	newLastChecked := lastCheckedAfterFeedback(s.LastCheckedAt, cursorFeedback)
 	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
 		x.LastCheckedAt = newLastChecked
 		x.LastHeadSHA = newLastHead
@@ -1571,12 +1715,9 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	}
 	m.emit(ctx, s, session.EventReplied,
 		fmt.Sprintf("Replied on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
-		replySummary(feedback, newCommits))
+		replySummary(promptFeedback, newCommits))
 	log.Printf("session %s: replied on PR %s/%s#%d", s.ID, s.Owner, s.Repo, s.PRNumber)
-	_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
-		x.Status = session.StatusWatching
-	})
-	return nil
+	return m.releaseToWatching(s.ID)
 }
 
 func (m *Manager) pushWithRetry(ctx context.Context, prov hosting.Provider, s session.Session) error {
@@ -1645,17 +1786,23 @@ func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.
 		"Git rejected the push with a non-retryable error. I posted the error on the PR and will wait for new activity before retrying.")
 	log.Printf("session %s: non-retryable push rejected on PR %s/%s#%d; advanced cursors and waiting for new activity",
 		s.ID, s.Owner, s.Repo, s.PRNumber)
-	_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
-		x.Status = session.StatusWatching
-	})
-	return nil
+	return m.releaseToWatching(s.ID)
 }
 
 func lastCheckedAfterFeedback(current time.Time, feedback []session.Feedback) time.Time {
 	if len(feedback) == 0 {
 		return current
 	}
-	return feedback[len(feedback)-1].CreatedAt.Add(time.Second)
+	// Use the newest timestamp, not the last slice element: callers may pass
+	// concatenated partitions (actionable + stripped triggers) that are not
+	// time-ordered.
+	newest := feedback[0].CreatedAt
+	for _, f := range feedback[1:] {
+		if f.CreatedAt.After(newest) {
+			newest = f.CreatedAt
+		}
+	}
+	return newest.Add(time.Second)
 }
 
 // reviewBatchWait returns how much longer a PR's pending feedback should be
@@ -1994,7 +2141,6 @@ func reviewPrompt(s session.Session, headSHA string) string {
 
 Inspect the repository and the pull request changes. Produce only valid JSON matching this schema:
 {
-  "event": "COMMENT",
   "summary": "Overall review summary in Markdown.",
   "comments": [
     {"path": "relative/file.go", "line": 123, "body": "Inline review comment."}
@@ -2002,13 +2148,14 @@ Inspect the repository and the pull request changes. Produce only valid JSON mat
 }
 
 Rules:
-- event must be COMMENT, REQUEST_CHANGES, or APPROVE. Use COMMENT unless you are certain another event is appropriate.
 - comments is optional; include only comments that should appear inline on changed PR diff lines.
 - line must be the final-file line number for the inline comment.
-- Do not wrap the JSON in Markdown fences or include any text outside the JSON.`, s.Owner, s.Repo, s.PRNumber, short(headSHA))
+- Do not wrap the JSON in Markdown fences or include any text outside the JSON.
+- The review is always submitted as a comment (never approve or request changes).`, s.Owner, s.Repo, s.PRNumber, short(headSHA))
 }
 
 type structuredReview struct {
+	// Event is ignored: reviews are always submitted as COMMENT.
 	Event    string                    `json:"event"`
 	Summary  string                    `json:"summary"`
 	Comments []structuredReviewComment `json:"comments"`
@@ -2028,7 +2175,8 @@ func parseReviewResult(raw string) (session.Review, error) {
 		return session.Review{}, fmt.Errorf("review output was not valid JSON: %w", err)
 	}
 	var r session.Review
-	r.Event = strings.ToUpper(strings.TrimSpace(sr.Event))
+	// Reviews are always comments — never approve or request changes.
+	r.Event = "COMMENT"
 	r.Body = strings.TrimSpace(sr.Summary)
 	for _, c := range sr.Comments {
 		r.Comments = append(r.Comments, session.ReviewComment{
@@ -2042,11 +2190,8 @@ func parseReviewResult(raw string) (session.Review, error) {
 }
 
 func validateReview(r session.Review, diffLines map[string]map[int]bool) session.Review {
-	switch r.Event {
-	case "COMMENT", "REQUEST_CHANGES", "APPROVE":
-	default:
-		r.Event = "COMMENT"
-	}
+	// Reviews are always comments — never approve or request changes.
+	r.Event = "COMMENT"
 	if strings.TrimSpace(r.Body) == "" {
 		r.Body = "Codey reviewed this pull request."
 	}

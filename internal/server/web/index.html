@@ -84,6 +84,12 @@
   }
   select { max-width: 240px; cursor: pointer; }
   textarea { min-height: 92px; }
+  .filters {
+    display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-end;
+    padding: 12px 18px; border-bottom: 1px solid var(--border-soft);
+  }
+  .filters .field { flex: 1; min-width: 160px; max-width: 320px; }
+  .filters select { max-width: none; }
   .row { display: flex; gap: 20px; flex-wrap: wrap; align-items: center; }
   .check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 14px; cursor: pointer; }
   .check input { accent-color: var(--accent); width: 15px; height: 15px; }
@@ -121,6 +127,7 @@
   .status.watching { color: var(--ok); background: rgba(70,208,127,0.12); border-color: rgba(70,208,127,0.3); }
   .status.merged { color: var(--violet); background: rgba(176,140,255,0.12); border-color: rgba(176,140,255,0.3); }
   .status.closed { color: var(--muted); background: rgba(134,143,163,0.1); border-color: rgba(134,143,163,0.22); }
+  .status.reviewed { color: var(--violet); background: rgba(176,140,255,0.12); border-color: rgba(176,140,255,0.3); }
   .status.error { color: var(--err); background: rgba(255,107,107,0.12); border-color: rgba(255,107,107,0.3); }
   .agent {
     font-size: 10.5px; font-weight: 600; letter-spacing: 0.04em;
@@ -187,6 +194,20 @@
 
   <div class="panel">
     <h2>Sessions <button class="ghost" id="refresh">Refresh</button></h2>
+    <div class="filters">
+      <div class="field">
+        <label for="filter-repo">Repository</label>
+        <select id="filter-repo" aria-label="Filter by repository">
+          <option value="">All repos</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="filter-status">Status</label>
+        <select id="filter-status" aria-label="Filter by status">
+          <option value="">All statuses</option>
+        </select>
+      </div>
+    </div>
     <div class="list" id="sessions"><div class="empty">Loading…</div></div>
   </div>
 </main>
@@ -194,6 +215,10 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const expandedSessions = new Set();
+// Known lifecycle statuses (see internal/session). Always offered in the
+// status filter so the dropdown is stable even when a value has no matches.
+const KNOWN_STATUSES = ["working", "watching", "merged", "closed", "reviewed", "error"];
+let allSessions = [];
 
 function timeAgo(iso) {
   const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
@@ -223,14 +248,64 @@ function interactionLabel(kind) {
   return kind || "Run";
 }
 
+function repoKey(s) {
+  return `${s.owner || ""}/${s.repo || ""}`;
+}
+
+function updateFilterOptions(list) {
+  const repoSel = $("filter-repo");
+  const statusSel = $("filter-status");
+  const prevRepo = repoSel.value;
+  const prevStatus = statusSel.value;
+
+  const repos = [...new Set(list.map(repoKey).filter((r) => r !== "/"))].sort((a, b) => a.localeCompare(b));
+  repoSel.innerHTML = '<option value="">All repos</option>' +
+    repos.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join("");
+  if (repos.includes(prevRepo)) repoSel.value = prevRepo;
+
+  // Prefer known order; append any unexpected statuses from data.
+  const seen = new Set(KNOWN_STATUSES);
+  const extras = [...new Set(list.map((s) => s.status).filter(Boolean))]
+    .filter((s) => !seen.has(s))
+    .sort((a, b) => a.localeCompare(b));
+  const statuses = KNOWN_STATUSES.concat(extras);
+  statusSel.innerHTML = '<option value="">All statuses</option>' +
+    statuses.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
+  if (statuses.includes(prevStatus)) statusSel.value = prevStatus;
+}
+
+function filteredSessions(list) {
+  const repo = $("filter-repo").value;
+  const status = $("filter-status").value;
+  return list.filter((s) => {
+    if (repo && repoKey(s) !== repo) return false;
+    if (status && s.status !== status) return false;
+    return true;
+  });
+}
+
+function renderSessions() {
+  const el = $("sessions");
+  if (!allSessions.length) {
+    el.innerHTML = '<div class="empty">No sessions yet. Create one above.</div>';
+    return;
+  }
+  const list = filteredSessions(allSessions)
+    .slice()
+    .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+  if (!list.length) {
+    el.innerHTML = '<div class="empty">No sessions match the current filters.</div>';
+    return;
+  }
+  el.innerHTML = list.map(renderSession).join("");
+}
+
 async function loadSessions() {
   try {
     const r = await fetch("/api/sessions");
-    const list = (await r.json()) || [];
-    const el = $("sessions");
-    if (!list.length) { el.innerHTML = '<div class="empty">No sessions yet. Create one above.</div>'; return; }
-    list.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-    el.innerHTML = list.map(renderSession).join("");
+    allSessions = (await r.json()) || [];
+    updateFilterOptions(allSessions);
+    renderSessions();
   } catch (e) { /* keep last view */ }
 }
 
@@ -279,7 +354,7 @@ $("sessions").addEventListener("click", async (e) => {
     e.preventDefault();
     if (expandedSessions.has(toggleID)) expandedSessions.delete(toggleID);
     else expandedSessions.add(toggleID);
-    loadSessions();
+    renderSessions();
     return;
   }
   const delID = e.target.getAttribute("data-del");
@@ -299,6 +374,8 @@ $("sessions").addEventListener("click", async (e) => {
   }
 });
 
+$("filter-repo").addEventListener("change", renderSessions);
+$("filter-status").addEventListener("change", renderSessions);
 $("refresh").addEventListener("click", loadSessions);
 
 $("new-form").addEventListener("submit", async (e) => {
