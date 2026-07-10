@@ -1131,6 +1131,9 @@ func (m *Manager) PollOnce() {
 
 // pollIssues scans every provider for open issues carrying the configured
 // label and starts an issue-driven session for any that don't have one yet.
+// Lookup is read-first so already-claimed issues don't pay a failed INSERT
+// every tick; the unique issue index still makes createIssueSession race-safe
+// when two pollers try to claim the same issue at once.
 func (m *Manager) pollIssues(ctx context.Context) {
 	if m.cfg.IssueLabel == "" {
 		return
@@ -1142,6 +1145,20 @@ func (m *Manager) pollIssues(ctx context.Context) {
 			continue
 		}
 		for _, iss := range issues {
+			existing, ok, err := m.store.GetByIssue(prov.Name(), iss.Owner, iss.Repo, iss.Number)
+			if err != nil {
+				log.Printf("get issue session for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
+				continue
+			}
+			if ok {
+				// One session per issue — never create a second. If that
+				// session has finished but the issue still carries the label,
+				// the earlier label cleanup didn't take; strip it now
+				// (idempotent, so retrying every tick until it sticks is safe).
+				m.maybeStripStaleIssueLabel(ctx, prov, iss, existing)
+				continue
+			}
+
 			s, claimed, err := m.createIssueSession(prov, iss)
 			if err != nil {
 				log.Printf("create issue session for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
@@ -1151,24 +1168,30 @@ func (m *Manager) pollIssues(ctx context.Context) {
 				m.startInitial(s.ID)
 				continue
 			}
-
-			existing, ok, err := m.store.GetByIssue(prov.Name(), iss.Owner, iss.Repo, iss.Number)
+			// Lost the claim race: another writer inserted first. Re-load for
+			// stale-label cleanup (same as the ok path above).
+			existing, ok, err = m.store.GetByIssue(prov.Name(), iss.Owner, iss.Repo, iss.Number)
 			if err != nil {
-				log.Printf("get existing issue session for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
+				log.Printf("get issue session after claim race for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
 				continue
 			}
-			if ok {
-				// One session per issue — never create a second. If that
-				// session has finished but the issue still carries the label,
-				// the earlier label cleanup didn't take; strip it now
-				// (idempotent, so retrying every tick until it sticks is safe).
-				if existing.Status == session.StatusClosed || existing.Status == session.StatusMerged {
-					if err := prov.RemoveLabel(ctx, iss.Owner, iss.Repo, iss.Number, m.cfg.IssueLabel); err != nil {
-						log.Printf("remove stale label from %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
-					}
-				}
+			if !ok {
+				log.Printf("issue %s/%s#%d: unique claim failed but no session found", iss.Owner, iss.Repo, iss.Number)
+				continue
 			}
+			m.maybeStripStaleIssueLabel(ctx, prov, iss, existing)
 		}
+	}
+}
+
+// maybeStripStaleIssueLabel removes the trigger label when a finished session
+// still owns the issue. Idempotent — safe to call every poll until it sticks.
+func (m *Manager) maybeStripStaleIssueLabel(ctx context.Context, prov hosting.Provider, iss session.Issue, existing session.Session) {
+	if existing.Status != session.StatusClosed && existing.Status != session.StatusMerged {
+		return
+	}
+	if err := prov.RemoveLabel(ctx, iss.Owner, iss.Repo, iss.Number, m.cfg.IssueLabel); err != nil {
+		log.Printf("remove stale label from %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
 	}
 }
 

@@ -219,16 +219,11 @@ func (st *SQLite) Put(s session.Session) error {
 	if err != nil {
 		return err
 	}
+	// Plain INSERT (not upsert): creates must fail on id collision rather than
+	// silently overwriting another session. Lifecycle changes use Update.
 	_, err = st.db.Exec(`
 		INSERT INTO sessions (id, data, created_at, provider, owner, repo, issue_number, review_trigger_comment_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			data = excluded.data,
-			provider = excluded.provider,
-			owner = excluded.owner,
-			repo = excluded.repo,
-			issue_number = excluded.issue_number,
-			review_trigger_comment_id = excluded.review_trigger_comment_id`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		s.ID, string(data), s.CreatedAt.UTC().Format(time.RFC3339Nano),
 		nullString(s.Provider), nullString(s.Owner), nullString(s.Repo), nullIssueNumber(s), nullReviewTriggerID(s))
 	if err != nil {

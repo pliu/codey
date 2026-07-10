@@ -11,7 +11,8 @@ type Store interface {
 	Get(id string) (session.Session, bool, error)
 	// GetByIssue returns the session that claimed an issue, and whether it exists.
 	GetByIssue(provider, owner, repo string, issueNumber int) (session.Session, bool, error)
-	// Put inserts or replaces a session.
+	// Put inserts a new session. It errors if the id (or another unique claim
+	// such as issue/review-trigger) is already taken; use Update for changes.
 	Put(s session.Session) error
 	// Update applies fn to the stored session atomically (read-modify-write
 	// under a transaction or lock), stamps UpdatedAt, and persists it.

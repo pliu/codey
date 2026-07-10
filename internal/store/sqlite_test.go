@@ -50,14 +50,14 @@ func TestSQLiteCRUD(t *testing.T) {
 		t.Fatalf("Get a = %+v", got)
 	}
 
-	// Put with the same ID replaces.
+	// Put with the same ID must not overwrite; use Update for mutations.
 	a.Prompt = "first-replaced"
-	if err := st.Put(a); err != nil {
-		t.Fatal(err)
+	if err := st.Put(a); err == nil {
+		t.Fatal("Put of existing id should error")
 	}
 	got, _, _ = st.Get("a")
-	if got.Prompt != "first-replaced" {
-		t.Fatalf("Put replace: prompt = %q", got.Prompt)
+	if got.Prompt != "first" {
+		t.Fatalf("failed Put must leave row unchanged: prompt = %q", got.Prompt)
 	}
 }
 
@@ -106,6 +106,28 @@ func TestSQLitePersistsAcrossReopen(t *testing.T) {
 	}
 	if got.Prompt != "persist me" {
 		t.Fatalf("after reopen: %+v", got)
+	}
+}
+
+func TestSQLitePutDoesNotOverwriteByID(t *testing.T) {
+	st := newTestStore(t, filepath.Join(t.TempDir(), "s.db"))
+	now := time.Now().UTC()
+	if err := st.Put(session.Session{
+		ID: "same", Prompt: "original", Status: session.StatusWorking, CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Put(session.Session{
+		ID: "same", Prompt: "intruder", Status: session.StatusWatching, CreatedAt: now,
+	}); err == nil {
+		t.Fatal("second Put with the same id should fail")
+	}
+	got, ok, err := st.Get("same")
+	if err != nil || !ok {
+		t.Fatalf("Get: ok=%v err=%v", ok, err)
+	}
+	if got.Prompt != "original" || got.Status != session.StatusWorking {
+		t.Fatalf("original row was overwritten: %+v", got)
 	}
 }
 
