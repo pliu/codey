@@ -828,7 +828,7 @@ func TestCommentsFilteredByMarkerNotAuthor(t *testing.T) {
 	}
 }
 
-func TestPRReviewTriggerCreatesSessionAndPostsStructuredReviewOnce(t *testing.T) {
+func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T) {
 	dir := t.TempDir()
 	bare := seedOrigin(t, dir)
 	head := seedPullRef(t, bare, 1)
@@ -841,7 +841,7 @@ func TestPRReviewTriggerCreatesSessionAndPostsStructuredReviewOnce(t *testing.T)
 			Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1",
 		}},
 		prComments: []session.Comment{{
-			ID: 101, Author: "codey-bot", Body: "/codey review", CreatedAt: now,
+			ID: 101, Author: "codey-bot", Body: "/codey review codex", CreatedAt: now,
 		}},
 		diffLines: map[string]map[int]bool{"README.md": {1: true}},
 	}
@@ -886,6 +886,9 @@ func TestPRReviewTriggerCreatesSessionAndPostsStructuredReviewOnce(t *testing.T)
 	if reviewSession.ReviewTriggerCommentID != 101 {
 		t.Fatalf("trigger comment id not stored: %+v", reviewSession)
 	}
+	if reviewSession.Agent != "codex" || reviewSession.AgentAutoSelected {
+		t.Fatalf("named review agent was not pinned: %+v", reviewSession)
+	}
 	if len(fake.postedReviews) != 1 {
 		t.Fatalf("expected one posted review, got %d", len(fake.postedReviews))
 	}
@@ -903,6 +906,83 @@ func TestPRReviewTriggerCreatesSessionAndPostsStructuredReviewOnce(t *testing.T)
 	m.PollOnce()
 	if len(fake.postedReviews) != 1 {
 		t.Fatalf("same trigger comment should not post another review, got %d", len(fake.postedReviews))
+	}
+}
+
+func TestParseReviewTrigger(t *testing.T) {
+	const trigger = "/codey review"
+	tests := []struct {
+		name      string
+		body      string
+		wantAgent string
+		wantMatch bool
+	}{
+		{name: "bare trigger", body: "/codey review", wantMatch: true},
+		{name: "named agent", body: "/codey review codex", wantAgent: "codex", wantMatch: true},
+		{name: "surrounding whitespace", body: "  /codey review\tclaude  ", wantAgent: "claude", wantMatch: true},
+		{name: "trigger prefix only", body: "/codey reviewer", wantMatch: false},
+		{name: "unrelated comment", body: "please /codey review", wantMatch: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotAgent, gotMatch := parseReviewTrigger(tt.body, trigger)
+			if gotAgent != tt.wantAgent || gotMatch != tt.wantMatch {
+				t.Fatalf("parseReviewTrigger(%q, %q) = (%q, %v), want (%q, %v)",
+					tt.body, trigger, gotAgent, gotMatch, tt.wantAgent, tt.wantMatch)
+			}
+		})
+	}
+}
+
+func TestCreateReviewSessionAgentSelection(t *testing.T) {
+	tests := []struct {
+		name          string
+		requested     string
+		paused        string
+		wantAgent     string
+		wantAutomatic bool
+	}{
+		{
+			name:          "bare trigger selects a non-throttled agent",
+			paused:        "claude",
+			wantAgent:     "codex",
+			wantAutomatic: true,
+		},
+		{
+			name:          "configured agent is pinned even when throttled",
+			requested:     "codex",
+			paused:        "codex",
+			wantAgent:     "codex",
+			wantAutomatic: false,
+		},
+		{
+			name:          "unknown agent falls back to a non-throttled agent",
+			requested:     "missing",
+			paused:        "claude",
+			wantAgent:     "codex",
+			wantAutomatic: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeProvider{state: hosting.PROpen, headSHA: "head"}
+			m, _ := newTestManager(t, fake)
+			m.gateFor(tt.paused).pause(time.Now().Add(time.Minute))
+
+			s, claimed, err := m.createReviewSession(context.Background(), fake, session.PullRequest{
+				Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1",
+			}, session.Comment{ID: 101, Author: "codey-bot"}, tt.requested)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !claimed {
+				t.Fatal("review trigger was not claimed")
+			}
+			if s.Agent != tt.wantAgent || s.AgentAutoSelected != tt.wantAutomatic {
+				t.Fatalf("agent selection = (%q, automatic=%v), want (%q, automatic=%v)",
+					s.Agent, s.AgentAutoSelected, tt.wantAgent, tt.wantAutomatic)
+			}
+		})
 	}
 }
 
