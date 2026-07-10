@@ -2047,7 +2047,6 @@ func reviewPrompt(s session.Session, headSHA string) string {
 
 Inspect the repository and the pull request changes. Produce only valid JSON matching this schema:
 {
-  "event": "COMMENT",
   "summary": "Overall review summary in Markdown.",
   "comments": [
     {"path": "relative/file.go", "line": 123, "body": "Inline review comment."}
@@ -2055,13 +2054,14 @@ Inspect the repository and the pull request changes. Produce only valid JSON mat
 }
 
 Rules:
-- event must be COMMENT, REQUEST_CHANGES, or APPROVE. Use COMMENT unless you are certain another event is appropriate.
 - comments is optional; include only comments that should appear inline on changed PR diff lines.
 - line must be the final-file line number for the inline comment.
-- Do not wrap the JSON in Markdown fences or include any text outside the JSON.`, s.Owner, s.Repo, s.PRNumber, short(headSHA))
+- Do not wrap the JSON in Markdown fences or include any text outside the JSON.
+- The review is always submitted as a comment (never approve or request changes).`, s.Owner, s.Repo, s.PRNumber, short(headSHA))
 }
 
 type structuredReview struct {
+	// Event is ignored: reviews are always submitted as COMMENT.
 	Event    string                    `json:"event"`
 	Summary  string                    `json:"summary"`
 	Comments []structuredReviewComment `json:"comments"`
@@ -2081,7 +2081,8 @@ func parseReviewResult(raw string) (session.Review, error) {
 		return session.Review{}, fmt.Errorf("review output was not valid JSON: %w", err)
 	}
 	var r session.Review
-	r.Event = strings.ToUpper(strings.TrimSpace(sr.Event))
+	// Reviews are always comments — never approve or request changes.
+	r.Event = "COMMENT"
 	r.Body = strings.TrimSpace(sr.Summary)
 	for _, c := range sr.Comments {
 		r.Comments = append(r.Comments, session.ReviewComment{
@@ -2095,11 +2096,8 @@ func parseReviewResult(raw string) (session.Review, error) {
 }
 
 func validateReview(r session.Review, diffLines map[string]map[int]bool) session.Review {
-	switch r.Event {
-	case "COMMENT", "REQUEST_CHANGES", "APPROVE":
-	default:
-		r.Event = "COMMENT"
-	}
+	// Reviews are always comments — never approve or request changes.
+	r.Event = "COMMENT"
 	if strings.TrimSpace(r.Body) == "" {
 		r.Body = "Codey reviewed this pull request."
 	}
