@@ -141,6 +141,13 @@ func (m *Manager) agentPRBody(s session.Session, body, footer string) string {
 	return fmt.Sprintf("%s\n\n%s\n_%s via `%s`._", body, commentMarker, footer, m.agentName(s))
 }
 
+// agentReviewBody formats the conversation-level summary of a one-shot pull
+// request review. The visible footer identifies which agent performed the
+// review, while the hidden marker preserves restart-safe deduplication.
+func (m *Manager) agentReviewBody(s session.Session, body string) string {
+	return fmt.Sprintf("%s\n\n%s\n_Review by `%s`._", strings.TrimSpace(body), reviewMarker(s), m.agentName(s))
+}
+
 // pickAgent resolves the coding agent for a new session. A caller-specified
 // agent is honored verbatim. When none is specified, one is chosen at random
 // from the agents that are currently available — registered and not paused on a
@@ -526,7 +533,7 @@ func (m *Manager) runReviewTask(id string) {
 		return
 	}
 	review = validateReview(review, diffLines)
-	review.Body = strings.TrimSpace(review.Body) + "\n\n" + marker
+	review.Body = m.agentReviewBody(s, review.Body)
 	_, _ = m.updateUnlessTerminal(id, func(x *session.Session) {
 		x.AgentSessionID = res.SessionID
 		recordInteraction(x, "review", started, completed, res)

@@ -1077,6 +1077,9 @@ func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T)
 	if got.Event != "COMMENT" || !strings.Contains(got.Body, reviewMarker(reviewSession)) {
 		t.Fatalf("review missing event/marker: %+v", got)
 	}
+	if !strings.Contains(got.Body, "Review by `codex`") {
+		t.Fatalf("review body should name the selected agent: %q", got.Body)
+	}
 	if len(got.Comments) != 1 || got.Comments[0].Path != "README.md" || got.Comments[0].Line != 1 {
 		t.Fatalf("valid inline comment not preserved: %+v", got.Comments)
 	}
@@ -1563,6 +1566,32 @@ func TestAgentPRBodyNamesResolvedAgent(t *testing.T) {
 	}
 	if !strings.Contains(got, "Opened by codey session `abc` via `codex`") {
 		t.Fatalf("PR body should name the agent: %q", got)
+	}
+}
+
+func TestAgentReviewBodyNamesResolvedAgent(t *testing.T) {
+	m, _ := newTestManager(t, &fakeProvider{})
+
+	for _, tt := range []struct {
+		name string
+		s    session.Session
+		want string
+	}{
+		{name: "selected agent", s: session.Session{ID: "review-1", Agent: "grok", ReviewTriggerCommentID: 123}, want: "Review by `grok`"},
+		{name: "legacy session uses default", s: session.Session{ID: "review-2", ReviewTriggerCommentID: 456}, want: "Review by `claude`"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := m.agentReviewBody(tt.s, "Looks good. ")
+			if !strings.Contains(got, "Looks good.") {
+				t.Fatalf("missing review summary: %q", got)
+			}
+			if !strings.Contains(got, reviewMarker(tt.s)) {
+				t.Fatalf("review missing marker: %q", got)
+			}
+			if !strings.Contains(got, tt.want) {
+				t.Fatalf("review body = %q, want it to contain %q", got, tt.want)
+			}
+		})
 	}
 }
 
