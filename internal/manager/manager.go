@@ -76,8 +76,10 @@ type Manager struct {
 	// each agent's independent token budget is governed on its own.
 	gatesMu sync.Mutex
 	gates   map[string]*gate
-	// initialInflight dedupes initial-task launches (which run in goroutines):
-	// without it, CreateSession and a poll tick could start the same one twice.
+	// initialInflight dedupes initial-task and PR-review launches (which run in
+	// goroutines): without it, CreateSession and a poll tick could start the
+	// same one twice. Watching work units use status watching→working as their
+	// claim instead (see launchAsync).
 	initialMu       sync.Mutex
 	initialInflight map[string]bool
 	// runAgentOverride, when non-nil, replaces real agent dispatch — a test
@@ -1019,32 +1021,26 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 		return nil
 	}
 
-	// Gate the turn like a PR work unit: skip (and retry on a later poll, since
-	// the comment cursor only advances on success) when no concurrency slot is
-	// free or the agent is paused for a usage limit.
+	// Gate and launch the turn asynchronously (same pattern as PR work units and
+	// initial tasks) so a long agent run does not stall the poll loop. Cursors
+	// only advance on success, so a full gate simply retries on a later tick.
 	agentName := m.agentName(s)
-	g := m.gateFor(agentName)
-	if !g.acquire() {
-		return nil
-	}
-	defer g.release()
-
-	log.Printf("session %s: %d new answer(s) on issue %s/%s#%d on agent %q", s.ID, len(answers), s.Owner, s.Repo, s.IssueNumber, agentName)
-	updated, err := m.updateIfStatus(s.ID, session.StatusWatching, func(x *session.Session) { x.Status = session.StatusWorking })
-	if err != nil || !updated {
-		return err
-	}
-	if err := m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers); err != nil {
-		// Leave the comment cursor unadvanced and return to watching so the
-		// next tick retries the same answers.
-		m.releaseWorkspace(s)
-		_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
-		if le := agent.AsLimit(err); le != nil {
-			// Not a real failure: hold this agent and retry once it refreshes.
-			m.pauseForLimit(le, s.ID, agentName)
-			return nil
+	if !m.launchAsync(s.ID, agentName, func() {
+		log.Printf("session %s: %d new answer(s) on issue %s/%s#%d on agent %q", s.ID, len(answers), s.Owner, s.Repo, s.IssueNumber, agentName)
+		if err := m.handleIssueTurn(context.Background(), prov, s, issueFeedbackPrompt(answers), answers); err != nil {
+			// Leave the comment cursor unadvanced and return to watching so the
+			// next tick retries the same answers.
+			m.releaseWorkspace(s)
+			_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
+			if le := agent.AsLimit(err); le != nil {
+				// Not a real failure: hold this agent and retry once it refreshes.
+				m.pauseForLimit(le, s.ID, agentName)
+				return
+			}
+			log.Printf("session %s: issue turn error, will retry: %v", s.ID, err)
 		}
-		return err
+	}) {
+		return nil
 	}
 	return nil
 }
@@ -1421,37 +1417,61 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		return nil
 	}
 
-	// Gate the work unit: skip (and retry on a later poll, since cursors only
-	// advance on success) when no concurrency slot is free or the agent is
-	// paused for a usage limit. The work unit runs inline, so it counts against
-	// the cap alongside any initial tasks running in goroutines.
+	// Gate and launch the work unit asynchronously so a long agent run does not
+	// stall the poll loop (and other sessions behind this one). Cursors only
+	// advance on success, so a full gate simply retries on a later tick. The
+	// gate slot counts against the same cap as initial tasks.
 	agentName := m.agentName(s)
-	g := m.gateFor(agentName)
-	if !g.acquire() {
+	if !m.launchAsync(s.ID, agentName, func() {
+		if err := m.runWorkUnit(context.Background(), prov, s, feedback, newCommits, headSHA); err != nil {
+			if le := agent.AsLimit(err); le != nil {
+				// Not a real failure: hold this agent and retry once it refreshes.
+				m.pauseForLimit(le, s.ID, agentName)
+				return
+			}
+			log.Printf("session %s: work unit error, will retry: %v", s.ID, err)
+		}
+	}) {
 		return nil
 	}
-	defer g.release()
-	if err := m.runWorkUnit(ctx, prov, s, feedback, newCommits, headSHA); err != nil {
-		if le := agent.AsLimit(err); le != nil {
-			// Not a real failure: hold this agent and retry once it refreshes.
-			m.pauseForLimit(le, s.ID, agentName)
-			return nil
-		}
-		return err
-	}
 	return nil
+}
+
+// launchAsync claims a watching session as working, reserves a gate slot, and
+// runs fn in a goroutine. It returns false (without starting fn) when no
+// concurrency slot is free, the agent is paused, or the session is no longer
+// watching. The watching→working claim is what stops a later poll tick from
+// starting a second unit for the same session (unlike initial tasks, which stay
+// working until they open a PR and therefore need initialInflight). On success
+// the caller must not release the gate — launchAsync's goroutine does that when
+// fn returns.
+func (m *Manager) launchAsync(id, agentName string, fn func()) bool {
+	g := m.gateFor(agentName)
+	if !g.acquire() {
+		return false
+	}
+	// Claim before launching so the next poll tick cannot start another unit for
+	// the same session. If the claim fails (closed/merged mid-poll), free the
+	// slot and treat this as a no-op.
+	updated, err := m.updateIfStatus(id, session.StatusWatching, func(x *session.Session) { x.Status = session.StatusWorking })
+	if err != nil || !updated {
+		g.release()
+		return false
+	}
+	go func() {
+		defer g.release()
+		fn()
+	}()
+	return true
 }
 
 // runWorkUnit reopens the session for new activity: re-clone the PR branch,
 // resume the Claude Code conversation with the new comments and/or commits,
 // push any resulting changes, and post Claude's reply on the PR.
+// The session must already be StatusWorking (claimed by launchAsync).
 func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, newCommits []session.Commit, headSHA string) error {
 	log.Printf("session %s: reopening for PR %s/%s#%d on agent %q (%d comment(s), %d external commit(s))",
 		s.ID, s.Owner, s.Repo, s.PRNumber, m.agentName(s), len(feedback), len(newCommits))
-	updated, err := m.updateIfStatus(s.ID, session.StatusWatching, func(x *session.Session) { x.Status = session.StatusWorking })
-	if err != nil || !updated {
-		return err
-	}
 	// On failure, release the workspace and go back to watching; cursors only
 	// advance on success, so the next poll retries the same activity.
 	revert := func() {
@@ -1521,7 +1541,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	// `since` filter is inclusive at the boundary). Head: what we pushed, or
 	// the head we just reviewed.
 	newLastChecked := lastCheckedAfterFeedback(s.LastCheckedAt, feedback)
-	updated, err = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
+	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
 		x.Status = session.StatusWatching
 		x.LastCheckedAt = newLastChecked
 		x.LastHeadSHA = newLastHead

@@ -474,6 +474,74 @@ func TestCloseDuringInitialPRCreationStaysClosed(t *testing.T) {
 	}
 }
 
+// TestPollLaunchesWorkUnitsWithoutBlocking proves that discovering work on a
+// watched PR only claims+launches the agent in a goroutine: PollOnce returns
+// while the agent is still running, so a long turn cannot stall other sessions
+// later in the same tick (or the next tick).
+func TestPollLaunchesWorkUnitsWithoutBlocking(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s1 := startSession(t, m, st)
+	s2 := startSession(t, m, st)
+
+	// Shared fake PR surface: both sessions see the same open PR state and the
+	// same new comment, so one PollOnce should start work for both.
+	fake.state = hosting.PROpen
+	fake.headSHA = s1.LastHeadSHA
+	fake.feedback = []session.Feedback{
+		{Kind: "comment", Author: "alice", Body: "please fix both", CreatedAt: time.Now().UTC().Add(time.Second)},
+	}
+
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		started <- workdir
+		<-release
+		return &agent.Result{SessionID: "cs-block", Result: "ok"}, nil
+	}
+
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		m.PollOnce()
+	}()
+
+	// PollOnce must return while both agents are still blocked — that is the
+	// whole point of launching work units asynchronously.
+	select {
+	case <-pollDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("PollOnce blocked while work units were still running")
+	}
+
+	got := map[string]bool{}
+	deadline := time.Now().Add(10 * time.Second)
+	for len(got) < 2 && time.Now().Before(deadline) {
+		select {
+		case wd := <-started:
+			got[wd] = true
+		case <-time.After(time.Second):
+		}
+	}
+	if len(got) != 2 {
+		close(release)
+		t.Fatalf("expected both sessions' work units to start during one poll, got %d", len(got))
+	}
+	for _, s := range []session.Session{s1, s2} {
+		cur, _, err := st.Get(s.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur.Status != session.StatusWorking {
+			t.Fatalf("session %s status = %q, want working while agent runs", s.ID, cur.Status)
+		}
+	}
+
+	close(release)
+	waitStatus(t, st, s1.ID, session.StatusWatching)
+	waitStatus(t, st, s2.ID, session.StatusWatching)
+}
+
 func TestFeedbackAddressedAndPushed(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st := newTestManager(t, fake)
@@ -673,11 +741,9 @@ func TestCloseDuringWorkUnitReplyStaysClosed(t *testing.T) {
 	fake.continuePostComment = make(chan struct{})
 	m.runAgentOverride = agentStub("Updated.", map[string]string{"feature.txt": "v2\n"})
 
-	pollDone := make(chan struct{})
-	go func() {
-		defer close(pollDone)
-		m.PollOnce()
-	}()
+	// PollOnce only discovers and launches the work unit; the agent runs in a
+	// goroutine so closing mid-reply does not require waiting for the poll tick.
+	m.PollOnce()
 	select {
 	case <-fake.postCommentStarted:
 	case <-time.After(20 * time.Second):
@@ -690,10 +756,16 @@ func TestCloseDuringWorkUnitReplyStaysClosed(t *testing.T) {
 	waitStatus(t, st, s.ID, session.StatusClosed)
 
 	close(fake.continuePostComment)
-	select {
-	case <-pollDone:
-	case <-time.After(20 * time.Second):
-		t.Fatal("timed out waiting for poll to finish")
+	// Wait for the async work unit to finish posting (session stays closed).
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(fake.posted) > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if len(fake.posted) == 0 {
+		t.Fatal("timed out waiting for in-flight work unit to finish PostComment")
 	}
 
 	cur, _, err := st.Get(s.ID)
