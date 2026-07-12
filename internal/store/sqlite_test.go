@@ -131,6 +131,51 @@ func TestSQLitePutDoesNotOverwriteByID(t *testing.T) {
 	}
 }
 
+func TestSQLiteBackfillRunsOncePerSchemaVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.db")
+	st := newTestStore(t, path)
+	if err := st.Put(session.Session{
+		ID: "legacy", Provider: "github", Owner: "owner", Repo: "repo",
+		IssueNumber: 7, Status: session.StatusWorking, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// GetByIssue reads the extracted columns, so nulling them makes a
+	// backfill run (or its absence) observable across reopens.
+	clearExtracted := func(st *SQLite) {
+		t.Helper()
+		if _, err := st.db.Exec(
+			`UPDATE sessions SET provider = NULL, owner = NULL, repo = NULL, issue_number = NULL`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate a pre-backfill database: columns empty, no recorded version.
+	clearExtracted(st)
+	if _, err := st.db.Exec(`DELETE FROM meta WHERE key = ?`, schemaVersionKey); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Missing version: reopening backfills the columns and records the version.
+	st2 := newTestStore(t, path)
+	if got, ok, err := st2.GetByIssue("github", "owner", "repo", 7); err != nil || !ok || got.ID != "legacy" {
+		t.Fatalf("GetByIssue after backfill: got=%+v ok=%v err=%v", got, ok, err)
+	}
+	if v, ok, err := st2.GetMeta(schemaVersionKey); err != nil || !ok || v != schemaVersion {
+		t.Fatalf("schema version after migrate = %q ok=%v err=%v, want %q", v, ok, err, schemaVersion)
+	}
+
+	// Current version: reopening must skip the backfill (columns stay empty).
+	clearExtracted(st2)
+	st2.Close()
+	st3 := newTestStore(t, path)
+	if _, ok, err := st3.GetByIssue("github", "owner", "repo", 7); err != nil || ok {
+		t.Fatalf("backfill ran despite current schema version: ok=%v err=%v", ok, err)
+	}
+}
+
 func TestSQLiteIssueClaimIsUnique(t *testing.T) {
 	st := newTestStore(t, filepath.Join(t.TempDir(), "s.db"))
 	now := time.Now().UTC()

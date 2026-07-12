@@ -59,6 +59,15 @@ func NewSQLite(path string) (*SQLite, error) {
 	return st, nil
 }
 
+// schemaVersion marks the latest one-time migration pass over existing rows.
+// migrate skips the (full-table) backfill when the stored version is current,
+// so a restart doesn't rescan and rewrite every session. Bump it when a new
+// backfill needs to run.
+const (
+	schemaVersionKey = "schema_version"
+	schemaVersion    = "1"
+)
+
 func (st *SQLite) migrate() error {
 	for _, c := range []struct {
 		name string
@@ -80,8 +89,14 @@ func (st *SQLite) migrate() error {
 			}
 		}
 	}
-	if err := st.backfillSessionColumns(); err != nil {
+	ver, _, err := st.GetMeta(schemaVersionKey)
+	if err != nil {
 		return err
+	}
+	if ver != schemaVersion {
+		if err := st.backfillSessionColumns(); err != nil {
+			return err
+		}
 	}
 	if _, err := st.db.Exec(`
 		CREATE UNIQUE INDEX IF NOT EXISTS sessions_issue_unique
@@ -94,6 +109,13 @@ func (st *SQLite) migrate() error {
 		ON sessions(provider, owner, repo, review_trigger_comment_id)
 		WHERE review_trigger_comment_id IS NOT NULL`); err != nil {
 		return fmt.Errorf("create review trigger index: %w", err)
+	}
+	// Record the version only after the whole pass (backfill + indexes)
+	// succeeded, so an interrupted migration is retried on the next open.
+	if ver != schemaVersion {
+		if err := st.PutMeta(schemaVersionKey, schemaVersion); err != nil {
+			return err
+		}
 	}
 	return nil
 }
