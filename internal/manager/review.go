@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -27,61 +26,16 @@ const (
 // public GitHub issues existed. A var so tests can shrink the window if needed.
 var prReviewBackfillSince = time.Date(2008, 1, 1, 0, 0, 0, 0, time.UTC)
 
+// startReview launches the one-shot review task for a pending review session.
 func (m *Manager) startReview(id string) {
-	s, ok, err := m.store.Get(id)
-	if err != nil || !ok {
-		return
-	}
-	if s.Mode != session.ModeReview || s.Status != session.StatusWorking {
-		return
-	}
-	g := m.gateFor(m.agentName(s))
-	m.initialMu.Lock()
-	if m.initialInflight[id] {
-		m.initialMu.Unlock()
-		return
-	}
-	if !g.acquire() {
-		m.initialMu.Unlock()
-		return
-	}
-	m.initialInflight[id] = true
-	m.initialMu.Unlock()
-	go func() {
-		defer func() {
-			g.release()
-			m.initialMu.Lock()
-			delete(m.initialInflight, id)
-			m.initialMu.Unlock()
-		}()
-		m.runReviewTask(id)
-	}()
+	m.launch(id, func(s session.Session) bool {
+		return s.Mode == session.ModeReview && s.Status == session.StatusWorking
+	}, m.runReviewTask)
 }
 
 func (m *Manager) runReviewTask(id string) {
 	ctx := context.Background()
-	fail := func(err error) {
-		gaveUp := false
-		updated, _ := m.updateUnlessTerminal(id, func(s *session.Session) {
-			s.ConsecutiveErrors++
-			if s.ConsecutiveErrors >= m.cfg.MaxConsecutiveErrors {
-				s.Status = session.StatusError
-				s.Error = gitops.RedactToken(err.Error())
-				gaveUp = true
-			}
-		})
-		if !updated {
-			return
-		}
-		if !gaveUp {
-			log.Printf("session %s: PR review failed, will retry: %v", id, err)
-			return
-		}
-		log.Printf("session %s: PR review failed, giving up after %d attempts: %v", id, m.cfg.MaxConsecutiveErrors, err)
-		if cur, ok, _ := m.store.Get(id); ok {
-			m.emit(ctx, cur, session.EventError, "PR review failed", gitops.RedactToken(err.Error()))
-		}
-	}
+	fail := func(err error) { m.failTask(ctx, id, "PR review", "PR review failed", err) }
 
 	s, ok, err := m.store.Get(id)
 	if err != nil {
@@ -115,11 +69,7 @@ func (m *Manager) runReviewTask(id string) {
 		return
 	}
 
-	if err := os.RemoveAll(s.Workspace); err != nil {
-		fail(err)
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(s.Workspace), 0o755); err != nil {
+	if err := clearWorkspace(s); err != nil {
 		fail(err)
 		return
 	}

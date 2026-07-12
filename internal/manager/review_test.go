@@ -1,0 +1,326 @@
+package manager
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pliu/codey/internal/agent"
+	"github.com/pliu/codey/internal/hosting"
+	"github.com/pliu/codey/internal/session"
+)
+
+func TestPRReviewTriggerFullBackfillOnEmptyCursor(t *testing.T) {
+	// A trigger comment older than the former now-10m default window must still
+	// be claimed on the first poll when no meta cursor exists.
+	dir := t.TempDir()
+	bare := seedOrigin(t, dir)
+	head := seedPullRef(t, bare, 1)
+	old := time.Now().UTC().Add(-24 * time.Hour)
+	fake := &fakeProvider{
+		bare:    bare,
+		state:   hosting.PROpen,
+		headSHA: head,
+		searchPRs: []session.PullRequest{{
+			Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1",
+		}},
+		prComments: []session.Comment{{
+			ID: 777, Author: "codey-bot", Body: "/codey review", CreatedAt: old,
+		}},
+		diffLines: map[string]map[int]bool{"README.md": {1: true}},
+	}
+	m, st := newTestManager(t, fake)
+	m.cfg.PRReviewTrigger = "/codey review"
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		return &agent.Result{SessionID: "rev-old", Result: `{"event":"COMMENT","summary":"ok","comments":[]}`}, nil
+	}
+
+	m.PollOnce()
+	deadline := time.Now().Add(15 * time.Second)
+	var review session.Session
+	for time.Now().Before(deadline) {
+		list, _ := st.List()
+		for _, s := range list {
+			if s.Mode == session.ModeReview && s.ReviewTriggerCommentID == 777 {
+				review = s
+				if s.Status == session.StatusReviewed {
+					goto done
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected backfill to claim old trigger comment 777, last=%+v", review)
+done:
+	raw, ok, err := st.GetMeta(prReviewCursorKey)
+	if err != nil || !ok {
+		t.Fatalf("cursor should lock after successful backfill: ok=%v err=%v", ok, err)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, raw); err != nil {
+		t.Fatalf("cursor value %q: %v", raw, err)
+	}
+
+	// Incremental poll must not create another session for the same comment.
+	m.PollOnce()
+	n := 0
+	list, _ := st.List()
+	for _, s := range list {
+		if s.ReviewTriggerCommentID == 777 {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("expected one session for comment 777, got %d", n)
+	}
+}
+
+func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T) {
+	dir := t.TempDir()
+	bare := seedOrigin(t, dir)
+	head := seedPullRef(t, bare, 1)
+	now := time.Now().UTC()
+	fake := &fakeProvider{
+		bare:    bare,
+		state:   hosting.PROpen,
+		headSHA: head,
+		searchPRs: []session.PullRequest{{
+			Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1",
+		}},
+		prComments: []session.Comment{{
+			ID: 101, Author: "codey-bot", Body: "/codey review codex", CreatedAt: now,
+		}},
+		diffLines: map[string]map[int]bool{"README.md": {1: true}},
+	}
+	m, st := newTestManager(t, fake)
+	m.cfg.PRReviewTrigger = "/codey review"
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		if !strings.Contains(prompt, "Produce only valid JSON") {
+			t.Fatalf("review prompt should require JSON:\n%s", prompt)
+		}
+		return &agent.Result{SessionID: "review-1", Result: `{
+			"event": "COMMENT",
+			"summary": "Looks mostly good.",
+			"comments": [
+				{"path":"README.md","line":1,"body":"Consider a clearer heading."},
+				{"path":"README.md","line":999,"body":"This cannot be placed."}
+			]
+		}`}, nil
+	}
+
+	m.PollOnce()
+	var reviewSession session.Session
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := st.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range list {
+			if s.Mode == session.ModeReview {
+				reviewSession = s
+				break
+			}
+		}
+		if reviewSession.ID != "" && reviewSession.Status == session.StatusReviewed {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if reviewSession.Status != session.StatusReviewed {
+		t.Fatalf("review session not completed: %+v", reviewSession)
+	}
+	if reviewSession.ReviewTriggerCommentID != 101 {
+		t.Fatalf("trigger comment id not stored: %+v", reviewSession)
+	}
+	if reviewSession.Agent != "codex" || reviewSession.AgentAutoSelected {
+		t.Fatalf("named review agent was not pinned: %+v", reviewSession)
+	}
+	if len(fake.postedReviews) != 1 {
+		t.Fatalf("expected one posted review, got %d", len(fake.postedReviews))
+	}
+	got := fake.postedReviews[0]
+	if got.Event != "COMMENT" || !strings.Contains(got.Body, reviewMarker(reviewSession)) {
+		t.Fatalf("review missing event/marker: %+v", got)
+	}
+	if !strings.Contains(got.Body, "Review by `codex`") {
+		t.Fatalf("review body should name the selected agent: %q", got.Body)
+	}
+	if len(got.Comments) != 1 || got.Comments[0].Path != "README.md" || got.Comments[0].Line != 1 {
+		t.Fatalf("valid inline comment not preserved: %+v", got.Comments)
+	}
+	if !strings.Contains(got.Body, "Unplaced inline comments") || !strings.Contains(got.Body, "This cannot be placed") {
+		t.Fatalf("invalid inline comment not folded into body:\n%s", got.Body)
+	}
+
+	m.PollOnce()
+	if len(fake.postedReviews) != 1 {
+		t.Fatalf("same trigger comment should not post another review, got %d", len(fake.postedReviews))
+	}
+}
+
+func TestParseReviewTrigger(t *testing.T) {
+	const trigger = "/codey review"
+	tests := []struct {
+		name      string
+		body      string
+		wantAgent string
+		wantMatch bool
+	}{
+		{name: "bare trigger", body: "/codey review", wantMatch: true},
+		{name: "named agent", body: "/codey review codex", wantAgent: "codex", wantMatch: true},
+		{name: "surrounding whitespace", body: "  /codey review\tclaude  ", wantAgent: "claude", wantMatch: true},
+		{name: "trigger prefix only", body: "/codey reviewer", wantMatch: false},
+		{name: "unrelated comment", body: "please /codey review", wantMatch: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotAgent, gotMatch := parseReviewTrigger(tt.body, trigger)
+			if gotAgent != tt.wantAgent || gotMatch != tt.wantMatch {
+				t.Fatalf("parseReviewTrigger(%q, %q) = (%q, %v), want (%q, %v)",
+					tt.body, trigger, gotAgent, gotMatch, tt.wantAgent, tt.wantMatch)
+			}
+		})
+	}
+}
+
+func TestParseReviewResultAlwaysComment(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{name: "no event field", raw: `{"summary":"Looks fine.","comments":[]}`},
+		{name: "explicit comment", raw: `{"event":"COMMENT","summary":"Looks fine.","comments":[]}`},
+		{name: "request changes ignored", raw: `{"event":"REQUEST_CHANGES","summary":"Please fix.","comments":[]}`},
+		{name: "approve ignored", raw: `{"event":"APPROVE","summary":"LGTM","comments":[]}`},
+		{name: "lowercase approve ignored", raw: `{"event":"approve","summary":"LGTM","comments":[]}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseReviewResult(tt.raw)
+			if err != nil {
+				t.Fatalf("parseReviewResult: %v", err)
+			}
+			if got.Event != "COMMENT" {
+				t.Fatalf("Event = %q, want COMMENT", got.Event)
+			}
+		})
+	}
+}
+
+func TestValidateReviewAlwaysComment(t *testing.T) {
+	diffLines := map[string]map[int]bool{
+		"a.go": {10: true},
+	}
+	for _, event := range []string{"", "COMMENT", "REQUEST_CHANGES", "APPROVE", "approve", "bogus"} {
+		t.Run(event, func(t *testing.T) {
+			got := validateReview(session.Review{
+				Event: event,
+				Body:  "summary",
+				Comments: []session.ReviewComment{
+					{Path: "a.go", Line: 10, Body: "nits"},
+				},
+			}, diffLines)
+			if got.Event != "COMMENT" {
+				t.Fatalf("Event = %q, want COMMENT", got.Event)
+			}
+			if len(got.Comments) != 1 {
+				t.Fatalf("valid comment dropped: %+v", got.Comments)
+			}
+		})
+	}
+}
+
+func TestCreateReviewSessionAgentSelection(t *testing.T) {
+	tests := []struct {
+		name          string
+		requested     string
+		paused        string
+		wantAgent     string
+		wantAutomatic bool
+	}{
+		{
+			name:          "bare trigger selects a non-throttled agent",
+			paused:        "claude",
+			wantAgent:     "codex",
+			wantAutomatic: true,
+		},
+		{
+			name:          "configured agent is pinned even when throttled",
+			requested:     "codex",
+			paused:        "codex",
+			wantAgent:     "codex",
+			wantAutomatic: false,
+		},
+		{
+			name:          "unknown agent falls back to a non-throttled agent",
+			requested:     "missing",
+			paused:        "claude",
+			wantAgent:     "codex",
+			wantAutomatic: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeProvider{state: hosting.PROpen, headSHA: "head"}
+			m, _ := newTestManager(t, fake)
+			m.gateFor(tt.paused).pause(time.Now().Add(time.Minute))
+
+			s, claimed, err := m.createReviewSession(context.Background(), fake, session.PullRequest{
+				Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1",
+			}, session.Comment{ID: 101, Author: "codey-bot"}, tt.requested)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !claimed {
+				t.Fatal("review trigger was not claimed")
+			}
+			if s.Agent != tt.wantAgent || s.AgentAutoSelected != tt.wantAutomatic {
+				t.Fatalf("agent selection = (%q, automatic=%v), want (%q, automatic=%v)",
+					s.Agent, s.AgentAutoSelected, tt.wantAgent, tt.wantAutomatic)
+			}
+		})
+	}
+}
+
+func TestPRReviewRecoveryUsesExistingMarker(t *testing.T) {
+	dir := t.TempDir()
+	bare := seedOrigin(t, dir)
+	head := seedPullRef(t, bare, 1)
+	fake := &fakeProvider{bare: bare, state: hosting.PROpen, headSHA: head}
+	m, st := newTestManager(t, fake)
+	now := time.Now().UTC()
+	s := session.Session{
+		ID:                     "review-recover",
+		Mode:                   session.ModeReview,
+		RepoURL:                "owner/repo",
+		Provider:               fake.Name(),
+		Agent:                  "claude",
+		Owner:                  "owner",
+		Repo:                   "repo",
+		Workspace:              filepath.Join(m.cfg.DataDir, "workspaces", "review-recover"),
+		PRNumber:               1,
+		PRURL:                  "http://fake/pr/1",
+		ReviewTriggerCommentID: 202,
+		Status:                 session.StatusWorking,
+		LastHeadSHA:            head,
+		CreatedAt:              now,
+		UpdatedAt:              now,
+	}
+	fake.existingReviewMarkers = []string{reviewMarker(s)}
+	if err := st.Put(s); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.RecoverOnStartup(); err != nil {
+		t.Fatal(err)
+	}
+	cur := waitStatus(t, st, s.ID, session.StatusReviewed)
+	if cur.Status != session.StatusReviewed {
+		t.Fatalf("not recovered: %+v", cur)
+	}
+	if len(fake.postedReviews) != 0 {
+		t.Fatalf("existing marker should avoid duplicate post, got %d reviews", len(fake.postedReviews))
+	}
+}

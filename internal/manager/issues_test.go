@@ -1,0 +1,253 @@
+package manager
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pliu/codey/internal/agent"
+	"github.com/pliu/codey/internal/hosting"
+	"github.com/pliu/codey/internal/session"
+	"github.com/pliu/codey/internal/store"
+)
+
+// waitForIssueSession returns the session created for the given issue number,
+// polling until it appears.
+func waitForIssueSession(t *testing.T, st store.Store, issueNum int) session.Session {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := st.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range list {
+			if s.IssueNumber == issueNum {
+				return s
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("no session created for issue #%d", issueNum)
+	return session.Session{}
+}
+
+func TestIssueClarifyThenImplement(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake)
+	m.cfg.IssueLabel = "codey"
+	fake.searchIssues = []session.Issue{
+		{Owner: "owner", Repo: "repo", Number: 7, Title: "Add a --verbose flag", Body: "please add it", HTMLURL: "http://issue/7"},
+	}
+
+	// First turn: agent asks a clarifying question (no code changes).
+	var firstPrompt string
+	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
+		firstPrompt = prompt
+		return &agent.Result{SessionID: "cs-1", Result: "What should --verbose default to?"}, nil
+	}
+	m.PollOnce()
+	s := waitForIssueSession(t, st, 7)
+	s = waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if s.PRNumber != 0 {
+		t.Fatalf("should not have a PR while clarifying: %+v", s)
+	}
+	if !strings.Contains(firstPrompt, "Add a --verbose flag") || !strings.Contains(firstPrompt, "CLARIFICATION") {
+		t.Fatalf("issue prompt wrong:\n%s", firstPrompt)
+	}
+	if len(fake.posted) != 1 || !strings.Contains(fake.posted[0], "What should --verbose default to?") {
+		t.Fatalf("clarifying question not posted to issue: %v", fake.posted)
+	}
+	if !strings.Contains(fake.posted[0], commentMarker) {
+		t.Fatal("issue comment should carry the codey marker")
+	}
+	if !strings.Contains(fake.posted[0], "Reply by `claude`") {
+		t.Fatalf("issue comment should name the agent that made it: %q", fake.posted[0])
+	}
+
+	// Answer arrives; agent now implements.
+	fake.issueComments = []session.Feedback{
+		{Kind: "comment", Author: "alice", Body: "default to false", CreatedAt: time.Now().UTC().Add(time.Second)},
+	}
+	var resumeID, secondPrompt string
+	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
+		resumeID, secondPrompt = resume, prompt
+		if err := os.WriteFile(filepath.Join(wd, "verbose.txt"), []byte("flag\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-1", Result: "Added the --verbose flag."}, nil
+	}
+	m.PollOnce()
+	s = waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if resumeID != "cs-1" {
+		t.Fatalf("implement turn should resume the agent session, got %q", resumeID)
+	}
+	if !strings.Contains(secondPrompt, "default to false") {
+		t.Fatalf("feedback prompt missing the answer:\n%s", secondPrompt)
+	}
+	if s.PRNumber == 0 {
+		t.Fatal("expected a PR after the issue was clarified")
+	}
+	if len(fake.prBodies) != 1 || !strings.Contains(fake.prBodies[0], "Closes #7") {
+		t.Fatalf("PR body must auto-link the issue with Closes #7: %v", fake.prBodies)
+	}
+	if !strings.Contains(fake.prBodies[0], "via `"+s.Agent+"`") {
+		t.Fatalf("issue PR body should name the agent: %q", fake.prBodies[0])
+	}
+}
+
+func TestIssueImplementsDirectlyAndDedups(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake)
+	m.cfg.IssueLabel = "codey"
+	fake.searchIssues = []session.Issue{
+		{Owner: "owner", Repo: "repo", Number: 9, Title: "Fix the typo", HTMLURL: "http://issue/9"},
+	}
+	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
+		if err := os.WriteFile(filepath.Join(wd, "fix.txt"), []byte("x\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-9", Result: "Fixed the typo."}, nil
+	}
+
+	m.PollOnce()
+	s := waitForIssueSession(t, st, 9)
+	s = waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if len(fake.posted) != 0 {
+		t.Fatalf("no issue comment expected when implementing directly: %v", fake.posted)
+	}
+	if s.PRNumber == 0 || len(fake.prBodies) != 1 || !strings.Contains(fake.prBodies[0], "Closes #9") {
+		t.Fatalf("expected a PR linking the issue: pr=%d bodies=%v", s.PRNumber, fake.prBodies)
+	}
+
+	// Dedup: another poll must not create a second session for the same issue.
+	m.PollOnce()
+	list, _ := st.List()
+	n := 0
+	for _, x := range list {
+		if x.IssueNumber == 9 {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("expected exactly one session for issue #9, got %d", n)
+	}
+}
+
+func TestIssuePRClosedReleasesIssue(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake)
+	m.cfg.IssueLabel = "codey"
+	fake.searchIssues = []session.Issue{
+		{Owner: "owner", Repo: "repo", Number: 5, Title: "Do a thing", HTMLURL: "http://issue/5"},
+	}
+	// Implement directly → PR opens.
+	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
+		_ = os.WriteFile(filepath.Join(wd, "f.txt"), []byte("x\n"), 0o644)
+		return &agent.Result{SessionID: "cs-5", Result: "Done."}, nil
+	}
+	m.PollOnce()
+	s := waitForIssueSession(t, st, 5)
+	s = waitStatus(t, st, s.ID, session.StatusWatching)
+	if s.PRNumber == 0 {
+		t.Fatal("expected a PR")
+	}
+	postedBefore := len(fake.posted)
+
+	// The PR is closed without merging.
+	fake.state = hosting.PRClosed
+	m.PollOnce()
+	waitStatus(t, st, s.ID, session.StatusClosed)
+
+	// codey posted a release comment on the issue and removed the label.
+	if len(fake.posted) != postedBefore+1 || !strings.Contains(fake.posted[len(fake.posted)-1], "closed without merging") {
+		t.Fatalf("expected a release comment on the issue, posted=%v", fake.posted)
+	}
+	if len(fake.removedLabels) != 1 || fake.removedLabels[0] != "codey" {
+		t.Fatalf("expected the codey label to be removed, got %v", fake.removedLabels)
+	}
+}
+
+func TestCloseSessionReleasesIssue(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake)
+	m.cfg.IssueLabel = "codey"
+	fake.searchIssues = []session.Issue{
+		{Owner: "owner", Repo: "repo", Number: 7, Title: "Do a thing", HTMLURL: "http://issue/7"},
+	}
+	// Implement directly → PR opens.
+	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
+		_ = os.WriteFile(filepath.Join(wd, "f.txt"), []byte("x\n"), 0o644)
+		return &agent.Result{SessionID: "cs-7", Result: "Done."}, nil
+	}
+	m.PollOnce()
+	s := waitForIssueSession(t, st, 7)
+	s = waitStatus(t, st, s.ID, session.StatusWatching)
+	if s.PRNumber == 0 {
+		t.Fatal("expected a PR")
+	}
+	postedBefore := len(fake.posted)
+
+	// Manually close the session via the UI's close button.
+	if err := m.CloseSession(s.ID); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	waitStatus(t, st, s.ID, session.StatusClosed)
+
+	// The issue is released: a note is posted and the label removed. The PR is
+	// left untouched — we only stop watching it.
+	if len(fake.posted) != postedBefore+1 || !strings.Contains(fake.posted[len(fake.posted)-1], "session for this issue was closed") {
+		t.Fatalf("expected a release comment on the issue, posted=%v", fake.posted)
+	}
+	if len(fake.removedLabels) != 1 || fake.removedLabels[0] != "codey" {
+		t.Fatalf("expected the codey label to be removed, got %v", fake.removedLabels)
+	}
+}
+
+func TestPollIssuesStripsLabelFromFinishedIssue(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake)
+	m.cfg.IssueLabel = "codey"
+
+	// A finished (closed) session already exists for issue #3, but the issue
+	// is still labeled (an earlier label removal didn't take).
+	if err := st.Put(session.Session{
+		ID: "old", Provider: "fake", Owner: "owner", Repo: "repo",
+		IssueNumber: 3, Status: session.StatusClosed, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fake.searchIssues = []session.Issue{{Owner: "owner", Repo: "repo", Number: 3, Title: "x"}}
+
+	m.PollOnce()
+
+	if len(fake.removedLabels) != 1 || fake.removedLabels[0] != "codey" {
+		t.Fatalf("expected the stale label to be removed, got %v", fake.removedLabels)
+	}
+	list, _ := st.List()
+	n := 0
+	for _, s := range list {
+		if s.IssueNumber == 3 {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("must not create a new session for an issue that already has one; got %d", n)
+	}
+}
+
+func TestIssueWatchingDisabledWhenNoLabel(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake) // IssueLabel unset → disabled
+	fake.searchIssues = []session.Issue{{Owner: "owner", Repo: "repo", Number: 1, Title: "x"}}
+	m.PollOnce()
+	if list, _ := st.List(); len(list) != 0 {
+		t.Fatalf("issue watching should be off with no label; got %d sessions", len(list))
+	}
+}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"time"
 
@@ -281,11 +280,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
 	}
 
-	if err := os.RemoveAll(s.Workspace); err != nil {
-		revert()
-		return err
-	}
-	if err := gitops.Clone(prov.CloneURL(s.Owner, s.Repo), s.Workspace, s.Branch); err != nil {
+	if err := freshWorkspace(prov, s, s.Branch); err != nil {
 		revert()
 		return err
 	}

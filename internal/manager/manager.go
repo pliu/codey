@@ -67,10 +67,10 @@ type Manager struct {
 	// each agent's independent token budget is governed on its own.
 	gatesMu sync.Mutex
 	gates   map[string]*gate
-	// initialInflight dedupes initial-task launches (which run in goroutines):
-	// without it, CreateSession and a poll tick could start the same one twice.
-	initialMu       sync.Mutex
-	initialInflight map[string]bool
+	// inflight dedupes task launches (which run in goroutines): without it,
+	// CreateSession and a poll tick could start the same session twice.
+	inflightMu sync.Mutex
+	inflight   map[string]bool
 	// runAgentOverride, when non-nil, replaces real agent dispatch — a test
 	// seam so tests can stub the coding agent without spawning a CLI.
 	runAgentOverride func(ctx context.Context, workdir, prompt, resumeID string) (*agent.Result, error)
@@ -84,14 +84,14 @@ func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, not
 		notifier = notify.Nop{}
 	}
 	return &Manager{
-		store:           st,
-		registry:        registry,
-		agents:          agents,
-		notifier:        notifier,
-		cfg:             cfg,
-		gates:           make(map[string]*gate),
-		initialInflight: make(map[string]bool),
-		randIntn:        mrand.IntN,
+		store:    st,
+		registry: registry,
+		agents:   agents,
+		notifier: notifier,
+		cfg:      cfg,
+		gates:    make(map[string]*gate),
+		inflight: make(map[string]bool),
+		randIntn: mrand.IntN,
 	}
 }
 
@@ -365,73 +365,85 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 	return s, nil
 }
 
-// startInitial launches the initial implement-and-open-PR task for a pending
-// session (status working, no PR yet) when a concurrency slot is free and the
-// session's agent is not paused for a usage limit. Otherwise it does nothing:
-// the session stays pending and the poll loop relaunches it once a slot frees
-// or the pause lifts. The gate also guards against launching the same session
-// twice.
-func (m *Manager) startInitial(id string) {
+// launch runs task(id) in a goroutine when a concurrency slot is free for the
+// session's agent, the agent is not paused for a usage limit, and the session
+// isn't already launched. Otherwise it does nothing: the session stays pending
+// and the poll loop relaunches it once a slot frees or the pause lifts. A
+// non-nil ready filter can veto the launch based on the loaded session.
+func (m *Manager) launch(id string, ready func(session.Session) bool, task func(string)) {
 	s, ok, err := m.store.Get(id)
 	if err != nil || !ok {
 		return
 	}
+	if ready != nil && !ready(s) {
+		return
+	}
 	g := m.gateFor(m.agentName(s))
-	m.initialMu.Lock()
-	if m.initialInflight[id] {
-		m.initialMu.Unlock()
+	m.inflightMu.Lock()
+	if m.inflight[id] {
+		m.inflightMu.Unlock()
 		return
 	}
 	if !g.acquire() {
-		m.initialMu.Unlock()
+		m.inflightMu.Unlock()
 		return
 	}
-	m.initialInflight[id] = true
-	m.initialMu.Unlock()
+	m.inflight[id] = true
+	m.inflightMu.Unlock()
 	go func() {
 		defer func() {
 			g.release()
-			m.initialMu.Lock()
-			delete(m.initialInflight, id)
-			m.initialMu.Unlock()
+			m.inflightMu.Lock()
+			delete(m.inflight, id)
+			m.inflightMu.Unlock()
 		}()
-		m.runInitialTask(id)
+		task(id)
 	}()
+}
+
+// startInitial launches the initial implement-and-open-PR task for a pending
+// session (status working, no PR yet).
+func (m *Manager) startInitial(id string) {
+	m.launch(id, nil, m.runInitialTask)
+}
+
+// failTask counts one failed attempt at a session's task. A failure isn't
+// fatal on the first stumble: the session is left pending and the poll loop
+// relaunches it, counting failures until MaxConsecutiveErrors before flipping
+// to error and emitting an event. This mirrors how the poll loop retries
+// watched-PR work and how usage-limit pauses resume, so a transient agent
+// error (e.g. claude exiting 1) gets another shot rather than killing the
+// session outright. kind names the task in logs; eventTitle heads the
+// notification when the session gives up.
+func (m *Manager) failTask(ctx context.Context, id, kind, eventTitle string, err error) {
+	gaveUp := false
+	updated, _ := m.updateUnlessTerminal(id, func(s *session.Session) {
+		s.ConsecutiveErrors++
+		if s.ConsecutiveErrors >= m.cfg.MaxConsecutiveErrors {
+			s.Status = session.StatusError
+			s.Error = gitops.RedactToken(err.Error())
+			gaveUp = true
+		}
+	})
+	if !updated {
+		return
+	}
+	if !gaveUp {
+		log.Printf("session %s: %s failed, will retry: %v", id, kind, err)
+		return
+	}
+	log.Printf("session %s: %s failed, giving up after %d attempts: %v",
+		id, kind, m.cfg.MaxConsecutiveErrors, err)
+	if cur, ok, _ := m.store.Get(id); ok {
+		m.emit(ctx, cur, session.EventError, eventTitle, gitops.RedactToken(err.Error()))
+	}
 }
 
 // runInitialTask clones the repo, has Claude implement the feature, commits,
 // pushes, opens the PR, then releases the workspace and starts watching.
 func (m *Manager) runInitialTask(id string) {
 	ctx := context.Background()
-	// A failed initial task isn't fatal on the first stumble: leave the session
-	// pending (working, no PR) and let the poll loop relaunch it, counting
-	// failures until MaxConsecutiveErrors before giving up. This mirrors how the
-	// poll loop retries watched-PR work (noteError) and how usage-limit pauses
-	// resume, so a transient agent error (e.g. claude exiting 1) gets another
-	// shot rather than killing the session outright.
-	fail := func(err error) {
-		gaveUp := false
-		updated, _ := m.updateUnlessTerminal(id, func(s *session.Session) {
-			s.ConsecutiveErrors++
-			if s.ConsecutiveErrors >= m.cfg.MaxConsecutiveErrors {
-				s.Status = session.StatusError
-				s.Error = gitops.RedactToken(err.Error())
-				gaveUp = true
-			}
-		})
-		if !updated {
-			return
-		}
-		if !gaveUp {
-			log.Printf("session %s: initial task failed, will retry: %v", id, err)
-			return
-		}
-		log.Printf("session %s: initial task failed, giving up after %d attempts: %v",
-			id, m.cfg.MaxConsecutiveErrors, err)
-		if cur, ok, _ := m.store.Get(id); ok {
-			m.emit(ctx, cur, session.EventError, "Session failed", gitops.RedactToken(err.Error()))
-		}
-	}
+	fail := func(err error) { m.failTask(ctx, id, "initial task", "Session failed", err) }
 
 	s, ok, err := m.store.Get(id)
 	if err != nil {
@@ -466,12 +478,7 @@ func (m *Manager) runInitialTask(id string) {
 
 	log.Printf("session %s: implementing %q in %s/%s on agent %q", id, truncate(s.Prompt, 80), s.Owner, s.Repo, m.agentName(s))
 
-	// Fresh workspace (also makes restart recovery idempotent).
-	if err := os.RemoveAll(s.Workspace); err != nil {
-		fail(err)
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(s.Workspace), 0o755); err != nil {
+	if err := clearWorkspace(s); err != nil {
 		fail(err)
 		return
 	}
@@ -644,6 +651,25 @@ func (m *Manager) push(prov hosting.Provider, s session.Session) error {
 // already local, and push re-embeds the token when it's needed.
 func stripRemoteToken(prov hosting.Provider, s session.Session) error {
 	return gitops.SetRemote(s.Workspace, prov.PlainCloneURL(s.Owner, s.Repo))
+}
+
+// clearWorkspace removes any leftover clone and ensures the workspaces parent
+// directory exists, so the next clone starts fresh (which also makes restart
+// recovery idempotent).
+func clearWorkspace(s session.Session) error {
+	if err := os.RemoveAll(s.Workspace); err != nil {
+		return err
+	}
+	return os.MkdirAll(filepath.Dir(s.Workspace), 0o755)
+}
+
+// freshWorkspace resets the session's workspace to a fresh clone of branch
+// ("" = the provider's default branch).
+func freshWorkspace(prov hosting.Provider, s session.Session, branch string) error {
+	if err := clearWorkspace(s); err != nil {
+		return err
+	}
+	return gitops.Clone(prov.CloneURL(s.Owner, s.Repo), s.Workspace, branch)
 }
 
 // releaseWorkspace deletes the clone; it is recreated on demand for the next

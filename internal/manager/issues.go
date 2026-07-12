@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -58,13 +57,7 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 // the issue comments this turn is responding to (nil on the initial pickup),
 // used to advance the comment cursor.
 func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s session.Session, prompt string, handled []session.Feedback) error {
-	if err := os.RemoveAll(s.Workspace); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(s.Workspace), 0o755); err != nil {
-		return err
-	}
-	if err := gitops.Clone(prov.CloneURL(s.Owner, s.Repo), s.Workspace, s.BaseBranch); err != nil {
+	if err := freshWorkspace(prov, s, s.BaseBranch); err != nil {
 		return err
 	}
 	if s.BaseBranch == "" {
