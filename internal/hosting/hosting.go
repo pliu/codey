@@ -38,6 +38,10 @@ type Provider interface {
 	Match(repoURL string) (owner, repo string, ok bool)
 	// CloneURL returns a clone/push URL with credentials embedded.
 	CloneURL(owner, repo string) string
+	// PlainCloneURL returns the same clone URL without credentials. Workspaces
+	// are switched to it before an agent turn so the token never sits in
+	// .git/config while the unsandboxed agent runs.
+	PlainCloneURL(owner, repo string) string
 	// SelfLogin returns the authenticated user's login, used to filter the
 	// server's own comments out of PR feedback.
 	SelfLogin(ctx context.Context) (string, error)

@@ -33,6 +33,7 @@ import (
 // scripted by the test.
 type fakeProvider struct {
 	bare                  string // clone URL: path of the local bare repo
+	plain                 string // PlainCloneURL override ("" = same as bare)
 	state                 string // PRInfo state
 	headSHA               string // PRInfo head
 	prInfoErr             error  // when set, PRInfo returns this error
@@ -61,6 +62,12 @@ func (f *fakeProvider) Match(u string) (string, string, bool) {
 	return "owner", "repo", true
 }
 func (f *fakeProvider) CloneURL(owner, repo string) string { return f.bare }
+func (f *fakeProvider) PlainCloneURL(owner, repo string) string {
+	if f.plain != "" {
+		return f.plain
+	}
+	return f.bare
+}
 func (f *fakeProvider) SelfLogin(ctx context.Context) (string, error) {
 	return "codey-bot", nil
 }
@@ -471,6 +478,61 @@ func TestCloseDuringInitialPRCreationStaysClosed(t *testing.T) {
 	}
 	if fake.prCount != 1 {
 		t.Fatalf("expected the in-flight PR creation to finish once, got %d", fake.prCount)
+	}
+}
+
+func TestAgentTurnsSeeTokenFreeRemote(t *testing.T) {
+	fake := &fakeProvider{
+		bare:  seedOrigin(t, t.TempDir()),
+		plain: "https://example.invalid/owner/repo.git",
+	}
+	m, st := newTestManager(t, fake)
+
+	// Record the origin URL as each agent turn would see it.
+	var mu sync.Mutex
+	var seen []string
+	observeRemote := func(result string, files map[string]string) func(context.Context, string, string, string) (*agent.Result, error) {
+		stub := agentStub(result, files)
+		return func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+			url := gitOut(t, workdir, "remote", "get-url", "origin")
+			mu.Lock()
+			seen = append(seen, url)
+			mu.Unlock()
+			return stub(ctx, workdir, prompt, resume)
+		}
+	}
+
+	// Initial task.
+	m.runAgentOverride = observeRemote("Implemented the feature.", map[string]string{"feature.txt": "v1\n"})
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = waitStatus(t, st, s.ID, session.StatusWatching)
+
+	// Feedback work unit (the turn that runs on untrusted comment input).
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	fake.feedback = []session.Feedback{
+		{Kind: "comment", Author: "alice", Body: "please tweak it", CreatedAt: time.Now().UTC().Add(time.Second)},
+	}
+	m.runAgentOverride = observeRemote("Tweaked.", map[string]string{"feature.txt": "v2\n"})
+	m.PollOnce()
+	s2 := waitStatus(t, st, s.ID, session.StatusWatching)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("agent turns = %d, want 2 (initial + feedback)", len(seen))
+	}
+	for i, url := range seen {
+		if url != fake.plain {
+			t.Fatalf("agent turn %d saw remote %q, want credential-free %q", i, url, fake.plain)
+		}
+	}
+	// Pushes must still land: push() restores the credentialed URL.
+	if got := gitOut(t, fake.bare, "rev-parse", s.Branch); got != s2.LastHeadSHA {
+		t.Fatalf("pushed sha mismatch: origin=%s cursor=%s", got, s2.LastHeadSHA)
 	}
 }
 

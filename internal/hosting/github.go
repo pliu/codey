@@ -66,6 +66,12 @@ func (c *GitHub) CloneURL(owner, repo string) string {
 	return fmt.Sprintf("https://x-access-token:%s@github.com/%s/%s.git", c.token, owner, repo)
 }
 
+// PlainCloneURL returns the HTTPS clone URL without the token, for workspaces
+// while an agent turn runs (pushes re-embed the token via CloneURL).
+func (c *GitHub) PlainCloneURL(owner, repo string) string {
+	return fmt.Sprintf("https://github.com/%s/%s.git", owner, repo)
+}
+
 // SelfLogin returns (and caches) the login of the authenticated user.
 func (c *GitHub) SelfLogin(ctx context.Context) (string, error) {
 	c.mu.Lock()

@@ -1,0 +1,490 @@
+package manager
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/pliu/codey/internal/agent"
+	"github.com/pliu/codey/internal/gitops"
+	"github.com/pliu/codey/internal/hosting"
+	"github.com/pliu/codey/internal/session"
+)
+
+// reviewCommentBatchWindow is how long codey waits after the newest inline
+// review comment before working on a PR, so a burst of inline comments is
+// addressed in a single run instead of one run per comment. Whenever there are
+// unprocessed inline comments, the run waits out this window even if regular
+// comments or commits are also pending — they're swept up with the batch.
+// PRs with no pending inline comments are unaffected. See checkSession.
+const reviewCommentBatchWindow = 15 * time.Minute
+
+var retryablePushInitialBackoff = time.Second
+var retryablePushMaxBackoff = time.Minute
+
+// failPoll marks a watched session as failed and notifies. It is used only for
+// terminal poll failures — the PR, issue, or repository no longer exists — so
+// there is nothing left to watch. Every other poll failure is treated as
+// transient and retried (see PollOnce), so a network outage or a GitHub blip
+// never lands a just-waiting session in the error state.
+func (m *Manager) failPoll(s session.Session, err error) {
+	msg := gitops.RedactToken(err.Error())
+	updated, _ := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
+		x.Status = session.StatusError
+		x.Error = msg
+	})
+	if !updated {
+		return
+	}
+	ref := s.PRNumber
+	if ref == 0 {
+		ref = s.IssueNumber
+	}
+	m.emit(context.Background(), s, session.EventError,
+		fmt.Sprintf("Session failed: %s/%s #%d", s.Owner, s.Repo, ref), msg)
+}
+
+// PollOnce checks every watched session for merge/close, new comments, and
+// new commits. Overlapping ticks are skipped.
+func (m *Manager) PollOnce() {
+	if !m.polling.CompareAndSwap(false, true) {
+		return
+	}
+	defer m.polling.Store(false)
+
+	ctx := context.Background()
+
+	// Discover newly-labeled issues and spin up sessions for them.
+	m.pollIssues(ctx)
+	// Discover explicit top-level PR review trigger comments.
+	m.pollReviewTriggers(ctx)
+
+	sessions, err := m.store.List()
+	if err != nil {
+		log.Printf("poll: list sessions: %v", err)
+		return
+	}
+	for _, s := range sessions {
+		if s.Mode == session.ModeReview && s.Status == session.StatusWorking {
+			m.startReview(s.ID)
+			continue
+		}
+		// Relaunch pending initial tasks (freshly created, recovered after a
+		// restart, or deferred by a full slot / usage-limit pause). The gate
+		// makes this a no-op when there's nothing free to launch; it covers
+		// both prompt-driven and issue-driven sessions in their initial turn.
+		if s.Status == session.StatusWorking && s.PRNumber == 0 {
+			m.startInitial(s.ID)
+			continue
+		}
+		if s.Status != session.StatusWatching {
+			continue
+		}
+		// Don't poll the host for sessions whose agent is paused on a usage
+		// limit; the work is rediscovered (cursors don't advance) once the
+		// pause lifts.
+		if _, paused := m.gateFor(m.agentName(s)).paused(); paused {
+			continue
+		}
+		// A session watches its PR once one exists; before that, an
+		// issue-driven session watches the issue for answers.
+		var checkErr error
+		switch {
+		case s.PRNumber != 0:
+			checkErr = m.checkSession(ctx, s)
+		case s.IssueNumber != 0:
+			checkErr = m.checkIssue(ctx, s)
+		default:
+			continue
+		}
+		if checkErr != nil {
+			if errors.Is(checkErr, hosting.ErrNotFound) {
+				// The PR, issue, or repo is gone; watching it can never succeed,
+				// so fail the session and surface it.
+				log.Printf("session %s: poll error, no longer exists: %v", s.ID, checkErr)
+				m.failPoll(s, checkErr)
+				continue
+			}
+			// Any other failure (network outage, rate limit, transient 5xx) is
+			// not the session's fault and is assumed to clear on its own: log and
+			// retry on the next tick without flipping the session into error. The
+			// PR is just waiting; cursors only advance on success, so nothing is
+			// lost.
+			log.Printf("session %s: poll error, will retry: %v", s.ID, checkErr)
+		}
+	}
+}
+
+func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
+	prov, err := m.provider(s)
+	if err != nil {
+		return err
+	}
+	state, headSHA, err := prov.PRInfo(ctx, s.Owner, s.Repo, s.PRNumber)
+	if err != nil {
+		return err
+	}
+	switch state {
+	case hosting.PRMerged:
+		log.Printf("session %s: PR %s/%s#%d merged, session done", s.ID, s.Owner, s.Repo, s.PRNumber)
+		m.finish(s, session.StatusMerged)
+		return nil
+	case hosting.PRClosed:
+		log.Printf("session %s: PR %s/%s#%d closed without merge, session done", s.ID, s.Owner, s.Repo, s.PRNumber)
+		if s.IssueNumber != 0 {
+			m.releaseIssue(ctx, prov, s, fmt.Sprintf(
+				"codey's pull request (#%d) was closed without merging, so I've removed the `%s` label and won't take further action on this issue.",
+				s.PRNumber, m.cfg.IssueLabel))
+		}
+		m.finish(s, session.StatusClosed)
+		return nil
+	}
+
+	// New comments since the cursor, excluding codey's own. We identify our
+	// own comments solely by the marker we stamp into every comment we post
+	// (not by author), so a user running codey under their own account still
+	// has their comments picked up.
+	all, err := prov.ListFeedbackSince(ctx, s.Owner, s.Repo, s.PRNumber, s.LastCheckedAt)
+	if err != nil {
+		return err
+	}
+	var feedback []session.Feedback
+	for _, f := range all {
+		if strings.Contains(f.Body, commentMarker) {
+			continue
+		}
+		feedback = append(feedback, f)
+	}
+	// PR review trigger comments ("/codey review" [agent]) are handled by
+	// pollReviewTriggers as one-shot review sessions. The implement session
+	// must not try to "address" them: alone they cause no work unit (cursor
+	// still advances past them so we don't re-poll forever), and mixed with
+	// real feedback they are stripped from the agent prompt. When mixed, the
+	// successful work unit advances past the whole batch (actionable +
+	// triggers) so a middle/trailing trigger is consumed without dropping
+	// earlier reals that were in promptFeedback this tick.
+	promptFeedback, triggerFeedback := splitReviewTriggerFeedback(feedback, m.cfg.PRReviewTrigger)
+
+	// New commits since the SHA cursor, excluding our own (self-trigger
+	// guard: our pushes also move the head).
+	var newCommits []session.Commit
+	if headSHA != s.LastHeadSHA && s.LastHeadSHA != "" {
+		commits, err := prov.CompareCommits(ctx, s.Owner, s.Repo, s.LastHeadSHA, headSHA)
+		if err != nil {
+			return err
+		}
+		for _, c := range commits {
+			if c.Committer == gitops.CommitterName {
+				continue
+			}
+			newCommits = append(newCommits, c)
+		}
+		if len(newCommits) == 0 {
+			// Only our own commits (e.g. cursor update lost in a crash after
+			// a push); silently advance the cursor.
+			_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) { x.LastHeadSHA = headSHA })
+			s.LastHeadSHA = headSHA
+		}
+	}
+
+	if len(promptFeedback) == 0 && len(newCommits) == 0 {
+		if len(triggerFeedback) > 0 {
+			// Trigger-only: no implement work, but consume the comments so the
+			// next poll does not keep rediscovering them. Safe because this
+			// branch only runs when every non-marker item in the batch was a
+			// review trigger (no actionable comments to skip).
+			cursor := lastCheckedAfterFeedback(s.LastCheckedAt, triggerFeedback)
+			_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
+				x.LastCheckedAt = cursor
+			})
+		}
+		return nil
+	}
+
+	// Batch inline review comments: hold while a burst is still arriving (see
+	// reviewBatchWait). Cursors only advance on a completed work unit, so
+	// returning here just defers — the same feedback is re-fetched on each poll
+	// until the window passes.
+	if wait := reviewBatchWait(promptFeedback, time.Now()); wait > 0 {
+		log.Printf("session %s: PR %s/%s#%d holding %s after newest inline comment to batch review feedback",
+			s.ID, s.Owner, s.Repo, s.PRNumber, wait.Round(time.Second))
+		return nil
+	}
+
+	// Gate the work unit: skip (and retry on a later poll, since cursors only
+	// advance on success) when no concurrency slot is free or the agent is
+	// paused for a usage limit. The work unit runs inline, so it counts against
+	// the cap alongside any initial tasks running in goroutines.
+	agentName := m.agentName(s)
+	g := m.gateFor(agentName)
+	if !g.acquire() {
+		return nil
+	}
+	defer g.release()
+	// On success, advance past actionable feedback and any review triggers in
+	// the same batch so a middle/trailing "/codey review" isn't left behind
+	// without skipping earlier reals (they were in promptFeedback this tick).
+	cursorFeedback := append(append([]session.Feedback{}, promptFeedback...), triggerFeedback...)
+	if err := m.runWorkUnit(ctx, prov, s, promptFeedback, cursorFeedback, newCommits, headSHA); err != nil {
+		if le := agent.AsLimit(err); le != nil {
+			// Not a real failure: hold this agent and retry once it refreshes.
+			m.pauseForLimit(le, s.ID, agentName)
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// splitReviewTriggerFeedback partitions PR feedback into comments the implement
+// session should act on and top-level review-trigger comments to ignore.
+// trigger is PR_REVIEW_TRIGGER; when empty, "/codey review" is still stripped
+// so bare review requests never reopen implement work. Review sessions are
+// started separately by pollReviewTriggers when the feature is enabled.
+func splitReviewTriggerFeedback(feedback []session.Feedback, trigger string) (actionable, triggers []session.Feedback) {
+	trigger = strings.TrimSpace(trigger)
+	if trigger == "" {
+		trigger = "/codey review"
+	}
+	for _, f := range feedback {
+		if f.Kind == session.KindComment || f.Kind == "" {
+			if _, matches := parseReviewTrigger(f.Body, trigger); matches {
+				triggers = append(triggers, f)
+				continue
+			}
+		}
+		actionable = append(actionable, f)
+	}
+	return actionable, triggers
+}
+
+// runWorkUnit reopens the session for new activity: re-clone the PR branch,
+// resume the Claude Code conversation with the new comments and/or commits,
+// push any resulting changes, and post Claude's reply on the PR.
+// promptFeedback is what the agent sees; cursorFeedback is used to advance
+// LastCheckedAt (actionable feedback plus any review triggers in the same batch).
+func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s session.Session, promptFeedback, cursorFeedback []session.Feedback, newCommits []session.Commit, headSHA string) error {
+	log.Printf("session %s: reopening for PR %s/%s#%d on agent %q (%d comment(s), %d external commit(s))",
+		s.ID, s.Owner, s.Repo, s.PRNumber, m.agentName(s), len(promptFeedback), len(newCommits))
+	updated, err := m.updateIfStatus(s.ID, session.StatusWatching, func(x *session.Session) { x.Status = session.StatusWorking })
+	if err != nil || !updated {
+		return err
+	}
+	// On failure, release the workspace and go back to watching; cursors only
+	// advance on success, so the next poll retries the same activity.
+	revert := func() {
+		m.releaseWorkspace(s)
+		_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
+	}
+
+	if err := os.RemoveAll(s.Workspace); err != nil {
+		revert()
+		return err
+	}
+	if err := gitops.Clone(prov.CloneURL(s.Owner, s.Repo), s.Workspace, s.Branch); err != nil {
+		revert()
+		return err
+	}
+	if err := stripRemoteToken(prov, s); err != nil {
+		revert()
+		return err
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
+	defer cancel()
+	started := time.Now().UTC()
+	res, err := m.runAgent(cctx, s, s.Workspace, workPrompt(promptFeedback, newCommits, s.LastHeadSHA, headSHA), s.AgentSessionID)
+	completed := time.Now().UTC()
+	if err != nil {
+		revert()
+		return err
+	}
+	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
+		x.AgentSessionID = res.SessionID
+		recordInteraction(x, "feedback", started, completed, res)
+	})
+
+	changed, err := gitops.HasChanges(s.Workspace)
+	if err != nil {
+		revert()
+		return err
+	}
+	if changed {
+		if err := gitops.CommitAll(s.Workspace, "Address PR feedback"); err != nil {
+			revert()
+			return err
+		}
+	}
+	newLastHead := headSHA
+	ahead, err := gitops.AheadCount(s.Workspace, "origin/"+s.Branch)
+	if err == nil && ahead > 0 {
+		if err := m.pushWithRetry(ctx, prov, s); err != nil {
+			if gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
+				if err := m.handleNonRetryablePushError(ctx, prov, s, cursorFeedback, headSHA, err); err != nil {
+					revert()
+					return err
+				}
+				return nil
+			}
+			revert()
+			return err
+		}
+		if sha, err := gitops.HeadSHA(s.Workspace); err == nil {
+			newLastHead = sha
+		}
+	}
+
+	if err := prov.PostComment(ctx, s.Owner, s.Repo, s.PRNumber, m.agentReplyBody(s, res.Result)); err != nil {
+		revert()
+		return err
+	}
+
+	// Advance cursors. Comments: past the newest one in this batch (+1s, the
+	// API's `since` filter is inclusive at the boundary). Head: what we pushed,
+	// or the head we just reviewed.
+	newLastChecked := lastCheckedAfterFeedback(s.LastCheckedAt, cursorFeedback)
+	updated, err = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
+		x.Status = session.StatusWatching
+		x.LastCheckedAt = newLastChecked
+		x.LastHeadSHA = newLastHead
+		x.ConsecutiveErrors = 0
+		x.Error = ""
+	})
+	if err != nil {
+		revert()
+		return err
+	}
+	m.releaseWorkspace(s)
+	if !updated {
+		return nil
+	}
+	m.emit(ctx, s, session.EventReplied,
+		fmt.Sprintf("Replied on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
+		replySummary(promptFeedback, newCommits))
+	log.Printf("session %s: replied on PR %s/%s#%d", s.ID, s.Owner, s.Repo, s.PRNumber)
+	return nil
+}
+
+func (m *Manager) pushWithRetry(ctx context.Context, prov hosting.Provider, s session.Session) error {
+	backoff := retryablePushInitialBackoff
+	for {
+		err := m.push(prov, s)
+		if err == nil {
+			return nil
+		}
+		if gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
+			return err
+		}
+		log.Printf("session %s: retryable push error, retrying in %s: %v", s.ID, backoff, err)
+		if backoff > 0 {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		backoff = nextPushBackoff(backoff)
+	}
+}
+
+func nextPushBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	next := d * 2
+	if retryablePushMaxBackoff > 0 && next > retryablePushMaxBackoff {
+		return retryablePushMaxBackoff
+	}
+	return next
+}
+
+func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, headSHA string, pushErr error) error {
+	msg := gitops.RedactToken(pushErr.Error())
+	body := "I couldn't push the changes for this turn because Git rejected the push with a non-retryable error.\n\n" +
+		"Git reported:\n\n```text\n" + truncate(msg, 4000) + "\n```\n\n" +
+		"I won't retry this same activity automatically. After the authorization or repository policy issue is fixed, comment again to retrigger codey.\n\n" +
+		commentMarker
+	if err := prov.PostComment(ctx, s.Owner, s.Repo, s.PRNumber, body); err != nil {
+		return err
+	}
+
+	newLastChecked := lastCheckedAfterFeedback(s.LastCheckedAt, feedback)
+	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
+		x.Status = session.StatusWatching
+		x.LastCheckedAt = newLastChecked
+		x.LastHeadSHA = headSHA
+		x.ConsecutiveErrors = 0
+		x.Error = msg
+	})
+	if err != nil {
+		return err
+	}
+	m.releaseWorkspace(s)
+	if !updated {
+		return nil
+	}
+	m.emit(ctx, s, session.EventError,
+		fmt.Sprintf("Push failed on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
+		"Git rejected the push with a non-retryable error. I posted the error on the PR and will wait for new activity before retrying.")
+	log.Printf("session %s: non-retryable push rejected on PR %s/%s#%d; advanced cursors and waiting for new activity",
+		s.ID, s.Owner, s.Repo, s.PRNumber)
+	return nil
+}
+
+func lastCheckedAfterFeedback(current time.Time, feedback []session.Feedback) time.Time {
+	if len(feedback) == 0 {
+		return current
+	}
+	// Use the newest timestamp, not the last slice element: callers may pass
+	// concatenated partitions (actionable + stripped triggers) that are not
+	// time-ordered.
+	newest := feedback[0].CreatedAt
+	for _, f := range feedback[1:] {
+		if f.CreatedAt.After(newest) {
+			newest = f.CreatedAt
+		}
+	}
+	return newest.Add(time.Second)
+}
+
+// reviewBatchWait returns how much longer a PR's pending feedback should be
+// held before working on it, to batch a burst of inline review comments into a
+// single run. It is the time left in reviewCommentBatchWindow measured from the
+// newest inline (KindReviewComment) comment; a value <= 0 means proceed now.
+// Feedback with no inline comments is never held, so regular comments and
+// commits are unaffected — though any pending inline comment holds the whole
+// batch, sweeping them up once the window elapses.
+func reviewBatchWait(feedback []session.Feedback, now time.Time) time.Duration {
+	var newest time.Time
+	for _, f := range feedback {
+		if f.Kind == session.KindReviewComment && f.CreatedAt.After(newest) {
+			newest = f.CreatedAt
+		}
+	}
+	if newest.IsZero() {
+		return 0
+	}
+	return reviewCommentBatchWindow - now.Sub(newest)
+}
+
+// replySummary describes, for a notification, what a work unit handled.
+func replySummary(feedback []session.Feedback, commits []session.Commit) string {
+	var parts []string
+	if n := len(feedback); n > 0 {
+		parts = append(parts, fmt.Sprintf("addressed %d comment(s)", n))
+	}
+	if n := len(commits); n > 0 {
+		parts = append(parts, fmt.Sprintf("reviewed %d new commit(s)", n))
+	}
+	if len(parts) == 0 {
+		return "Posted a reply."
+	}
+	s := strings.Join(parts, " and ")
+	return strings.ToUpper(s[:1]) + s[1:] + "."
+}
