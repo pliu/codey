@@ -87,6 +87,10 @@ func TestDiscordPostsContent(t *testing.T) {
 			t.Errorf("discord content missing %q: %q", want, content)
 		}
 	}
+	// Links must not unfurl into preview cards.
+	if flags, _ := (*bodies)[0]["flags"].(float64); int(flags)&discordSuppressEmbeds == 0 {
+		t.Errorf("discord message missing SUPPRESS_EMBEDS flag: %v", (*bodies)[0]["flags"])
+	}
 }
 
 func TestDiscordLinksIssueWhenNoPR(t *testing.T) {
