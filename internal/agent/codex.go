@@ -185,10 +185,10 @@ func parseCodexOutput(out []byte, configuredModel string) (sessionID, message st
 // snapshots. Components are clamped at zero in case a counter ever resets.
 func codexUsageDelta(cur, prev codexUsage) codexUsage {
 	return codexUsage{
-		InputTokens:           max(int64(0), cur.InputTokens-prev.InputTokens),
-		CachedInputTokens:     max(int64(0), cur.CachedInputTokens-prev.CachedInputTokens),
-		OutputTokens:          max(int64(0), cur.OutputTokens-prev.OutputTokens),
-		ReasoningOutputTokens: max(int64(0), cur.ReasoningOutputTokens-prev.ReasoningOutputTokens),
+		InputTokens:           max(0, cur.InputTokens-prev.InputTokens),
+		CachedInputTokens:     max(0, cur.CachedInputTokens-prev.CachedInputTokens),
+		OutputTokens:          max(0, cur.OutputTokens-prev.OutputTokens),
+		ReasoningOutputTokens: max(0, cur.ReasoningOutputTokens-prev.ReasoningOutputTokens),
 	}
 }
 
@@ -197,8 +197,8 @@ func codexUsageCostUSD(u codexUsage, model string) float64 {
 	if !ok {
 		return 0
 	}
-	cached := max(int64(0), min(u.CachedInputTokens, u.InputTokens))
-	uncached := max(int64(0), u.InputTokens-cached)
+	cached := max(0, min(u.CachedInputTokens, u.InputTokens))
+	uncached := max(0, u.InputTokens-cached)
 	return ((float64(uncached) * price.InputPerM) +
 		(float64(cached) * price.CachedInputPerM) +
 		(float64(u.OutputTokens) * price.OutputPerM)) / 1_000_000
