@@ -725,12 +725,14 @@ func (m *Manager) finish(s session.Session, status session.Status) {
 // MaxConsecutiveErrors. Sessions that aren't in the error state are left
 // untouched.
 //
-// Status and task launch are not set here: after clearing ConsecutiveErrors /
-// Error, Rerun calls resume, which is shared with RecoverOnStartup and decides
-// the next status + action from how far the session got:
+// Clearing ConsecutiveErrors/Error and the status transition run in one
+// updateIfStatus via resume (same decision tree as RecoverOnStartup):
 //   - ModeReview → StatusWorking + startReview
 //   - has PR (or issue session that already ran a turn) → StatusWatching
 //   - otherwise → StatusWorking + startInitial
+//
+// Persistence errors from that update are returned so a failed rerun is not
+// reported as success with a half-cleared error session.
 func (m *Manager) Rerun(id string) error {
 	s, ok, err := m.store.Get(id)
 	if err != nil {
@@ -742,10 +744,8 @@ func (m *Manager) Rerun(id string) error {
 	if s.Status != session.StatusError {
 		return fmt.Errorf("session %s is %s, not error; nothing to rerun", id, s.Status)
 	}
-	// Clear the error counters first; leave Status as error so resume's
-	// updateIfStatus(id, s.Status, ...) still matches and applies the
-	// watching/working transition.
-	updated, err := m.updateIfStatus(id, session.StatusError, func(x *session.Session) {
+	log.Printf("session %s: manual rerun requested", id)
+	updated, err := m.resume(s, func(x *session.Session) {
 		x.ConsecutiveErrors = 0
 		x.Error = ""
 	})
@@ -762,8 +762,6 @@ func (m *Manager) Rerun(id string) error {
 		}
 		return fmt.Errorf("session %s is %s, not error; nothing to rerun", id, cur.Status)
 	}
-	log.Printf("session %s: manual rerun requested", id)
-	m.resume(s)
 	return nil
 }
 
@@ -773,26 +771,46 @@ func (m *Manager) Rerun(id string) error {
 // failed on, since cursors only advance on success. One that never produced
 // output restarts its initial task from scratch. Shared by startup recovery and
 // the manual rerun.
-func (m *Manager) resume(s session.Session) {
+//
+// before, if non-nil, runs inside the same updateIfStatus as the status change
+// (used by Rerun to clear error fields atomically). The boolean is whether that
+// update matched s.Status and applied; store errors are returned to the caller.
+func (m *Manager) resume(s session.Session, before func(*session.Session)) (bool, error) {
+	apply := func(next session.Status) (bool, error) {
+		return m.updateIfStatus(s.ID, s.Status, func(x *session.Session) {
+			if before != nil {
+				before(x)
+			}
+			x.Status = next
+		})
+	}
 	switch {
 	case s.Mode == session.ModeReview:
 		log.Printf("session %s: resuming PR review task", s.ID)
-		updated, _ := m.updateIfStatus(s.ID, s.Status, func(x *session.Session) { x.Status = session.StatusWorking })
+		updated, err := apply(session.StatusWorking)
+		if err != nil {
+			return false, err
+		}
 		if updated {
 			m.startReview(s.ID)
 		}
+		return updated, nil
 	case s.PRNumber != 0:
 		log.Printf("session %s: resuming work unit via watching", s.ID)
-		_, _ = m.updateIfStatus(s.ID, s.Status, func(x *session.Session) { x.Status = session.StatusWatching })
+		return apply(session.StatusWatching)
 	case s.IssueNumber != 0 && s.AgentSessionID != "":
 		log.Printf("session %s: resuming issue turn via watching", s.ID)
-		_, _ = m.updateIfStatus(s.ID, s.Status, func(x *session.Session) { x.Status = session.StatusWatching })
+		return apply(session.StatusWatching)
 	default:
 		log.Printf("session %s: (re)starting initial task", s.ID)
-		updated, _ := m.updateIfStatus(s.ID, s.Status, func(x *session.Session) { x.Status = session.StatusWorking })
+		updated, err := apply(session.StatusWorking)
+		if err != nil {
+			return false, err
+		}
 		if updated {
 			m.startInitial(s.ID)
 		}
+		return updated, nil
 	}
 }
 
@@ -843,7 +861,9 @@ func (m *Manager) RecoverOnStartup() error {
 		// CompareCommits committer guard keeps an already-pushed result from
 		// being re-reviewed) or restarts the initial task from scratch.
 		log.Printf("session %s: interrupted by shutdown; resuming", s.ID)
-		m.resume(s)
+		if _, err := m.resume(s, nil); err != nil {
+			log.Printf("session %s: resume after shutdown failed: %v", s.ID, err)
+		}
 	}
 	return nil
 }

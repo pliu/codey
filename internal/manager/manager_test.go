@@ -624,6 +624,54 @@ func TestRerunRevivesErroredReviewSession(t *testing.T) {
 	}
 }
 
+// failingUpdateStore proxies a Store but makes Update return a fixed error.
+// Used to prove Rerun surfaces persistence failures instead of reporting success.
+type failingUpdateStore struct {
+	store.Store
+	err error
+}
+
+func (f *failingUpdateStore) Update(id string, fn func(*session.Session)) error {
+	return f.err
+}
+
+func TestRerunPropagatesResumeUpdateError(t *testing.T) {
+	st, err := store.NewSQLite(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	now := time.Now().UTC()
+	orig := session.Session{
+		ID: "err-db", Owner: "owner", Repo: "repo", Provider: "fake", Agent: "claude",
+		Mode: session.ModeImplement, PRNumber: 7, Status: session.StatusError,
+		ConsecutiveErrors: 3, Error: "agent failed: exit status 1",
+		CreatedAt: now, LastCheckedAt: now,
+	}
+	if err := st.Put(orig); err != nil {
+		t.Fatal(err)
+	}
+
+	failing := &failingUpdateStore{Store: st, err: fmt.Errorf("db down")}
+	agents := agent.NewRegistry("claude", &stubAgent{name: "claude"})
+	m := New(failing, hosting.NewRegistry(&fakeProvider{}), agents, nil, Config{
+		DataDir: t.TempDir(), AgentTimeout: time.Minute, MaxConsecutiveErrors: 3,
+	})
+
+	if err := m.Rerun("err-db"); err == nil || !strings.Contains(err.Error(), "db down") {
+		t.Fatalf("Rerun error = %v, want db down", err)
+	}
+	// Atomic clear+transition: a failed Update leaves diagnostics intact.
+	got, ok, err := st.Get("err-db")
+	if err != nil || !ok {
+		t.Fatalf("Get: ok=%v err=%v", ok, err)
+	}
+	if got.Status != session.StatusError || got.ConsecutiveErrors != 3 || got.Error != orig.Error {
+		t.Fatalf("session changed despite failed Update: %+v", got)
+	}
+}
+
 func TestWithoutCodeyComments(t *testing.T) {
 	in := []session.Feedback{
 		{Author: "alice", Body: "please fix"},
