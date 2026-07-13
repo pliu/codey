@@ -1,9 +1,9 @@
 // Package manager orchestrates the session lifecycle. A session is stored
 // state plus a watcher: workspaces are ephemeral, created per work unit
 // (initial implementation, addressing comments, reviewing external commits)
-// and deleted afterwards. The underlying Claude Code conversation persists on
-// disk (keyed to the workspace path) and is resumed by session ID, so context
-// carries across work units and server restarts.
+// and deleted afterwards. The underlying coding-agent conversation persists
+// on disk (keyed to the workspace path) and is resumed by session ID, so
+// context carries across work units and server restarts.
 //
 // The package is split by concern:
 //   - manager.go: shared state, session creation, the initial implement task,
@@ -41,8 +41,8 @@ import (
 // ignore its own output even if author matching fails.
 const commentMarker = "<!-- codey -->"
 
+// Config holds runtime settings for the manager (not the HTTP server).
 type Config struct {
-	Port                 string
 	GitHubToken          string
 	DataDir              string
 	PollInterval         time.Duration
@@ -139,6 +139,22 @@ func (m *Manager) agentReviewBody(s session.Session, body string) string {
 	return fmt.Sprintf("%s\n\n%s\n_Review by `%s`._", strings.TrimSpace(body), reviewMarker(s), m.agentName(s))
 }
 
+// availableAgents returns registered agent names that are not paused for a
+// usage limit. When exclude is non-empty it is omitted (used when reassigning
+// away from a throttled agent).
+func (m *Manager) availableAgents(exclude string) []string {
+	var available []string
+	for _, name := range m.agents.Names() {
+		if name == exclude {
+			continue
+		}
+		if _, paused := m.gateFor(name).paused(); !paused {
+			available = append(available, name)
+		}
+	}
+	return available
+}
+
 // pickAgent resolves the coding agent for a new session. A caller-specified
 // agent is honored verbatim. When none is specified, one is chosen at random
 // from the agents that are currently available — registered and not paused on a
@@ -150,12 +166,7 @@ func (m *Manager) pickAgent(requested string) string {
 	if requested != "" {
 		return requested
 	}
-	var available []string
-	for _, name := range m.agents.Names() {
-		if _, paused := m.gateFor(name).paused(); !paused {
-			available = append(available, name)
-		}
-	}
+	available := m.availableAgents("")
 	if len(available) == 0 {
 		return m.agents.Default()
 	}
@@ -190,15 +201,7 @@ func (m *Manager) handleInitialLimit(le *agent.LimitError, s session.Session) {
 	if !s.AgentAutoSelected || s.AgentSessionID != "" {
 		return
 	}
-	var available []string
-	for _, name := range m.agents.Names() {
-		if name == current {
-			continue // the agent we just throttled
-		}
-		if _, paused := m.gateFor(name).paused(); !paused {
-			available = append(available, name)
-		}
-	}
+	available := m.availableAgents(current)
 	if len(available) == 0 {
 		return // nothing else free; wait out current's throttle
 	}
@@ -412,7 +415,7 @@ func (m *Manager) startInitial(id string) {
 // relaunches it, counting failures until MaxConsecutiveErrors before flipping
 // to error and emitting an event. This mirrors how the poll loop retries
 // watched-PR work and how usage-limit pauses resume, so a transient agent
-// error (e.g. claude exiting 1) gets another shot rather than killing the
+// error (e.g. the CLI exiting 1) gets another shot rather than killing the
 // session outright. kind names the task in logs; eventTitle heads the
 // notification when the session gives up.
 func (m *Manager) failTask(ctx context.Context, id, kind, eventTitle string, err error) {
@@ -439,8 +442,8 @@ func (m *Manager) failTask(ctx context.Context, id, kind, eventTitle string, err
 	}
 }
 
-// runInitialTask clones the repo, has Claude implement the feature, commits,
-// pushes, opens the PR, then releases the workspace and starts watching.
+// runInitialTask clones the repo, has the coding agent implement the feature,
+// commits, pushes, opens the PR, then releases the workspace and starts watching.
 func (m *Manager) runInitialTask(id string) {
 	ctx := context.Background()
 	fail := func(err error) { m.failTask(ctx, id, "initial task", "Session failed", err) }
@@ -570,26 +573,15 @@ func (m *Manager) runInitialTask(id string) {
 	if s.NewRepo {
 		title = "Design: " + title
 	}
-	changed, err := gitops.HasChanges(s.Workspace)
-	if err != nil {
-		fail(err)
-		return
-	}
-	if changed {
-		if err := gitops.CommitAll(s.Workspace, title); err != nil {
-			fail(err)
-			return
-		}
-	}
-	// Claude was told not to use git, but count commits ahead of base in case
-	// it committed anyway; zero commits and zero changes means nothing to PR.
-	ahead, err := gitops.AheadCount(s.Workspace, "origin/"+s.BaseBranch)
+	// Agents are told not to use git, but count commits ahead of base in case
+	// they committed anyway; zero commits and zero changes means nothing to PR.
+	ahead, err := commitIfDirty(s.Workspace, title, "origin/"+s.BaseBranch)
 	if err != nil {
 		fail(err)
 		return
 	}
 	if ahead == 0 {
-		fail(fmt.Errorf("claude produced no changes; its report: %s", truncate(res.Result, 500)))
+		fail(fmt.Errorf("agent produced no changes; its report: %s", truncate(res.Result, 500)))
 		return
 	}
 	if err := m.push(prov, s); err != nil {
@@ -672,9 +664,38 @@ func freshWorkspace(prov hosting.Provider, s session.Session, branch string) err
 	return gitops.Clone(prov.CloneURL(s.Owner, s.Repo), s.Workspace, branch)
 }
 
+// commitIfDirty stages and commits any uncommitted workspace changes, then
+// returns how many commits HEAD is ahead of baseRef. Shared by the initial
+// implement path, issue turns, and PR work units.
+func commitIfDirty(workdir, message, baseRef string) (ahead int, err error) {
+	changed, err := gitops.HasChanges(workdir)
+	if err != nil {
+		return 0, err
+	}
+	if changed {
+		if err := gitops.CommitAll(workdir, message); err != nil {
+			return 0, err
+		}
+	}
+	return gitops.AheadCount(workdir, baseRef)
+}
+
+// withoutCodeyComments drops feedback that carries codey's own marker so the
+// poller never treats its replies as user activity.
+func withoutCodeyComments(all []session.Feedback) []session.Feedback {
+	var out []session.Feedback
+	for _, f := range all {
+		if strings.Contains(f.Body, commentMarker) {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
 // releaseWorkspace deletes the clone; it is recreated on demand for the next
-// work unit. Claude Code conversation storage is keyed to the workspace path
-// (not its contents), so resuming still works after re-cloning.
+// work unit. Agent conversation storage is keyed to the workspace path (not
+// its contents), so resuming still works after re-cloning.
 func (m *Manager) releaseWorkspace(s session.Session) {
 	if err := os.RemoveAll(s.Workspace); err != nil {
 		log.Printf("session %s: failed to remove workspace: %v", s.ID, err)
@@ -699,10 +720,10 @@ func (m *Manager) finish(s session.Session, status session.Status) {
 }
 
 // Rerun revives a session that gave up (status error), clearing the error and
-// putting it back into the poll loop's retry path. It's the manual companion to
-// the automatic retry: triggered from the web UI or a Discord slash command for
-// a session that exhausted MaxConsecutiveErrors. Sessions that aren't in the
-// error state (still working, watching, merged, or closed) are left untouched.
+// re-entering the shared resume path used by startup recovery. It's the manual
+// companion to the automatic retry: triggered from the web UI for a session
+// that exhausted MaxConsecutiveErrors. Sessions that aren't in the error state
+// (still working, watching, merged, or closed) are left untouched.
 func (m *Manager) Rerun(id string) error {
 	s, ok, err := m.store.Get(id)
 	if err != nil {
@@ -714,22 +735,11 @@ func (m *Manager) Rerun(id string) error {
 	if s.Status != session.StatusError {
 		return fmt.Errorf("session %s is %s, not error; nothing to rerun", id, s.Status)
 	}
-	startInitial := false
+	// Clear the error counters first; keep status error so resume's
+	// updateIfStatus(id, s.Status, ...) still matches and transitions cleanly.
 	updated, err := m.updateIfStatus(id, session.StatusError, func(x *session.Session) {
 		x.ConsecutiveErrors = 0
 		x.Error = ""
-		switch {
-		case x.Mode == session.ModeReview:
-			x.Status = session.StatusWorking
-			startInitial = true
-		case x.PRNumber != 0:
-			x.Status = session.StatusWatching
-		case x.IssueNumber != 0 && x.AgentSessionID != "":
-			x.Status = session.StatusWatching
-		default:
-			x.Status = session.StatusWorking
-			startInitial = true
-		}
 	})
 	if err != nil {
 		return err
@@ -745,16 +755,7 @@ func (m *Manager) Rerun(id string) error {
 		return fmt.Errorf("session %s is %s, not error; nothing to rerun", id, cur.Status)
 	}
 	log.Printf("session %s: manual rerun requested", id)
-	if startInitial {
-		log.Printf("session %s: (re)starting task", id)
-		if s.Mode == session.ModeReview {
-			m.startReview(id)
-		} else {
-			m.startInitial(id)
-		}
-	} else {
-		log.Printf("session %s: resuming via watching", id)
-	}
+	m.resume(s)
 	return nil
 }
 

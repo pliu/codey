@@ -1,4 +1,4 @@
-// Command codey is a server that hosts Claude Code sessions: it implements
+// Command codey is a server that hosts coding-agent sessions: it implements
 // features from prompts, opens PRs, and addresses PR feedback until merge.
 package main
 
@@ -19,7 +19,7 @@ import (
 )
 
 func main() {
-	cfg := loadConfig()
+	cfg, port := loadConfig()
 
 	st, err := store.NewSQLite(filepath.Join(cfg.DataDir, "sessions.db"))
 	if err != nil {
@@ -63,8 +63,8 @@ func main() {
 	}()
 
 	log.Printf("codey listening on :%s (poll interval %s, data dir %s)",
-		cfg.Port, cfg.PollInterval, cfg.DataDir)
-	if err := http.ListenAndServe(":"+cfg.Port, server.New(mgr, st)); err != nil {
+		port, cfg.PollInterval, cfg.DataDir)
+	if err := http.ListenAndServe(":"+port, server.New(mgr, st)); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -92,13 +92,14 @@ func buildNotifier() notify.Notifier {
 	return n
 }
 
-func loadConfig() manager.Config {
+// loadConfig reads manager settings and the HTTP listen port. Port is server-
+// only and kept separate from manager.Config.
+func loadConfig() (manager.Config, string) {
 	token := os.Getenv("GITHUB_TOKEN")
 	if token == "" {
 		log.Fatal("GITHUB_TOKEN is required (a token with repo contents read/write and pull request access)")
 	}
 	return manager.Config{
-		Port:                 envOr("PORT", "8080"),
 		GitHubToken:          token,
 		DataDir:              envOr("DATA_DIR", "data"),
 		PollInterval:         envDuration("POLL_INTERVAL", time.Minute),
@@ -110,7 +111,7 @@ func loadConfig() manager.Config {
 		IssueLabel:           issueLabel(),
 		PRReviewTrigger:      prReviewTrigger(),
 		PRReviewAuthor:       os.Getenv("PR_REVIEW_AUTHOR"),
-	}
+	}, envOr("PORT", "8080")
 }
 
 // issueLabel returns the issue-watch label. Unset → "codey"; explicitly set to

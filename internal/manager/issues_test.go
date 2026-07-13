@@ -53,6 +53,9 @@ func TestIssueClarifyThenImplement(t *testing.T) {
 	s := waitForIssueSession(t, st, 7)
 	s = waitStatus(t, st, s.ID, session.StatusWatching)
 
+	if s.Mode != session.ModeImplement {
+		t.Fatalf("issue session mode = %q, want %q", s.Mode, session.ModeImplement)
+	}
 	if s.PRNumber != 0 {
 		t.Fatalf("should not have a PR while clarifying: %+v", s)
 	}

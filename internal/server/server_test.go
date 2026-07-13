@@ -16,7 +16,7 @@ import (
 	"github.com/pliu/codey/internal/store"
 )
 
-// Covers the routes that don't kick off a Claude run; the full create flow is
+// Covers the routes that don't kick off an agent run; the full create flow is
 // exercised in the manager package tests.
 func newTestServer(t *testing.T) (http.Handler, store.Store) {
 	t.Helper()

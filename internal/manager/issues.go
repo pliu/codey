@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/pliu/codey/internal/agent"
@@ -25,6 +24,7 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 	}
 	s := session.Session{
 		ID:                id,
+		Mode:              session.ModeImplement,
 		RepoURL:           iss.Owner + "/" + iss.Repo,
 		Provider:          prov.Name(),
 		Agent:             m.pickAgent(""),
@@ -88,16 +88,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 		recordInteraction(x, "issue", started, completed, res)
 	})
 
-	changed, err := gitops.HasChanges(s.Workspace)
-	if err != nil {
-		return err
-	}
-	if changed {
-		if err := gitops.CommitAll(s.Workspace, titleFromPrompt(s.Prompt)); err != nil {
-			return err
-		}
-	}
-	ahead, err := gitops.AheadCount(s.Workspace, "origin/"+s.BaseBranch)
+	ahead, err := commitIfDirty(s.Workspace, titleFromPrompt(s.Prompt), "origin/"+s.BaseBranch)
 	if err != nil {
 		return err
 	}
@@ -210,13 +201,7 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 	if err != nil {
 		return err
 	}
-	var answers []session.Feedback
-	for _, f := range all {
-		if strings.Contains(f.Body, commentMarker) {
-			continue
-		}
-		answers = append(answers, f)
-	}
+	answers := withoutCodeyComments(all)
 	if len(answers) == 0 {
 		return nil
 	}

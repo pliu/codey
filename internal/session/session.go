@@ -1,10 +1,10 @@
 // Package session defines the core domain types: the persistent record of a
-// hosted Claude Code session and the PR feedback it responds to.
+// hosted coding-agent session and the PR feedback it responds to.
 package session
 
 import "time"
 
-// Status is the lifecycle state of a hosted Claude Code session.
+// Status is the lifecycle state of a hosted coding-agent session.
 type Status string
 
 const (
@@ -16,8 +16,8 @@ const (
 )
 
 const (
-	// StatusWorking: a workspace exists and Claude is running (initial
-	// implementation or a follow-up work unit).
+	// StatusWorking: a workspace exists and the coding agent is running
+	// (initial implementation or a follow-up work unit).
 	StatusWorking Status = "working"
 	// StatusWatching: no workspace; just stored state plus a poller watching
 	// the PR for new comments, new commits, and merge/close.
@@ -165,7 +165,7 @@ type ReviewComment struct {
 }
 
 // Commit is a commit pushed to the PR branch by someone other than codey,
-// which Claude should review.
+// which the coding agent should review.
 type Commit struct {
 	SHA       string
 	Author    string
@@ -180,7 +180,7 @@ const (
 	KindReview        = "review"         // body typed when submitting a review
 )
 
-// Feedback is one piece of PR feedback Claude should address.
+// Feedback is one piece of PR feedback the coding agent should address.
 type Feedback struct {
 	Kind      string // one of the Kind* constants
 	Author    string
