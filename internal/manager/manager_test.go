@@ -403,11 +403,14 @@ func TestInitialTaskOpensPR(t *testing.T) {
 
 	s := startSession(t, m, st)
 
+	if s.Mode != session.ModeImplement {
+		t.Fatalf("mode = %q, want %q", s.Mode, session.ModeImplement)
+	}
 	if s.PRNumber != 1 || s.PRURL != "http://fake/pr/1" {
 		t.Fatalf("PR not recorded: %+v", s)
 	}
 	if s.AgentSessionID != "cs-1" {
-		t.Fatalf("claude session id = %q", s.AgentSessionID)
+		t.Fatalf("agent session id = %q", s.AgentSessionID)
 	}
 	if math.Abs(s.TotalCostUSD-0.01) > 0.000001 {
 		t.Fatalf("total cost = %.6f, want 0.01", s.TotalCostUSD)
@@ -435,6 +438,32 @@ func TestInitialTaskOpensPR(t *testing.T) {
 	if _, err := os.Stat(s.Workspace); !os.IsNotExist(err) {
 		t.Fatalf("workspace should be deleted, stat err = %v", err)
 	}
+}
+
+func TestInitialTaskFailsWhenAgentProducesNoChanges(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	m.cfg.MaxConsecutiveErrors = 1
+	m.runAgentOverride = agentStub("I thought about it but made no edits.", nil)
+
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Poll relaunches until MaxConsecutiveErrors flips the session to error.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, ok, _ := st.Get(s.ID)
+		if ok && cur.Status == session.StatusError {
+			if !strings.Contains(cur.Error, "agent produced no changes") {
+				t.Fatalf("error = %q, want agent-agnostic no-changes message", cur.Error)
+			}
+			return
+		}
+		m.PollOnce()
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for no-changes failure")
 }
 
 func TestCloseDuringInitialPRCreationStaysClosed(t *testing.T) {
@@ -543,8 +572,8 @@ func TestRerunRevivesErroredSession(t *testing.T) {
 	// poller re-discovers the activity) and clear the error state.
 	if err := st.Put(session.Session{
 		ID: "err1", Owner: "owner", Repo: "repo", Provider: "github", Agent: "claude",
-		PRNumber: 7, Status: session.StatusError, ConsecutiveErrors: 3,
-		Error: "claude failed: exit status 1", CreatedAt: now, LastCheckedAt: now,
+		Mode: session.ModeImplement, PRNumber: 7, Status: session.StatusError, ConsecutiveErrors: 3,
+		Error: "agent failed: exit status 1", CreatedAt: now, LastCheckedAt: now,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -566,6 +595,44 @@ func TestRerunRevivesErroredSession(t *testing.T) {
 	}
 	if err := m.Rerun("missing"); err == nil {
 		t.Fatal("expected error rerunning a missing session")
+	}
+}
+
+func TestRerunRevivesErroredReviewSession(t *testing.T) {
+	// Rerun shares resume(): a failed one-shot review goes back to working and
+	// relaunches startReview rather than watching.
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir()), state: hosting.PROpen}
+	m, st := newTestManager(t, fake)
+	now := time.Now().UTC()
+	if err := st.Put(session.Session{
+		ID: "rev-err", Mode: session.ModeReview, Owner: "owner", Repo: "repo", Provider: "fake",
+		Agent: "claude", PRNumber: 3, ReviewTriggerCommentID: 99,
+		Status: session.StatusError, ConsecutiveErrors: 3, Error: "boom",
+		CreatedAt: now, LastCheckedAt: now, Workspace: filepath.Join(m.cfg.DataDir, "workspaces", "rev-err"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Marker already present: recovery path completes without re-running the agent.
+	fake.existingReviewMarkers = []string{reviewMarker(session.Session{ID: "rev-err", ReviewTriggerCommentID: 99})}
+
+	if err := m.Rerun("rev-err"); err != nil {
+		t.Fatalf("Rerun: %v", err)
+	}
+	got := waitStatus(t, st, "rev-err", session.StatusReviewed)
+	if got.Error != "" || got.ConsecutiveErrors != 0 {
+		t.Fatalf("error state not cleared: %+v", got)
+	}
+}
+
+func TestWithoutCodeyComments(t *testing.T) {
+	in := []session.Feedback{
+		{Author: "alice", Body: "please fix"},
+		{Author: "codey", Body: "done\n\n" + commentMarker},
+		{Author: "bob", Body: "also this"},
+	}
+	got := withoutCodeyComments(in)
+	if len(got) != 2 || got[0].Author != "alice" || got[1].Author != "bob" {
+		t.Fatalf("withoutCodeyComments = %+v", got)
 	}
 }
 
@@ -859,8 +926,8 @@ func TestEmitsErrorEvent(t *testing.T) {
 }
 
 // TestInitialTaskRetriesTransientFailure verifies that a one-off agent failure
-// (e.g. claude exiting 1) doesn't kill the session: the poll loop relaunches the
-// initial task and the retry succeeds.
+// (e.g. the CLI exiting 1) doesn't kill the session: the poll loop relaunches
+// the initial task and the retry succeeds.
 func TestInitialTaskRetriesTransientFailure(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st := newTestManager(t, fake)
@@ -868,7 +935,7 @@ func TestInitialTaskRetriesTransientFailure(t *testing.T) {
 	var calls atomic.Int32
 	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
 		if calls.Add(1) == 1 {
-			return nil, fmt.Errorf("claude failed: exit status 1")
+			return nil, fmt.Errorf("agent failed: exit status 1")
 		}
 		if err := os.WriteFile(filepath.Join(wd, "feature.txt"), []byte("v1\n"), 0o644); err != nil {
 			return nil, err

@@ -151,13 +151,7 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	if err != nil {
 		return err
 	}
-	var feedback []session.Feedback
-	for _, f := range all {
-		if strings.Contains(f.Body, commentMarker) {
-			continue
-		}
-		feedback = append(feedback, f)
-	}
+	feedback := withoutCodeyComments(all)
 	// PR review trigger comments ("/codey review" [agent]) are handled by
 	// pollReviewTriggers as one-shot review sessions. The implement session
 	// must not try to "address" them: alone they cause no work unit (cursor
@@ -262,8 +256,8 @@ func splitReviewTriggerFeedback(feedback []session.Feedback, trigger string) (ac
 }
 
 // runWorkUnit reopens the session for new activity: re-clone the PR branch,
-// resume the Claude Code conversation with the new comments and/or commits,
-// push any resulting changes, and post Claude's reply on the PR.
+// resume the coding-agent conversation with the new comments and/or commits,
+// push any resulting changes, and post the agent's reply on the PR.
 // promptFeedback is what the agent sees; cursorFeedback is used to advance
 // LastCheckedAt (actionable feedback plus any review triggers in the same batch).
 func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s session.Session, promptFeedback, cursorFeedback []session.Feedback, newCommits []session.Commit, headSHA string) error {
@@ -303,20 +297,13 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		recordInteraction(x, "feedback", started, completed, res)
 	})
 
-	changed, err := gitops.HasChanges(s.Workspace)
+	newLastHead := headSHA
+	ahead, err := commitIfDirty(s.Workspace, "Address PR feedback", "origin/"+s.Branch)
 	if err != nil {
 		revert()
 		return err
 	}
-	if changed {
-		if err := gitops.CommitAll(s.Workspace, "Address PR feedback"); err != nil {
-			revert()
-			return err
-		}
-	}
-	newLastHead := headSHA
-	ahead, err := gitops.AheadCount(s.Workspace, "origin/"+s.Branch)
-	if err == nil && ahead > 0 {
+	if ahead > 0 {
 		if err := m.pushWithRetry(ctx, prov, s); err != nil {
 			if gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
 				if err := m.handleNonRetryablePushError(ctx, prov, s, cursorFeedback, headSHA, err); err != nil {

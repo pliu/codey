@@ -77,7 +77,7 @@ Decide again, with the same rules as before:
 }
 
 // workPrompt covers reopened sessions: new comments to address and/or new
-// external commits to review, in one resumed Claude conversation.
+// external commits to review, in one resumed agent conversation.
 func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, newSHA string) string {
 	var b strings.Builder
 	b.WriteString("There is new activity on the pull request created from your earlier work in this repository.\n")
