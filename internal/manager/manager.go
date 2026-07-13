@@ -41,8 +41,8 @@ import (
 // ignore its own output even if author matching fails.
 const commentMarker = "<!-- codey -->"
 
-// Config holds runtime settings for the manager (not the HTTP server).
 type Config struct {
+	Port                 string
 	GitHubToken          string
 	DataDir              string
 	PollInterval         time.Duration
@@ -720,10 +720,17 @@ func (m *Manager) finish(s session.Session, status session.Status) {
 }
 
 // Rerun revives a session that gave up (status error), clearing the error and
-// re-entering the shared resume path used by startup recovery. It's the manual
-// companion to the automatic retry: triggered from the web UI for a session
-// that exhausted MaxConsecutiveErrors. Sessions that aren't in the error state
-// (still working, watching, merged, or closed) are left untouched.
+// putting it back into the poll loop's retry path. It's the manual companion to
+// the automatic retry: triggered from the web UI for a session that exhausted
+// MaxConsecutiveErrors. Sessions that aren't in the error state are left
+// untouched.
+//
+// Status and task launch are not set here: after clearing ConsecutiveErrors /
+// Error, Rerun calls resume, which is shared with RecoverOnStartup and decides
+// the next status + action from how far the session got:
+//   - ModeReview → StatusWorking + startReview
+//   - has PR (or issue session that already ran a turn) → StatusWatching
+//   - otherwise → StatusWorking + startInitial
 func (m *Manager) Rerun(id string) error {
 	s, ok, err := m.store.Get(id)
 	if err != nil {
@@ -735,8 +742,9 @@ func (m *Manager) Rerun(id string) error {
 	if s.Status != session.StatusError {
 		return fmt.Errorf("session %s is %s, not error; nothing to rerun", id, s.Status)
 	}
-	// Clear the error counters first; keep status error so resume's
-	// updateIfStatus(id, s.Status, ...) still matches and transitions cleanly.
+	// Clear the error counters first; leave Status as error so resume's
+	// updateIfStatus(id, s.Status, ...) still matches and applies the
+	// watching/working transition.
 	updated, err := m.updateIfStatus(id, session.StatusError, func(x *session.Session) {
 		x.ConsecutiveErrors = 0
 		x.Error = ""
