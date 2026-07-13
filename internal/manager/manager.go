@@ -666,7 +666,12 @@ func freshWorkspace(prov hosting.Provider, s session.Session, branch string) err
 
 // commitIfDirty stages and commits any uncommitted workspace changes, then
 // returns how many commits HEAD is ahead of baseRef. Shared by the initial
-// implement path, issue turns, and PR work units.
+// implement path, issue turns, and PR work units. AheadCount errors are
+// returned (not swallowed): callers must not push/reply/advance cursors when
+// they cannot tell whether local commits need publishing. For work units that
+// previously ignored AheadCount failures, this is an intentional behavior
+// alignment with the initial/issue paths — a persistent failure retries until
+// MaxConsecutiveErrors rather than limping with an unpushed commit.
 func commitIfDirty(workdir, message, baseRef string) (ahead int, err error) {
 	changed, err := gitops.HasChanges(workdir)
 	if err != nil {
