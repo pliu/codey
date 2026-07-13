@@ -23,7 +23,10 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 		body += "\n\n" + iss.Body
 	}
 	s := session.Session{
-		ID:                id,
+		ID: id,
+		// Same lifecycle as prompt-driven sessions (implement → PR → watch).
+		// CreateSession sets this; without it Mode is empty and only works
+		// because resume/poll treat non-ModeReview as implement.
 		Mode:              session.ModeImplement,
 		RepoURL:           iss.Owner + "/" + iss.Repo,
 		Provider:          prov.Name(),
