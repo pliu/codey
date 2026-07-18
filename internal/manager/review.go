@@ -292,7 +292,14 @@ func parseReviewResult(raw string) (session.Review, error) {
 	raw = strings.TrimSpace(raw)
 	var sr structuredReview
 	if err := json.Unmarshal([]byte(raw), &sr); err != nil {
-		return session.Review{}, fmt.Errorf("review output was not valid JSON: %w", err)
+		// Agents occasionally ignore the "JSON only" instruction and wrap the
+		// object in a short explanation or a Markdown fence. Recover the review
+		// object in that case, but do not accept an arbitrary JSON object that
+		// happens to appear in prose.
+		var ok bool
+		if sr, ok = embeddedStructuredReview(raw); !ok {
+			return session.Review{}, fmt.Errorf("review output was not valid JSON: %w", err)
+		}
 	}
 	var r session.Review
 	// Reviews are always comments — never approve or request changes.
@@ -307,6 +314,57 @@ func parseReviewResult(raw string) (session.Review, error) {
 		})
 	}
 	return r, nil
+}
+
+// embeddedStructuredReview finds a complete JSON object inside an otherwise
+// non-JSON agent response. Braces inside JSON strings are ignored. Recovered
+// objects must contain a field from the requested review schema, preventing a
+// stray object in the surrounding explanation from being treated as a review.
+func embeddedStructuredReview(raw string) (structuredReview, bool) {
+	for start := 0; start < len(raw); start++ {
+		if raw[start] != '{' {
+			continue
+		}
+		depth := 0
+		inString := false
+		escaped := false
+		for end := start; end < len(raw); end++ {
+			ch := raw[end]
+			if inString {
+				if escaped {
+					escaped = false
+					continue
+				}
+				switch ch {
+				case '\\':
+					escaped = true
+				case '"':
+					inString = false
+				}
+				continue
+			}
+			switch ch {
+			case '"':
+				inString = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					candidate := []byte(raw[start : end+1])
+					var fields map[string]json.RawMessage
+					var sr structuredReview
+					if json.Unmarshal(candidate, &fields) == nil &&
+						(fields["summary"] != nil || fields["comments"] != nil) &&
+						json.Unmarshal(candidate, &sr) == nil {
+						return sr, true
+					}
+					end = len(raw)
+				}
+			}
+		}
+	}
+	return structuredReview{}, false
 }
 
 func validateReview(r session.Review, diffLines map[string]map[int]bool) session.Review {

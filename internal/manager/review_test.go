@@ -243,6 +243,53 @@ func TestParseReviewResultAlwaysComment(t *testing.T) {
 	}
 }
 
+func TestParseReviewResultRecoversWrappedJSON(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "explanation before JSON",
+			raw:  `After reviewing the changes, here is the result: {"summary":"Looks fine.","comments":[]}`,
+		},
+		{
+			name: "markdown fence",
+			raw:  "```json\n{\"summary\":\"Looks fine.\",\"comments\":[]}\n```",
+		},
+		{
+			name: "braces inside string",
+			raw:  `Review: {"summary":"Use {} for an empty value.","comments":[]} Thanks.`,
+		},
+		{
+			name: "unrelated object before review",
+			raw:  `Metadata {"status":"done"}; review {"summary":"Looks fine.","comments":[]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseReviewResult(tt.raw)
+			if err != nil {
+				t.Fatalf("parseReviewResult: %v", err)
+			}
+			if got.Event != "COMMENT" || got.Body == "" {
+				t.Fatalf("parsed review = %+v", got)
+			}
+		})
+	}
+}
+
+func TestParseReviewResultRejectsNonReviewOutput(t *testing.T) {
+	for _, raw := range []string{
+		"After reviewing the changes, everything looks fine.",
+		`Agent metadata: {"status":"done"}`,
+		`Review: {"summary":"unterminated}`,
+	} {
+		if _, err := parseReviewResult(raw); err == nil {
+			t.Fatalf("parseReviewResult(%q) unexpectedly succeeded", raw)
+		}
+	}
+}
+
 func TestValidateReviewAlwaysComment(t *testing.T) {
 	diffLines := map[string]map[int]bool{
 		"a.go": {10: true},
