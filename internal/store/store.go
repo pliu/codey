@@ -15,7 +15,9 @@ type Store interface {
 	// such as issue/review-trigger) is already taken; use Update for changes.
 	Put(s session.Session) error
 	// Update applies fn to the stored session atomically (read-modify-write
-	// under a transaction or lock), stamps UpdatedAt, and persists it.
+	// under a transaction or lock), stamps UpdatedAt, and persists it. When fn
+	// leaves the session unchanged, nothing is written and UpdatedAt keeps its
+	// value.
 	Update(id string, fn func(*session.Session)) error
 	// RecordAgentRun appends a diagnostic record for an agent invocation.
 	RecordAgentRun(run session.AgentRun) error

@@ -305,6 +305,17 @@ func (st *SQLite) Update(id string, fn func(*session.Session)) error {
 	}
 
 	fn(&s)
+
+	// Skip the write when fn declined to change anything (e.g. a guarded
+	// update whose status check failed): a no-op must not bump UpdatedAt or
+	// rewrite the row.
+	after, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	if string(after) == data {
+		return nil
+	}
 	s.UpdatedAt = time.Now().UTC()
 
 	updated, err := json.Marshal(s)

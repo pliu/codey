@@ -89,6 +89,38 @@ func TestSQLiteUpdate(t *testing.T) {
 	}
 }
 
+func TestSQLiteUpdateNoopSkipsWrite(t *testing.T) {
+	st := newTestStore(t, filepath.Join(t.TempDir(), "s.db"))
+
+	s := session.Session{ID: "x", Status: session.StatusWorking, CreatedAt: time.Now().UTC()}
+	if err := st.Put(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Update("x", func(s *session.Session) { s.PRNumber = 42 }); err != nil {
+		t.Fatal(err)
+	}
+	before, _, _ := st.Get("x")
+
+	// An fn that changes nothing (e.g. a guarded update whose check failed)
+	// must not bump UpdatedAt.
+	if err := st.Update("x", func(*session.Session) {}); err != nil {
+		t.Fatalf("no-op Update: %v", err)
+	}
+	after, _, _ := st.Get("x")
+	if !after.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatalf("no-op Update bumped UpdatedAt: %v -> %v", before.UpdatedAt, after.UpdatedAt)
+	}
+
+	// Setting a field to its current value is also a no-op.
+	if err := st.Update("x", func(s *session.Session) { s.PRNumber = 42 }); err != nil {
+		t.Fatal(err)
+	}
+	after, _, _ = st.Get("x")
+	if !after.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatalf("idempotent Update bumped UpdatedAt: %v -> %v", before.UpdatedAt, after.UpdatedAt)
+	}
+}
+
 func TestSQLiteAgentRuns(t *testing.T) {
 	st := newTestStore(t, filepath.Join(t.TempDir(), "s.db"))
 	started := time.Date(2026, 7, 18, 13, 30, 0, 123, time.UTC)
