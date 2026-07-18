@@ -56,10 +56,14 @@ func TestPRReviewTriggerFullBackfillOnEmptyCursor(t *testing.T) {
 done:
 	raw, ok, err := st.GetMeta(prReviewCursorKey)
 	if err != nil || !ok {
-		t.Fatalf("cursor should lock after successful backfill: ok=%v err=%v", ok, err)
+		t.Fatalf("cursor should advance after successful backfill: ok=%v err=%v", ok, err)
 	}
-	if _, err := time.Parse(time.RFC3339Nano, raw); err != nil {
+	cursor, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
 		t.Fatalf("cursor value %q: %v", raw, err)
+	}
+	if !cursor.Equal(old) {
+		t.Fatalf("cursor should advance to the newest comment seen (%v), got %v", old, cursor)
 	}
 
 	// Incremental poll must not create another session for the same comment.
@@ -74,6 +78,53 @@ done:
 	if n != 1 {
 		t.Fatalf("expected one session for comment 777, got %d", n)
 	}
+}
+
+func TestPRReviewTriggerClaimsCommentIndexedLateBySearch(t *testing.T) {
+	// GitHub search can take arbitrarily long to index a comment. A scan that
+	// sees no comments must not advance the cursor, so the comment is still
+	// claimed once search finally returns its PR.
+	dir := t.TempDir()
+	bare := seedOrigin(t, dir)
+	head := seedPullRef(t, bare, 1)
+	posted := time.Now().UTC().Add(-30 * time.Minute)
+	fake := &fakeProvider{
+		bare:    bare,
+		state:   hosting.PROpen,
+		headSHA: head,
+		prComments: []session.Comment{{
+			ID: 888, Author: "codey-bot", Body: "/codey review claude", CreatedAt: posted,
+		}},
+		diffLines: map[string]map[int]bool{"README.md": {1: true}},
+	}
+	m, st := newTestManager(t, fake)
+	m.cfg.PRReviewTrigger = "/codey review"
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		return &agent.Result{SessionID: "rev-late", Result: `{"event":"COMMENT","summary":"ok","comments":[]}`}, nil
+	}
+
+	// Comment exists but search has not indexed it yet: no PRs returned.
+	m.PollOnce()
+	if _, ok, err := st.GetMeta(prReviewCursorKey); err != nil || ok {
+		t.Fatalf("cursor must not advance when no comments were seen: ok=%v err=%v", ok, err)
+	}
+
+	// Search catches up.
+	fake.searchPRs = []session.PullRequest{{
+		Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1",
+	}}
+	m.PollOnce()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		list, _ := st.List()
+		for _, s := range list {
+			if s.Mode == session.ModeReview && s.ReviewTriggerCommentID == 888 {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("late-indexed trigger comment 888 was never claimed")
 }
 
 func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T) {

@@ -17,7 +17,7 @@ import (
 
 const (
 	prReviewCursorKey = "pr_review_trigger_cursor"
-	prReviewLag       = 5 * time.Minute
+	prReviewLag       = time.Hour
 )
 
 // prReviewBackfillSince is used when no discovery cursor exists yet: scan
@@ -156,13 +156,17 @@ func (m *Manager) pollReviewTriggers(ctx context.Context) {
 	if trigger == "" {
 		return
 	}
-	now := time.Now().UTC()
-	since, _, err := m.reviewTriggerSince()
+	since, cursor, err := m.reviewTriggerSince()
 	if err != nil {
 		log.Printf("PR review trigger poll: get cursor: %v", err)
 		return
 	}
 
+	// The cursor only ever advances to the newest comment timestamp actually
+	// observed, never to "now": GitHub search can lag behind comment creation
+	// by more than prReviewLag, and a wall-clock cursor would skip past a
+	// comment that gets indexed late.
+	newest := cursor
 	allOK := true
 	for _, prov := range m.registry.All() {
 		author := strings.TrimPrefix(strings.TrimSpace(m.cfg.PRReviewAuthor), "@")
@@ -189,6 +193,9 @@ func (m *Manager) pollReviewTriggers(ctx context.Context) {
 				continue
 			}
 			for _, cm := range comments {
+				if cm.CreatedAt.After(newest) {
+					newest = cm.CreatedAt
+				}
 				requestedAgent, matches := parseReviewTrigger(cm.Body, trigger)
 				if cm.Author != author || !matches {
 					continue
@@ -204,33 +211,35 @@ func (m *Manager) pollReviewTriggers(ctx context.Context) {
 			}
 		}
 	}
-	if allOK {
-		// Lock the watermark only after a complete successful scan (including
-		// the first full backfill). Failures leave meta unset/unchanged so the
-		// next tick retries the same window.
-		if err := m.store.PutMeta(prReviewCursorKey, now.Format(time.RFC3339Nano)); err != nil {
+	if allOK && newest.After(cursor) {
+		// Advance the watermark only after a complete successful scan
+		// (including the first full backfill). Failures leave meta
+		// unset/unchanged so the next tick retries the same window, and a scan
+		// that saw no comments leaves the cursor where it was.
+		if err := m.store.PutMeta(prReviewCursorKey, newest.Format(time.RFC3339Nano)); err != nil {
 			log.Printf("PR review trigger poll: advance cursor: %v", err)
 		}
 	}
 }
 
-// reviewTriggerSince returns the lower bound for PR/comment discovery.
+// reviewTriggerSince returns the lower bound for PR/comment discovery and the
+// stored cursor (zero when unset or unparsable, meaning full backfill).
 // No stored cursor → full backfill from prReviewBackfillSince ("start empty").
 // Stored cursor → cursor minus prReviewLag (overlap for search lag).
-func (m *Manager) reviewTriggerSince() (since time.Time, mode string, err error) {
+func (m *Manager) reviewTriggerSince() (since, cursor time.Time, err error) {
 	raw, ok, err := m.store.GetMeta(prReviewCursorKey)
 	if err != nil {
-		return time.Time{}, "", err
+		return time.Time{}, time.Time{}, err
 	}
 	if !ok {
-		return prReviewBackfillSince, "backfill", nil
+		return prReviewBackfillSince, time.Time{}, nil
 	}
-	cursor, err := time.Parse(time.RFC3339Nano, raw)
+	cursor, err = time.Parse(time.RFC3339Nano, raw)
 	if err != nil {
 		log.Printf("PR review trigger poll: bad cursor %q: %v; falling back to full backfill", raw, err)
-		return prReviewBackfillSince, "backfill", nil
+		return prReviewBackfillSince, time.Time{}, nil
 	}
-	return cursor.Add(-prReviewLag), "incremental", nil
+	return cursor.Add(-prReviewLag), cursor, nil
 }
 
 // parseReviewTrigger matches either the configured trigger by itself or the
