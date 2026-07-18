@@ -94,22 +94,17 @@ func (m *Manager) runReviewTask(id string) {
 	}
 	review = validateReview(review, diffLines)
 	review.Body = m.agentReviewBody(s, review.Body)
-	_, _ = m.updateUnlessTerminal(id, func(x *session.Session) {
-		x.AgentSessionID = res.SessionID
-	})
-
-	if exists, err := prov.ReviewWithMarkerExists(ctx, s.Owner, s.Repo, s.PRNumber, marker); err != nil {
-		fail(err)
-		return
-	} else if exists {
-		m.completeReviewSession(ctx, s, headSHA, "Recovered posted PR review")
-		return
+	pending := session.PendingDelivery{
+		Kind: session.PendingReview, HeadSHA: headSHA, Review: review,
 	}
-	if err := prov.PostReview(ctx, s.Owner, s.Repo, s.PRNumber, headSHA, review); err != nil {
+	if err := m.savePendingDelivery(id, res.SessionID, pending); err != nil {
 		fail(err)
 		return
 	}
-	m.completeReviewSession(ctx, s, headSHA, "Posted PR review")
+	s.PendingDelivery = &pending
+	if err := m.deliverPending(ctx, prov, s); err != nil {
+		fail(err)
+	}
 }
 
 func (m *Manager) completeReviewSession(ctx context.Context, s session.Session, headSHA, msg string) {
@@ -119,6 +114,7 @@ func (m *Manager) completeReviewSession(ctx context.Context, s session.Session, 
 		x.LastCheckedAt = time.Now().UTC()
 		x.ConsecutiveErrors = 0
 		x.Error = ""
+		x.PendingDelivery = nil
 	})
 	if err != nil {
 		log.Printf("session %s: complete PR review session: %v", s.ID, err)

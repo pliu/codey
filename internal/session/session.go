@@ -43,30 +43,52 @@ type Session struct {
 	// didn't pin one. Such a session may be switched to a different available
 	// agent if its agent is throttled before the first turn establishes a
 	// conversation; a pinned agent is never switched.
-	AgentAutoSelected      bool      `json:"agent_auto_selected,omitempty"`
-	Owner                  string    `json:"owner"`
-	Repo                   string    `json:"repo"`
-	NewRepo                bool      `json:"new_repo,omitempty"`
-	Private                bool      `json:"private,omitempty"`
-	WebhookURL             string    `json:"webhook_url,omitempty"` // per-session notification webhook
-	Prompt                 string    `json:"prompt"`
-	BaseBranch             string    `json:"base_branch"`
-	Branch                 string    `json:"branch"`
-	Workspace              string    `json:"workspace"`
-	AgentSessionID         string    `json:"agent_session_id,omitempty"`
-	PRNumber               int       `json:"pr_number,omitempty"`
-	PRURL                  string    `json:"pr_url,omitempty"`
-	IssueNumber            int       `json:"issue_number,omitempty"` // issue that triggered the session (0 = prompt-driven)
-	IssueURL               string    `json:"issue_url,omitempty"`
-	ReviewTriggerCommentID int64     `json:"review_trigger_comment_id,omitempty"`
-	ReviewTriggerAuthor    string    `json:"review_trigger_author,omitempty"`
-	Status                 Status    `json:"status"`
-	LastCheckedAt          time.Time `json:"last_checked_at"`
-	LastHeadSHA            string    `json:"last_head_sha,omitempty"`
-	ConsecutiveErrors      int       `json:"consecutive_errors"`
-	Error                  string    `json:"error,omitempty"`
-	CreatedAt              time.Time `json:"created_at"`
-	UpdatedAt              time.Time `json:"updated_at"`
+	AgentAutoSelected      bool             `json:"agent_auto_selected,omitempty"`
+	Owner                  string           `json:"owner"`
+	Repo                   string           `json:"repo"`
+	NewRepo                bool             `json:"new_repo,omitempty"`
+	Private                bool             `json:"private,omitempty"`
+	WebhookURL             string           `json:"webhook_url,omitempty"` // per-session notification webhook
+	Prompt                 string           `json:"prompt"`
+	BaseBranch             string           `json:"base_branch"`
+	Branch                 string           `json:"branch"`
+	Workspace              string           `json:"workspace"`
+	AgentSessionID         string           `json:"agent_session_id,omitempty"`
+	PRNumber               int              `json:"pr_number,omitempty"`
+	PRURL                  string           `json:"pr_url,omitempty"`
+	IssueNumber            int              `json:"issue_number,omitempty"` // issue that triggered the session (0 = prompt-driven)
+	IssueURL               string           `json:"issue_url,omitempty"`
+	ReviewTriggerCommentID int64            `json:"review_trigger_comment_id,omitempty"`
+	ReviewTriggerAuthor    string           `json:"review_trigger_author,omitempty"`
+	Status                 Status           `json:"status"`
+	LastCheckedAt          time.Time        `json:"last_checked_at"`
+	LastHeadSHA            string           `json:"last_head_sha,omitempty"`
+	ConsecutiveErrors      int              `json:"consecutive_errors"`
+	Error                  string           `json:"error,omitempty"`
+	PendingDelivery        *PendingDelivery `json:"pending_delivery,omitempty"`
+	CreatedAt              time.Time        `json:"created_at"`
+	UpdatedAt              time.Time        `json:"updated_at"`
+}
+
+const (
+	PendingOpenPR  = "open_pr"
+	PendingComment = "comment"
+	PendingReview  = "review"
+)
+
+// PendingDelivery preserves the result of a successful agent turn while its
+// Git or hosting-provider side effects are still incomplete. Retrying this
+// state never invokes the coding agent again.
+type PendingDelivery struct {
+	Kind          string    `json:"kind"`
+	Title         string    `json:"title,omitempty"`
+	Body          string    `json:"body,omitempty"`
+	HeadSHA       string    `json:"head_sha,omitempty"`
+	Review        Review    `json:"review,omitempty"`
+	Push          bool      `json:"push,omitempty"`
+	LastCheckedAt time.Time `json:"last_checked_at,omitempty"`
+	LastHeadSHA   string    `json:"last_head_sha,omitempty"`
+	Summary       string    `json:"summary,omitempty"`
 }
 
 // AgentRun is the durable diagnostic record for one invocation of a coding

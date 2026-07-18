@@ -13,7 +13,7 @@ When the PR is merged (or closed), the session ends. Between work units a sessio
 
 ## Web UI
 
-Open `http://localhost:8080/` in a browser to view sessions and create new ones. The page lists every session with its status, PR link, total cost, and total agent runtime; sessions with completed runs can be expanded to inspect each interaction's cost and runtime. It has a form for both the existing-repo and new-repo flows. A session that gave up (status `error`) shows a **rerun** link that retries it (see [Rerunning a failed session](#rerunning-a-failed-session)); otherwise the UI is view/create only — notifications go to your chat apps, below.
+Open `http://localhost:8080/` in a browser to view sessions and create new ones. The page lists every session with its status, PR link, total cost, and total agent runtime; sessions can be expanded to inspect every successful or failed agent run, including its prompt, output or error, cost, and runtime. It has a form for both the existing-repo and new-repo flows. A session that gave up (status `error`) shows a **rerun** link that retries it (see [Rerunning a failed session](#rerunning-a-failed-session)); otherwise the UI is view/create only — notifications go to your chat apps, below.
 
 ## Notifications (chat apps)
 
@@ -25,7 +25,9 @@ By default only attention-needed events (PR opened / replied / error) are delive
 
 ## Rerunning a failed session
 
-A session retries transient failures automatically and only lands in `error` after `MAX_CONSECUTIVE_ERRORS` consecutive failures. From there you can retry it manually; it clears the error and re-enters the poll loop's retry path (a session that already opened a PR goes back to watching, where the poller re-discovers the activity it failed on; one that never produced output restarts its initial task). Two ways:
+A session lands in `error` after `MAX_CONSECUTIVE_ERRORS` consecutive failures. The default is `1`, so initial implementations and one-shot reviews do not retry automatically; raise it to opt into automatic retries. From `error` you can retry manually, which clears the error and re-enters the poll loop's retry path (a session that already opened a PR goes back to watching, where the poller re-discovers the activity it failed on; one that never produced output restarts its initial task). Two ways:
+
+Once an agent turn succeeds, its pending Git/GitHub delivery is stored with the session. A failed push, PR creation, comment, or review submission retries that stored delivery without invoking the coding agent again. Retryable pushes use backoff; permanent Git policy or authorization rejections retain their existing explicit error path.
 
 - **Web UI** — click the **rerun** link on an `error` card.
 - **HTTP** — `curl -X POST localhost:8080/api/sessions/{id}/rerun`.
@@ -86,7 +88,7 @@ Configuration (env vars):
 | `GROK_MODEL` | *(grok default)* | Optional model override for Grok |
 | `ISSUE_LABEL` | `codey` | Label that makes codey pick up an issue (empty disables issue watching) |
 | `PR_REVIEW_TRIGGER` | `/codey review` | Top-level PR comment command that triggers a one-shot codey review; append a configured agent name to select it (explicitly empty disables review triggers) |
-| `MAX_CONSECUTIVE_ERRORS` | `5` | Consecutive failures (initial task or poll) before a session is marked `error` |
+| `MAX_CONSECUTIVE_ERRORS` | `1` | Consecutive initial-task or one-shot-review failures before a session is marked `error` |
 | `MAX_CONCURRENCY` | `1` | Max sessions per agent running at once (`0` = unlimited) |
 | `LIMIT_COOLDOWN` | `1h` | How long to pause an agent after a usage limit when no reset time is reported |
 | `DISCORD_WEBHOOK_URL` | *(none)* | Discord channel incoming-webhook URL for notifications |
@@ -112,7 +114,7 @@ curl -X POST localhost:8080/api/sessions \
 
 **Choosing the agent.** Pass `"agent"` (`"claude"`, `"codex"`, or `"grok"`) to pick the coding agent for the session; omit it to use `DEFAULT_AGENT`. An unknown agent is rejected. `GET /api/agents` returns the available agents and the default (the web UI uses it to populate the agent dropdown).
 
-**Cost and time tracking.** Claude reports run cost directly. Codex reports token usage in its JSONL stream, so codey estimates USD using standard OpenAI API token prices for known OpenAI models. Unknown or custom Codex models leave cost at `0`; set `CODEX_MODEL` when you want the estimate tied to a specific model. Grok does not currently report cost, so its runs leave cost at `0`. codey also records elapsed wall time for every successful agent interaction and exposes both aggregate session totals and per-interaction cost/time entries.
+**Cost and time tracking.** Claude reports run cost directly. Codex reports token usage in its JSONL stream, so codey estimates USD using standard OpenAI API token prices for known OpenAI models. Unknown or custom Codex models leave cost at `0`; set `CODEX_MODEL` when you want the estimate tied to a specific model. Grok does not currently report cost, so its runs leave cost at `0`. codey records every successful and failed agent run with its prompt, output or error, elapsed time, and available cost, and exposes both aggregate totals and per-run details.
 
 **Per-session webhook.** Pass `"webhook_url"` to also receive *that session's* notifications at your own endpoint, in addition to any globally configured chat apps:
 
@@ -161,7 +163,7 @@ working -> watching <-> working -> merged | closed
     \_____________________________-> error
 ```
 
-1. **working (initial)** — clone repo into `DATA_DIR/workspaces/{id}`, branch `codey/{id}`, run the session's coding agent (`claude -p`, `codex exec`, or `grok -p`) with the prompt. The server commits, pushes, and opens the PR; the agent's final message becomes the PR description. The workspace is then deleted. A failed attempt (e.g. the agent exits non-zero) isn't fatal on its own: the session stays pending and the poll loop relaunches it, only marking the session `error` after `MAX_CONSECUTIVE_ERRORS` consecutive failures. Usage-limit failures are handled separately (see below) and don't count toward that.
+1. **working (initial)** — clone repo into `DATA_DIR/workspaces/{id}`, branch `codey/{id}`, run the session's coding agent (`claude -p`, `codex exec`, or `grok -p`) with the prompt. The server commits, pushes, and opens the PR; the agent's final message becomes the PR description. The workspace is then deleted. A failed attempt marks the session `error` once it reaches `MAX_CONSECUTIVE_ERRORS`; the default of `1` avoids automatic agent reruns. Usage-limit failures are handled separately (see below) and don't count toward that.
 2. **watching** — no workspace; a poller checks the PR every `POLL_INTERVAL` for merge/close, new feedback (conversation comments, inline review comments, review summaries — ignoring codey's own, which it recognizes by a hidden `<!-- codey -->` marker stamped into every comment it posts, *not* by author — so you can run codey under your own account and it still picks up your comments), and new commits (head SHA changed; codey's own commits are filtered out by committer identity). To avoid reopening once per line of a review, **inline review comments are debounced**: while any are pending, the work unit waits until they've been quiet for 15 minutes (each new inline comment resets the timer), then handles the whole batch — sweeping up any conversation comments or commits that arrived in the meantime — in a single pass. A lone conversation comment or new commit, with no inline comments pending, is acted on at the next poll as before.
 3. **working (reopened)** — on new activity, the PR branch is re-cloned and the same agent conversation is resumed (`claude --resume`, `codex exec resume`, or `grok --resume`). Comments are addressed (with code changes pushed if needed); external commits are reviewed with feedback only. The agent's reply is posted as a single PR comment with the agent's name in the footer, cursors (comment timestamp + head SHA) advance, and the workspace is deleted again.
 4. **merged / closed** — the PR was merged or closed; the session ends.

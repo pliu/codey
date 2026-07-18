@@ -5,6 +5,22 @@ import (
 	"testing"
 )
 
+func TestMaxConsecutiveErrors(t *testing.T) {
+	t.Run("defaults to one", func(t *testing.T) {
+		t.Setenv("MAX_CONSECUTIVE_ERRORS", "")
+		if got := maxConsecutiveErrors(); got != 1 {
+			t.Fatalf("maxConsecutiveErrors() = %d, want 1", got)
+		}
+	})
+
+	t.Run("allows override", func(t *testing.T) {
+		t.Setenv("MAX_CONSECUTIVE_ERRORS", "3")
+		if got := maxConsecutiveErrors(); got != 3 {
+			t.Fatalf("maxConsecutiveErrors() = %d, want 3", got)
+		}
+	})
+}
+
 func TestPRReviewTrigger(t *testing.T) {
 	t.Run("defaults to conventional command", func(t *testing.T) {
 		old, wasSet := os.LookupEnv("PR_REVIEW_TRIGGER")

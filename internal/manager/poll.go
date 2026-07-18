@@ -68,6 +68,10 @@ func (m *Manager) PollOnce() {
 		return
 	}
 	for _, s := range sessions {
+		if s.Status == session.StatusWorking && s.PendingDelivery != nil {
+			m.startPendingDelivery(s.ID)
+			continue
+		}
 		if s.Mode == session.ModeReview && s.Status == session.StatusWorking {
 			m.startReview(s.ID)
 			continue
@@ -301,50 +305,39 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		return err
 	}
 	if ahead > 0 {
-		if err := m.pushWithRetry(ctx, prov, s); err != nil {
-			if gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
-				if err := m.handleNonRetryablePushError(ctx, prov, s, cursorFeedback, headSHA, err); err != nil {
-					revert()
-					return err
-				}
-				return nil
-			}
+		newLastHead, err = gitops.HeadSHA(s.Workspace)
+		if err != nil {
 			revert()
 			return err
 		}
-		if sha, err := gitops.HeadSHA(s.Workspace); err == nil {
-			newLastHead = sha
-		}
-	}
-
-	if err := prov.PostComment(ctx, s.Owner, s.Repo, s.PRNumber, m.agentReplyBody(s, res.Result)); err != nil {
-		revert()
-		return err
 	}
 
 	// Advance cursors. Comments: past the newest one in this batch (+1s, the
 	// API's `since` filter is inclusive at the boundary). Head: what we pushed,
 	// or the head we just reviewed.
 	newLastChecked := lastCheckedAfterFeedback(s.LastCheckedAt, cursorFeedback)
-	updated, err = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
-		x.Status = session.StatusWatching
-		x.LastCheckedAt = newLastChecked
-		x.LastHeadSHA = newLastHead
-		x.ConsecutiveErrors = 0
-		x.Error = ""
-	})
-	if err != nil {
+	pending := session.PendingDelivery{
+		Kind: session.PendingComment, Body: m.agentReplyBody(s, res.Result),
+		LastCheckedAt: newLastChecked, LastHeadSHA: newLastHead,
+		Summary: replySummary(promptFeedback, newCommits), Push: ahead > 0,
+	}
+	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
 		revert()
 		return err
 	}
-	m.releaseWorkspace(s)
-	if !updated {
-		return nil
+	s.PendingDelivery = &pending
+	if err := m.deliverPending(ctx, prov, s); err != nil {
+		if pending.Push && gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
+			if err := m.handleNonRetryablePushError(ctx, prov, s, cursorFeedback, headSHA, err); err != nil {
+				revert()
+				return err
+			}
+			return nil
+		}
+		// Keep the workspace and pending payload intact. The next attempt retries
+		// only push/comment delivery, never the coding agent.
+		return err
 	}
-	m.emit(ctx, s, session.EventReplied,
-		fmt.Sprintf("Replied on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
-		replySummary(promptFeedback, newCommits))
-	log.Printf("session %s: replied on PR %s/%s#%d", s.ID, s.Owner, s.Repo, s.PRNumber)
 	return nil
 }
 
@@ -400,6 +393,7 @@ func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.
 		x.LastHeadSHA = headSHA
 		x.ConsecutiveErrors = 0
 		x.Error = msg
+		x.PendingDelivery = nil
 	})
 	if err != nil {
 		return err

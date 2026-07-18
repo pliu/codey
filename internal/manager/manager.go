@@ -417,10 +417,10 @@ func (m *Manager) startInitial(id string) {
 	m.launch(id, nil, m.runInitialTask)
 }
 
-// failTask counts one failed attempt at a session's task. A failure isn't
-// fatal on the first stumble: the session is left pending and the poll loop
-// relaunches it, counting failures until MaxConsecutiveErrors before flipping
-// to error and emitting an event. This mirrors how the poll loop retries
+// failTask counts one failed attempt at a session's task. Until the configured
+// MaxConsecutiveErrors threshold is reached, the session is left pending and
+// the poll loop relaunches it. At the threshold it flips to error and emits an
+// event. This mirrors how the poll loop retries
 // watched-PR work and how usage-limit pauses resume, so a transient agent
 // error (e.g. the CLI exiting 1) gets another shot rather than killing the
 // session outright. kind names the task in logs; eventTitle heads the
@@ -588,10 +588,6 @@ func (m *Manager) runInitialTask(id string) {
 		fail(fmt.Errorf("agent produced no changes; its report: %s", truncate(res.Result, 500)))
 		return
 	}
-	if err := m.push(prov, s); err != nil {
-		fail(err)
-		return
-	}
 	pushedSHA, err := gitops.HeadSHA(s.Workspace)
 	if err != nil {
 		fail(err)
@@ -599,37 +595,18 @@ func (m *Manager) runInitialTask(id string) {
 	}
 
 	body := m.agentPRBody(s, res.Result, "Opened by codey session `"+id+"`")
-	num, url, err := prov.CreatePR(ctx, s.Owner, s.Repo, title, body, s.Branch, s.BaseBranch)
-	if err != nil {
+	pending := session.PendingDelivery{
+		Kind: session.PendingOpenPR, Title: title, Body: body,
+		HeadSHA: pushedSHA, Push: true,
+	}
+	if err := m.savePendingDelivery(id, res.SessionID, pending); err != nil {
 		fail(err)
 		return
 	}
-	updated, err := m.updateIfStatus(id, session.StatusWorking, func(x *session.Session) {
-		x.PRNumber = num
-		x.PRURL = url
-		x.Status = session.StatusWatching
-		x.LastHeadSHA = pushedSHA
-		x.LastCheckedAt = time.Now().UTC()
-		x.ConsecutiveErrors = 0
-	})
-	if err != nil {
+	s.PendingDelivery = &pending
+	if err := m.deliverPending(ctx, prov, s); err != nil {
 		fail(err)
-		return
 	}
-	if !updated {
-		m.releaseWorkspace(s)
-		return
-	}
-	m.releaseWorkspace(s)
-	s.PRURL = url
-	s.PRNumber = num
-	kind := "Pull request opened"
-	if s.NewRepo {
-		kind = "Design proposal opened"
-	}
-	m.emit(ctx, s, session.EventPROpened,
-		fmt.Sprintf("%s: %s/%s #%d", kind, s.Owner, s.Repo, num), title)
-	log.Printf("session %s: opened PR %s/%s#%d %s", id, s.Owner, s.Repo, num, url)
 }
 
 // push refreshes the remote URL (in case the provider token rotated) and pushes.
@@ -736,6 +713,7 @@ func (m *Manager) finish(s session.Session, status session.Status) {
 //
 // Clearing ConsecutiveErrors/Error and the status transition run in one
 // updateIfStatus via resume (same decision tree as RecoverOnStartup):
+//   - has pending post-agent delivery → StatusWorking + retry only that delivery
 //   - ModeReview → StatusWorking + startReview
 //   - has PR (or issue session that already ran a turn) → StatusWatching
 //   - otherwise → StatusWorking + startInitial
@@ -775,8 +753,9 @@ func (m *Manager) Rerun(id string) error {
 }
 
 // resume re-pends a session into the poll loop's work path based on how far it
-// got. A session that already opened a PR, or an issue session that already ran
-// a turn, goes back to watching — the poller re-discovers the activity it
+// got. Persisted post-agent delivery resumes directly without invoking the
+// agent. A session that already opened a PR, or an issue session that already
+// ran a turn, goes back to watching — the poller re-discovers the activity it
 // failed on, since cursors only advance on success. One that never produced
 // output restarts its initial task from scratch. Shared by startup recovery and
 // the manual rerun.
@@ -794,6 +773,16 @@ func (m *Manager) resume(s session.Session, before func(*session.Session)) (bool
 		})
 	}
 	switch {
+	case s.PendingDelivery != nil:
+		log.Printf("session %s: resuming pending %s delivery", s.ID, s.PendingDelivery.Kind)
+		updated, err := apply(session.StatusWorking)
+		if err != nil {
+			return false, err
+		}
+		if updated {
+			m.startPendingDelivery(s.ID)
+		}
+		return updated, nil
 	case s.Mode == session.ModeReview:
 		log.Printf("session %s: resuming PR review task", s.ID)
 		updated, err := apply(session.StatusWorking)
@@ -865,10 +854,9 @@ func (m *Manager) RecoverOnStartup() error {
 		if s.Status != session.StatusWorking {
 			continue
 		}
-		// Interrupted mid-flight. resume sends it back to watching (the poller
-		// re-discovers the activity; cursors only advance on success, and the
-		// CompareCommits committer guard keeps an already-pushed result from
-		// being re-reviewed) or restarts the initial task from scratch.
+		// Interrupted mid-flight. resume continues a persisted post-agent
+		// delivery, sends completed PR sessions back to watching, or restarts an
+		// initial task that had not yet produced an agent result.
 		log.Printf("session %s: interrupted by shutdown; resuming", s.ID)
 		if _, err := m.resume(s, nil); err != nil {
 			log.Printf("session %s: resume after shutdown failed: %v", s.ID, err)

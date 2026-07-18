@@ -90,6 +90,52 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 	}
 }
 
+func TestFeedbackCommentRetryDoesNotRerunAgent(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	fake.feedback = []session.Feedback{{
+		Kind: session.KindComment, Author: "alice", Body: "please update this",
+		CreatedAt: time.Now().UTC().Add(time.Second),
+	}}
+	fake.postCommentErrs = []error{fmt.Errorf("temporary GitHub failure")}
+	var calls atomic.Int32
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		calls.Add(1)
+		if err := os.WriteFile(filepath.Join(workdir, "feature.txt"), []byte("v2\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-1", Result: "Updated."}, nil
+	}
+
+	m.PollOnce()
+	pending := waitStatus(t, st, s.ID, session.StatusWorking)
+	if pending.PendingDelivery == nil || pending.PendingDelivery.Kind != session.PendingComment {
+		t.Fatalf("comment delivery not preserved: %+v", pending.PendingDelivery)
+	}
+	m.PollOnce()
+	cur := waitStatus(t, st, s.ID, session.StatusWatching)
+	if calls.Load() != 1 {
+		t.Fatalf("agent ran %d times, want 1", calls.Load())
+	}
+	if fake.postCommentAttempts != 2 || len(fake.posted) != 1 {
+		t.Fatalf("comment attempts=%d successful comments=%d, want 2 and 1", fake.postCommentAttempts, len(fake.posted))
+	}
+	if cur.PendingDelivery != nil {
+		t.Fatalf("pending delivery not cleared: %+v", cur.PendingDelivery)
+	}
+	runs, err := st.ListAgentRuns(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 2 {
+		t.Fatalf("agent runs=%d, want initial + one feedback run", len(runs))
+	}
+}
+
 func TestNonRetryablePushErrorCommentsAndAdvancesCursor(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st, rec := newTestManagerN(t, fake)
@@ -147,8 +193,8 @@ func TestNonRetryablePushErrorCommentsAndAdvancesCursor(t *testing.T) {
 
 func TestRetryablePushErrorRetriesWithoutRegenerating(t *testing.T) {
 	oldInitial, oldMax := retryablePushInitialBackoff, retryablePushMaxBackoff
-	retryablePushInitialBackoff = time.Millisecond
-	retryablePushMaxBackoff = time.Millisecond
+	retryablePushInitialBackoff = 300 * time.Millisecond
+	retryablePushMaxBackoff = 300 * time.Millisecond
 	t.Cleanup(func() {
 		retryablePushInitialBackoff = oldInitial
 		retryablePushMaxBackoff = oldMax
@@ -174,7 +220,33 @@ func TestRetryablePushErrorRetriesWithoutRegenerating(t *testing.T) {
 		return &agent.Result{SessionID: "cs-1", Result: "Updated."}, nil
 	}
 
-	m.PollOnce()
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		m.PollOnce()
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	persistedBeforeRetry := false
+	for time.Now().Before(deadline) {
+		countRaw, readErr := os.ReadFile(filepath.Join(fake.bare, "hooks", "pre-receive.count"))
+		cur, ok, getErr := st.Get(s.ID)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		if readErr == nil && strings.TrimSpace(string(countRaw)) == "1" && ok && cur.PendingDelivery != nil && cur.PendingDelivery.Push {
+			persistedBeforeRetry = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !persistedBeforeRetry {
+		t.Fatal("feedback push was not persisted before its retry")
+	}
+	select {
+	case <-pollDone:
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out waiting for retryable push")
+	}
 	cur := waitStatus(t, st, s.ID, session.StatusWatching)
 
 	if calls.Load() != 1 {

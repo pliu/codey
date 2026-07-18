@@ -2,14 +2,17 @@ package manager
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pliu/codey/internal/agent"
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/session"
+	"github.com/pliu/codey/internal/store"
 )
 
 func TestPRReviewTriggerClaimsOldCommentOnce(t *testing.T) {
@@ -192,6 +195,74 @@ func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T)
 	if len(fake.postedReviews) != 1 {
 		t.Fatalf("same trigger comment should not post another review, got %d", len(fake.postedReviews))
 	}
+}
+
+func TestReviewPostRetryDoesNotRerunAgent(t *testing.T) {
+	dir := t.TempDir()
+	bare := seedOrigin(t, dir)
+	head := seedPullRef(t, bare, 1)
+	fake := &fakeProvider{
+		bare: bare, state: hosting.PROpen, headSHA: head,
+		postReviewErrs: []error{fmt.Errorf("temporary GitHub failure")},
+		prCommentEvents: []session.PRComment{{
+			PR:      session.PullRequest{Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1"},
+			Comment: session.Comment{ID: 303, Author: "codey-bot", Body: "/codey review", CreatedAt: time.Now().UTC()},
+		}},
+		diffLines: map[string]map[int]bool{"README.md": {1: true}},
+	}
+	m, st := newTestManager(t, fake)
+	m.cfg.PRReviewTrigger = "/codey review"
+	m.cfg.MaxConsecutiveErrors = 1
+	var calls atomic.Int32
+	m.runAgentOverride = func(context.Context, string, string, string) (*agent.Result, error) {
+		calls.Add(1)
+		return &agent.Result{SessionID: "review-1", Result: `{"event":"COMMENT","summary":"Looks good.","comments":[]}`}, nil
+	}
+
+	m.PollOnce()
+	reviewSession := waitForReviewTriggerStatus(t, st, 303, session.StatusError)
+	if reviewSession.PendingDelivery == nil || reviewSession.PendingDelivery.Kind != session.PendingReview {
+		t.Fatalf("review delivery not preserved: %+v", reviewSession.PendingDelivery)
+	}
+	if err := m.Rerun(reviewSession.ID); err != nil {
+		t.Fatal(err)
+	}
+	cur := waitStatus(t, st, reviewSession.ID, session.StatusReviewed)
+	if calls.Load() != 1 {
+		t.Fatalf("agent ran %d times, want 1", calls.Load())
+	}
+	if fake.postReviewAttempts != 2 || len(fake.postedReviews) != 1 {
+		t.Fatalf("review attempts=%d successful reviews=%d, want 2 and 1", fake.postReviewAttempts, len(fake.postedReviews))
+	}
+	if cur.PendingDelivery != nil {
+		t.Fatalf("pending delivery not cleared: %+v", cur.PendingDelivery)
+	}
+	runs, err := st.ListAgentRuns(reviewSession.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("agent runs=%d, want 1", len(runs))
+	}
+}
+
+func waitForReviewTriggerStatus(t *testing.T, st store.Store, triggerID int64, want session.Status) session.Session {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := st.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range list {
+			if s.Mode == session.ModeReview && s.ReviewTriggerCommentID == triggerID && s.Status == want {
+				return s
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for review trigger %d status %q", triggerID, want)
+	return session.Session{}
 }
 
 func TestParseReviewTrigger(t *testing.T) {

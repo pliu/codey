@@ -96,36 +96,22 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	// No changes → the agent is asking for clarification. Post its message on
 	// the issue and keep watching the issue for answers.
 	if ahead == 0 {
-		if err := prov.PostComment(ctx, s.Owner, s.Repo, s.IssueNumber, m.agentReplyBody(s, res.Result)); err != nil {
-			return err
-		}
 		cursor := time.Now().UTC()
 		if len(handled) > 0 {
 			cursor = handled[len(handled)-1].CreatedAt.Add(time.Second)
 		}
-		updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
-			x.Status = session.StatusWatching
-			x.LastCheckedAt = cursor
-			x.ConsecutiveErrors = 0
-		})
-		if err != nil {
+		pending := session.PendingDelivery{
+			Kind: session.PendingComment, Body: m.agentReplyBody(s, res.Result),
+			LastCheckedAt: cursor, Summary: "codey asked clarifying questions on the issue.",
+		}
+		if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
 			return err
 		}
-		m.releaseWorkspace(s)
-		if !updated {
-			return nil
-		}
-		m.emit(ctx, s, session.EventReplied,
-			fmt.Sprintf("Clarification needed on %s/%s#%d", s.Owner, s.Repo, s.IssueNumber),
-			"codey asked clarifying questions on the issue.")
-		log.Printf("session %s: asked clarifying questions on issue %s/%s#%d", s.ID, s.Owner, s.Repo, s.IssueNumber)
-		return nil
+		s.PendingDelivery = &pending
+		return m.deliverPending(ctx, prov, s)
 	}
 
 	// Changes → open a PR that auto-closes the issue.
-	if err := m.push(prov, s); err != nil {
-		return err
-	}
 	pushedSHA, err := gitops.HeadSHA(s.Workspace)
 	if err != nil {
 		return err
@@ -134,32 +120,15 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	// above the codey marker/footer so it stays a normal prose trailer.
 	desc := res.Result + fmt.Sprintf("\n\nCloses #%d", s.IssueNumber)
 	body := m.agentPRBody(s, desc, fmt.Sprintf("Opened by codey session `%s` for issue #%d", s.ID, s.IssueNumber))
-	num, url, err := prov.CreatePR(ctx, s.Owner, s.Repo, titleFromPrompt(s.Prompt), body, s.Branch, s.BaseBranch)
-	if err != nil {
+	pending := session.PendingDelivery{
+		Kind: session.PendingOpenPR, Title: titleFromPrompt(s.Prompt), Body: body,
+		HeadSHA: pushedSHA, Push: true,
+	}
+	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
 		return err
 	}
-	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
-		x.PRNumber = num
-		x.PRURL = url
-		x.Status = session.StatusWatching
-		x.LastHeadSHA = pushedSHA
-		x.LastCheckedAt = time.Now().UTC()
-		x.ConsecutiveErrors = 0
-	})
-	if err != nil {
-		return err
-	}
-	m.releaseWorkspace(s)
-	if !updated {
-		return nil
-	}
-	s.PRURL = url
-	s.PRNumber = num
-	m.emit(ctx, s, session.EventPROpened,
-		fmt.Sprintf("Pull request opened for issue #%d: %s/%s #%d", s.IssueNumber, s.Owner, s.Repo, num),
-		titleFromPrompt(s.Prompt))
-	log.Printf("session %s: opened PR %s/%s#%d for issue %s/%s#%d", s.ID, s.Owner, s.Repo, num, s.Owner, s.Repo, s.IssueNumber)
-	return nil
+	s.PendingDelivery = &pending
+	return m.deliverPending(ctx, prov, s)
 }
 
 // releaseIssue detaches an issue-driven session from its issue: it posts the
@@ -222,6 +191,11 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 		return err
 	}
 	if err := m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers); err != nil {
+		if cur, ok, _ := m.store.Get(s.ID); ok && cur.PendingDelivery != nil {
+			// The agent already succeeded. Leave the durable delivery pending and
+			// working so the next poll retries only the provider operation.
+			return err
+		}
 		// Leave the comment cursor unadvanced and return to watching so the
 		// next tick retries the same answers.
 		m.releaseWorkspace(s)

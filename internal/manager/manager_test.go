@@ -51,6 +51,12 @@ type fakeProvider struct {
 	diffLines             map[string]map[int]bool
 	postedReviews         []session.Review
 	existingReviewMarkers []string
+	createPRErrs          []error
+	postCommentErrs       []error
+	postReviewErrs        []error
+	createPRAttempts      int
+	postCommentAttempts   int
+	postReviewAttempts    int
 }
 
 func (f *fakeProvider) Name() string { return "fake" }
@@ -74,6 +80,7 @@ func (f *fakeProvider) EnsureRepo(ctx context.Context, owner, repo string, priva
 	return nil
 }
 func (f *fakeProvider) CreatePR(ctx context.Context, owner, repo, title, body, head, base string) (int, string, error) {
+	f.createPRAttempts++
 	if f.createPRStarted != nil {
 		select {
 		case f.createPRStarted <- struct{}{}:
@@ -82,6 +89,11 @@ func (f *fakeProvider) CreatePR(ctx context.Context, owner, repo, title, body, h
 	}
 	if f.continueCreatePR != nil {
 		<-f.continueCreatePR
+	}
+	if len(f.createPRErrs) > 0 {
+		err := f.createPRErrs[0]
+		f.createPRErrs = f.createPRErrs[1:]
+		return 0, "", err
 	}
 	f.prCount++
 	f.prBodies = append(f.prBodies, body)
@@ -118,6 +130,12 @@ func (f *fakeProvider) PRDiffLines(ctx context.Context, owner, repo string, numb
 	return f.diffLines, nil
 }
 func (f *fakeProvider) PostReview(ctx context.Context, owner, repo string, number int, headSHA string, review session.Review) error {
+	f.postReviewAttempts++
+	if len(f.postReviewErrs) > 0 {
+		err := f.postReviewErrs[0]
+		f.postReviewErrs = f.postReviewErrs[1:]
+		return err
+	}
 	f.postedReviews = append(f.postedReviews, review)
 	return nil
 }
@@ -147,6 +165,7 @@ func (f *fakeProvider) CompareCommits(ctx context.Context, owner, repo, base, he
 	return f.commits, nil
 }
 func (f *fakeProvider) PostComment(ctx context.Context, owner, repo string, number int, body string) error {
+	f.postCommentAttempts++
 	if f.postCommentStarted != nil {
 		select {
 		case f.postCommentStarted <- struct{}{}:
@@ -155,6 +174,11 @@ func (f *fakeProvider) PostComment(ctx context.Context, owner, repo string, numb
 	}
 	if f.continuePostComment != nil {
 		<-f.continuePostComment
+	}
+	if len(f.postCommentErrs) > 0 {
+		err := f.postCommentErrs[0]
+		f.postCommentErrs = f.postCommentErrs[1:]
+		return err
 	}
 	f.posted = append(f.posted, body)
 	return nil
@@ -421,6 +445,147 @@ func TestInitialTaskOpensPR(t *testing.T) {
 	// Workspace is released between work units.
 	if _, err := os.Stat(s.Workspace); !os.IsNotExist(err) {
 		t.Fatalf("workspace should be deleted, stat err = %v", err)
+	}
+}
+
+func TestInitialPushRetriesWithoutRerunningAgent(t *testing.T) {
+	oldInitial, oldMax := retryablePushInitialBackoff, retryablePushMaxBackoff
+	retryablePushInitialBackoff = time.Millisecond
+	retryablePushMaxBackoff = time.Millisecond
+	t.Cleanup(func() {
+		retryablePushInitialBackoff = oldInitial
+		retryablePushMaxBackoff = oldMax
+	})
+
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	rejectPushesWithMessageForAttempts(t, fake.bare, "fatal: unable to access remote: connection reset", 1)
+	m, st := newTestManager(t, fake)
+	var calls atomic.Int32
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		calls.Add(1)
+		if err := os.WriteFile(filepath.Join(workdir, "feature.txt"), []byte("v1\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-1", Result: "Implemented."}, nil
+	}
+
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := waitStatus(t, st, s.ID, session.StatusWatching)
+	if calls.Load() != 1 {
+		t.Fatalf("agent ran %d times, want 1", calls.Load())
+	}
+	if countRaw, err := os.ReadFile(filepath.Join(fake.bare, "hooks", "pre-receive.count")); err != nil {
+		t.Fatal(err)
+	} else if strings.TrimSpace(string(countRaw)) != "2" {
+		t.Fatalf("push attempts = %q, want 2", strings.TrimSpace(string(countRaw)))
+	}
+	if fake.createPRAttempts != 1 || cur.PendingDelivery != nil {
+		t.Fatalf("delivery state after retry: attempts=%d pending=%+v", fake.createPRAttempts, cur.PendingDelivery)
+	}
+}
+
+func TestInitialPRCreationRetryDoesNotRerunAgent(t *testing.T) {
+	fake := &fakeProvider{
+		bare:         seedOrigin(t, t.TempDir()),
+		createPRErrs: []error{fmt.Errorf("temporary GitHub failure")},
+	}
+	m, st := newTestManager(t, fake)
+	m.cfg.MaxConsecutiveErrors = 1
+	var calls atomic.Int32
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		calls.Add(1)
+		if err := os.WriteFile(filepath.Join(workdir, "feature.txt"), []byte("v1\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-1", Result: "Implemented."}, nil
+	}
+
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := waitStatus(t, st, s.ID, session.StatusError)
+	if failed.PendingDelivery == nil || failed.PendingDelivery.Kind != session.PendingOpenPR || failed.PendingDelivery.Push {
+		t.Fatalf("pending PR delivery not preserved after push: %+v", failed.PendingDelivery)
+	}
+	if err := m.Rerun(s.ID); err != nil {
+		t.Fatal(err)
+	}
+	cur := waitStatus(t, st, s.ID, session.StatusWatching)
+	if calls.Load() != 1 {
+		t.Fatalf("agent ran %d times, want 1", calls.Load())
+	}
+	if fake.createPRAttempts != 2 || fake.prCount != 1 {
+		t.Fatalf("PR attempts=%d successful PRs=%d, want 2 and 1", fake.createPRAttempts, fake.prCount)
+	}
+	if cur.PendingDelivery != nil {
+		t.Fatalf("pending delivery not cleared: %+v", cur.PendingDelivery)
+	}
+	runs, err := st.ListAgentRuns(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("agent runs=%d, want 1", len(runs))
+	}
+}
+
+func TestPendingPRDeliveryRecoversWithoutRerunningAgent(t *testing.T) {
+	fake := &fakeProvider{
+		bare:         seedOrigin(t, t.TempDir()),
+		createPRErrs: []error{fmt.Errorf("temporary GitHub failure")},
+	}
+	m, st := newTestManager(t, fake)
+	var calls atomic.Int32
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		calls.Add(1)
+		if err := os.WriteFile(filepath.Join(workdir, "feature.txt"), []byte("v1\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-1", Result: "Implemented."}, nil
+	}
+
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	persisted := false
+	for time.Now().Before(deadline) {
+		cur, ok, getErr := st.Get(s.ID)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		if ok && cur.Status == session.StatusWorking && cur.PendingDelivery != nil && cur.ConsecutiveErrors == 1 {
+			persisted = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !persisted {
+		t.Fatal("timed out waiting for persisted pending PR delivery")
+	}
+	waitInitialIdle(t, m, s.ID)
+	cur, _, err := st.Get(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.PendingDelivery == nil {
+		t.Fatal("initial delivery was not persisted before recovery")
+	}
+
+	if err := m.RecoverOnStartup(); err != nil {
+		t.Fatal(err)
+	}
+	cur = waitStatus(t, st, s.ID, session.StatusWatching)
+	if calls.Load() != 1 {
+		t.Fatalf("agent ran %d times, want 1", calls.Load())
+	}
+	if fake.createPRAttempts != 2 || cur.PendingDelivery != nil {
+		t.Fatalf("recovered delivery: attempts=%d pending=%+v", fake.createPRAttempts, cur.PendingDelivery)
 	}
 }
 
