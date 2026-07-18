@@ -149,7 +149,7 @@ With `new_repo: true`, codey creates the repository on GitHub (`private` default
 
 ```sh
 curl localhost:8080/api/sessions          # list all sessions
-curl localhost:8080/api/sessions/{id}     # one session (status, pr_url, total cost/time, interactions, ...)
+curl localhost:8080/api/sessions/{id}     # one session (status, pr_url, agent runs, total cost/time, ...)
 curl -X DELETE localhost:8080/api/sessions/{id}   # manually close a session
 ```
 
@@ -170,7 +170,7 @@ Review-trigger sessions use a shorter lifecycle: `working -> reviewed | error`. 
 
 ## Persistence & restart recovery
 
-Sessions are persisted through a `store.Store` interface; the concrete implementation is SQLite (`DATA_DIR/sessions.db`, WAL mode, each session stored as a JSON document keyed by id). Swapping in another backend (Postgres, etc.) means implementing the interface in `internal/store`. On startup:
+Sessions are persisted through a `store.Store` interface; the concrete implementation is SQLite (`DATA_DIR/sessions.db`, WAL mode, each session stored as a JSON document keyed by id). Every coding-agent invocation also appends an `agent_runs` row containing its session and agent IDs, run kind, complete prompt, final output or error, cost, and timestamps. This diagnostic log includes failed runs and is written before downstream processing such as review-output parsing. Session API responses expose these rows and derive total cost and time across all of them. Swapping in another backend (Postgres, etc.) means implementing the interface in `internal/store`. On startup:
 
 - Sessions interrupted mid-**initial implementation** are restarted from a fresh clone.
 - Sessions interrupted mid-**work unit** go back to `watching`; cursors only advance on success, so the poller re-discovers and re-handles the same activity. If a crash lost the cursor update after a push, the committer-identity guard recognizes codey's own commits and just advances the cursor instead of re-reviewing them. Retryable push failures, such as network/provider outages, are retried from the same generated workspace with exponential backoff. Recognized non-retryable push failures are surfaced on the PR and in chat, then the cursor advances so codey waits for new activity instead of retrying the same rejected push forever.

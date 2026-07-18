@@ -3,7 +3,6 @@ package manager
 import (
 	"context"
 	"fmt"
-	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -67,17 +66,15 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 	if !s2.LastCheckedAt.After(commentAt) {
 		t.Fatal("comment cursor should advance past the handled comment")
 	}
-	if len(s2.Interactions) != 2 {
-		t.Fatalf("interactions = %+v, want initial + feedback", s2.Interactions)
+	runs, err := st.ListAgentRuns(s.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if s2.Interactions[1].Kind != "feedback" || math.Abs(s2.Interactions[1].CostUSD-0.02) > 0.000001 {
-		t.Fatalf("feedback interaction = %+v", s2.Interactions[1])
+	if len(runs) != 2 {
+		t.Fatalf("agent runs = %+v, want initial + feedback", runs)
 	}
-	if math.Abs(s2.TotalCostUSD-0.03) > 0.000001 {
-		t.Fatalf("total cost = %.6f, want 0.03", s2.TotalCostUSD)
-	}
-	if s2.TotalTimeSeconds+0.000001 < s2.Interactions[0].DurationSeconds+s2.Interactions[1].DurationSeconds {
-		t.Fatalf("total time %.6f, interactions = %+v", s2.TotalTimeSeconds, s2.Interactions)
+	if runs[1].Kind != "feedback" || runs[1].CostUSD != 0.02 {
+		t.Fatalf("feedback agent run = %+v", runs[1])
 	}
 
 	// Same feedback again: now filtered by the cursor, no new work.

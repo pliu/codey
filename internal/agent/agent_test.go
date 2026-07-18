@@ -57,6 +57,17 @@ func TestClaudeRun(t *testing.T) {
 	}
 }
 
+func TestClaudeFailedRunReturnsReportedOutputAndCost(t *testing.T) {
+	stubBin(t, "claude", `printf '{"type":"result","subtype":"error","is_error":true,"session_id":"sess-fail","result":"partial output","total_cost_usd":0.4}'`)
+	res, err := (ClaudeCode{}).Run(context.Background(), t.TempDir(), "do it", "")
+	if err == nil {
+		t.Fatal("failed Claude result should surface as an error")
+	}
+	if res == nil || res.SessionID != "sess-fail" || res.Result != "partial output" || res.CostUSD != 0.4 {
+		t.Fatalf("partial result = %+v", res)
+	}
+}
+
 func TestCodexRunParsesJSONL(t *testing.T) {
 	// Emit a representative JSONL stream and echo args into an agent_message.
 	stubBin(t, "codex", `
@@ -106,11 +117,19 @@ printf '{"type":"turn.completed","usage":{"input_tokens":2000,"cached_input_toke
 }
 
 func TestCodexReportsError(t *testing.T) {
-	stubBin(t, "codex", `printf '{"type":"error","message":"boom"}\n'`)
-	if _, err := (Codex{}).Run(context.Background(), t.TempDir(), "x", ""); err == nil {
+	stubBin(t, "codex", `
+printf '{"type":"thread.started","thread_id":"th-fail"}\n'
+printf '{"type":"agent_message","text":"partial output"}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}\n'
+printf '{"type":"error","message":"boom"}\n'`)
+	res, err := (Codex{}).Run(context.Background(), t.TempDir(), "x", "")
+	if err == nil {
 		t.Fatal("codex error event should surface as an error")
 	} else if !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("error should include the message: %v", err)
+	}
+	if res == nil || res.SessionID != "th-fail" || res.Result != "partial output" || res.CostUSD == 0 {
+		t.Fatalf("partial result = %+v", res)
 	}
 }
 
@@ -235,10 +254,14 @@ func TestGrokRun(t *testing.T) {
 
 func TestGrokReportsErrorObject(t *testing.T) {
 	stubBin(t, "grok", `printf '{"type":"error","message":"boom"}'; exit 1`)
-	if _, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", ""); err == nil {
+	res, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", "")
+	if err == nil {
 		t.Fatal("grok error object should surface as an error")
 	} else if !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("error should include the message: %v", err)
+	}
+	if res == nil {
+		t.Fatal("parsed Grok failure should return its partial result")
 	}
 }
 

@@ -78,9 +78,7 @@ func (m *Manager) runReviewTask(id string) {
 
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
-	started := time.Now().UTC()
-	res, err := m.runAgent(cctx, s, s.Workspace, reviewPrompt(s, headSHA), "")
-	completed := time.Now().UTC()
+	res, err := m.runAgent(cctx, s, "review", s.Workspace, reviewPrompt(s, headSHA), "")
 	if err != nil {
 		if le := agent.AsLimit(err); le != nil {
 			m.handleInitialLimit(le, s)
@@ -98,7 +96,6 @@ func (m *Manager) runReviewTask(id string) {
 	review.Body = m.agentReviewBody(s, review.Body)
 	_, _ = m.updateUnlessTerminal(id, func(x *session.Session) {
 		x.AgentSessionID = res.SessionID
-		recordInteraction(x, "review", started, completed, res)
 	})
 
 	if exists, err := prov.ReviewWithMarkerExists(ctx, s.Owner, s.Repo, s.PRNumber, marker); err != nil {

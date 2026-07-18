@@ -106,30 +106,31 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID string) (*Resu
 	runErr := cmd.Run()
 
 	sessionID, message, costUSD, codexErr := parseCodexOutput(stdout.Bytes(), c.Model)
+	if resumeID != "" {
+		// Resuming keeps the original thread id; prefer it for stability.
+		sessionID = resumeID
+	}
+	result := &Result{SessionID: sessionID, Result: message, CostUSD: costUSD}
 	if runErr != nil {
 		detail := codexErr
 		if detail == "" {
 			detail = truncate(stderr.String(), 2000)
 		}
 		if le := limitErrorFor("codex", codexErr+"\n"+stderr.String()); le != nil {
-			return nil, le
+			return result, le
 		}
-		return nil, fmt.Errorf("codex failed: %w: %s", runErr, detail)
+		return result, fmt.Errorf("codex failed: %w: %s", runErr, detail)
 	}
 	if codexErr != "" {
 		if le := limitErrorFor("codex", codexErr); le != nil {
-			return nil, le
+			return result, le
 		}
-		return nil, fmt.Errorf("codex run reported an error: %s", truncate(codexErr, 2000))
+		return result, fmt.Errorf("codex run reported an error: %s", truncate(codexErr, 2000))
 	}
 	if sessionID == "" {
-		return nil, fmt.Errorf("codex output missing thread id: %s", truncate(stdout.String(), 2000))
+		return result, fmt.Errorf("codex output missing thread id: %s", truncate(stdout.String(), 2000))
 	}
-	if resumeID != "" {
-		// Resuming keeps the original thread id; prefer it for stability.
-		sessionID = resumeID
-	}
-	return &Result{SessionID: sessionID, Result: message, CostUSD: costUSD}, nil
+	return result, nil
 }
 
 // parseCodexOutput scans the JSONL stream for the thread id, the last agent

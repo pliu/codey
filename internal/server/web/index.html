@@ -136,9 +136,17 @@
   }
   .prompt { color: var(--muted); margin-top: 8px; font-size: 13px; white-space: pre-wrap; overflow: hidden; max-height: 3.1em; }
   .meta { margin-top: 10px; display: flex; gap: 14px; align-items: center; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
-  .interactions { margin-top: 12px; border-top: 1px solid var(--border-soft); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
-  .interaction { display: grid; grid-template-columns: minmax(86px, 1fr) auto auto auto; gap: 10px; align-items: center; color: var(--muted); font-size: 12px; }
-  .interaction .kind { color: var(--text); font-weight: 600; }
+  .runs { margin-top: 12px; border-top: 1px solid var(--border-soft); padding-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+  .run { border: 1px solid var(--border-soft); border-radius: 8px; padding: 9px 10px; }
+  .run.failed { border-color: rgba(255,107,107,0.3); }
+  .run-head { display: grid; grid-template-columns: minmax(86px, 1fr) auto auto auto auto; gap: 10px; align-items: center; color: var(--muted); font-size: 12px; }
+  .run-head .kind { color: var(--text); font-weight: 600; }
+  .run-status { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--ok); }
+  .run-status.failed { color: var(--err); }
+  .run-details { margin-top: 7px; color: var(--muted); font-size: 12px; }
+  .run-details summary { cursor: pointer; user-select: none; }
+  .run-details .label { margin-top: 8px; color: var(--text); font-weight: 600; }
+  .run-payload { margin: 4px 0 0; padding: 8px; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); background: rgba(0,0,0,.18); border-radius: 6px; font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
   .empty { color: var(--muted); padding: 22px; text-align: center; font-size: 13px; }
@@ -147,8 +155,8 @@
   ::-webkit-scrollbar-thumb { background: #2a3140; border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
   ::-webkit-scrollbar-thumb:hover { background: #36405288; background-clip: padding-box; }
   @media (max-width: 560px) {
-    .interaction { grid-template-columns: 1fr auto; }
-    .interaction .when { grid-column: 1 / -1; }
+    .run-head { grid-template-columns: 1fr auto; }
+    .run-head .when { grid-column: 1 / -1; }
   }
 </style>
 </head>
@@ -215,6 +223,8 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const expandedSessions = new Set();
+const expandedAgentRuns = new Set();
+const renderedSessionKeys = new Map();
 // Known lifecycle statuses (see internal/session). Always offered in the
 // status filter so the dropdown is stable even when a value has no matches.
 const KNOWN_STATUSES = ["working", "watching", "merged", "closed", "reviewed", "error"];
@@ -241,7 +251,7 @@ function formatDuration(seconds) {
   return min ? `${h}h ${min}m` : `${h}h`;
 }
 
-function interactionLabel(kind) {
+function runLabel(kind) {
   if (kind === "initial") return "Initial";
   if (kind === "issue") return "Issue";
   if (kind === "feedback") return "Feedback";
@@ -287,17 +297,64 @@ function filteredSessions(list) {
 function renderSessions() {
   const el = $("sessions");
   if (!allSessions.length) {
-    el.innerHTML = '<div class="empty">No sessions yet. Create one above.</div>';
+    renderEmptySessions(el, "No sessions yet. Create one above.");
     return;
   }
   const list = filteredSessions(allSessions)
     .slice()
     .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
   if (!list.length) {
-    el.innerHTML = '<div class="empty">No sessions match the current filters.</div>';
+    renderEmptySessions(el, "No sessions match the current filters.");
     return;
   }
-  el.innerHTML = list.map(renderSession).join("");
+
+  el.querySelectorAll(".empty").forEach((node) => node.remove());
+  const desiredIDs = new Set(list.map((s) => s.id));
+  const existing = new Map(
+    [...el.querySelectorAll("[data-session-id]")].map((node) => [node.getAttribute("data-session-id"), node])
+  );
+  for (const [id, node] of existing) {
+    if (!desiredIDs.has(id)) {
+      node.remove();
+      existing.delete(id);
+      renderedSessionKeys.delete(id);
+    }
+  }
+
+  const nodes = list.map((s) => {
+    const renderKey = JSON.stringify(s) + `|expanded:${expandedSessions.has(s.id)}`;
+    let node = existing.get(s.id);
+    if (!node || renderedSessionKeys.get(s.id) !== renderKey) {
+      const template = document.createElement("template");
+      template.innerHTML = renderSession(s).trim();
+      const replacement = template.content.firstElementChild;
+      if (node) node.replaceWith(replacement);
+      node = replacement;
+      renderedSessionKeys.set(s.id, renderKey);
+    }
+    return node;
+  });
+
+  // Move nodes only when filtering or creation changes their order. Unchanged
+  // cards otherwise remain attached with their focus, selection, and details
+  // state intact.
+  nodes.forEach((node, index) => {
+    if (el.children[index] !== node) el.insertBefore(node, el.children[index] || null);
+  });
+  updateRelativeTimes(el);
+}
+
+function renderEmptySessions(el, message) {
+  if (el.children.length !== 1 || !el.firstElementChild.classList.contains("empty") || el.firstElementChild.textContent !== message) {
+    el.innerHTML = `<div class="empty">${esc(message)}</div>`;
+  }
+  renderedSessionKeys.clear();
+}
+
+function updateRelativeTimes(root) {
+  root.querySelectorAll("[data-relative-time]").forEach((node) => {
+    node.textContent = timeAgo(node.getAttribute("data-relative-time"));
+  });
 }
 
 async function loadSessions() {
@@ -312,20 +369,20 @@ async function loadSessions() {
 function renderSession(s) {
   const issue = s.issue_url ? `<a href="${esc(s.issue_url)}" target="_blank" rel="noopener">issue #${s.issue_number}</a>` : "";
   const pr = s.pr_url ? `<a href="${esc(s.pr_url)}" target="_blank" rel="noopener">PR #${s.pr_number}</a>` : "";
-  const interactions = s.interactions || [];
+  const runs = s.agent_runs || [];
   const expanded = expandedSessions.has(s.id);
-  const toggle = interactions.length
-    ? `<button class="ghost" data-toggle="${esc(s.id)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "Hide runs" : `Runs (${interactions.length})`}</button>`
+  const toggle = runs.length
+    ? `<button class="ghost" data-toggle="${esc(s.id)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "Hide runs" : `Runs (${runs.length})`}</button>`
     : "";
   const del = (s.status === "watching" || s.status === "working")
     ? `<a href="#" data-del="${esc(s.id)}">close</a>` : "";
   const rerun = s.status === "error" ? `<a href="#" data-rerun="${esc(s.id)}">rerun</a>` : "";
   const errLine = s.error ? `<div class="prompt" style="color:var(--err)">${esc(s.error)}</div>` : "";
   const agent = s.agent ? `<span class="agent" title="coding agent">${esc(s.agent)}</span>` : "";
-  const details = expanded && interactions.length
-    ? `<div class="interactions">${interactions.map(renderInteraction).join("")}</div>`
+  const details = expanded && runs.length
+    ? `<div class="runs">${runs.map(renderAgentRun).join("")}</div>`
     : "";
-  return `<div class="card">
+  return `<div class="card" data-session-id="${esc(s.id)}">
     <div class="top">
       <span class="repo">${esc(s.owner)}/${esc(s.repo)}</span>
       <span class="status ${esc(s.status)}">${esc(s.status)}</span>
@@ -333,20 +390,46 @@ function renderSession(s) {
     </div>
     <div class="prompt">${esc(s.prompt)}</div>
     ${errLine}
-    <div class="meta">${issue}${pr}<span>${formatCost(s.total_cost_usd)}</span><span>${formatDuration(s.total_time_seconds)}</span>${toggle}${del}${rerun}<span>${timeAgo(s.created_at)}</span></div>
+    <div class="meta">${issue}${pr}<span>${formatCost(s.total_cost_usd)}</span><span>${formatDuration(s.total_time_seconds)}</span>${toggle}${del}${rerun}<span data-relative-time="${esc(s.created_at)}">${timeAgo(s.created_at)}</span></div>
     ${details}
   </div>`;
 }
 
-function renderInteraction(run, index) {
-  const label = `${index + 1}. ${interactionLabel(run.kind)}`;
-  return `<div class="interaction">
-    <span class="kind">${esc(label)}</span>
-    <span>${formatCost(run.cost_usd)}</span>
-    <span>${formatDuration(run.duration_seconds)}</span>
-    <span class="when">${timeAgo(run.completed_at || run.started_at)}</span>
+function renderAgentRun(run, index) {
+  const failed = Boolean(run.error);
+  const label = `${index + 1}. ${runLabel(run.kind)}`;
+  const runKey = `${run.session_id}:${run.id}`;
+  const open = expandedAgentRuns.has(runKey) ? " open" : "";
+  const output = run.output
+    ? `<div class="label">Output</div><pre class="run-payload">${esc(run.output)}</pre>` : "";
+  const error = run.error
+    ? `<div class="label" style="color:var(--err)">Error</div><pre class="run-payload">${esc(run.error)}</pre>` : "";
+  return `<div class="run ${failed ? "failed" : ""}">
+    <div class="run-head">
+      <span class="kind">${esc(label)}</span>
+      <span class="run-status ${failed ? "failed" : ""}">${failed ? "failed" : "completed"}</span>
+      <span>${formatCost(run.cost_usd)}</span>
+      <span>${formatDuration(run.duration_seconds)}</span>
+      <span class="when" data-relative-time="${esc(run.completed_at || run.started_at)}">${timeAgo(run.completed_at || run.started_at)}</span>
+    </div>
+    <details class="run-details" data-run-key="${esc(runKey)}"${open}>
+      <summary>Prompt and result</summary>
+      <div class="label">Prompt</div><pre class="run-payload">${esc(run.prompt)}</pre>
+      ${output}${error}
+    </details>
   </div>`;
 }
+
+// The session list is rebuilt after each polling refresh. Remember the native
+// <details> state by run ID so an open prompt/result remains open after that
+// replacement. Capture is required because the toggle event does not bubble in
+// every supported browser.
+$("sessions").addEventListener("toggle", (e) => {
+  if (!e.target.matches("details[data-run-key]")) return;
+  const runKey = e.target.getAttribute("data-run-key");
+  if (e.target.open) expandedAgentRuns.add(runKey);
+  else expandedAgentRuns.delete(runKey);
+}, true);
 
 $("sessions").addEventListener("click", async (e) => {
   const toggleID = e.target.getAttribute("data-toggle");

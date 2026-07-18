@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"github.com/pliu/codey/internal/manager"
+	"github.com/pliu/codey/internal/session"
 	"github.com/pliu/codey/internal/store"
 )
 
@@ -24,6 +25,16 @@ type createSessionRequest struct {
 	Private    *bool  `json:"private,omitempty"`     // new repos default to private
 	WebhookURL string `json:"webhook_url,omitempty"` // per-session notifications
 	Agent      string `json:"agent,omitempty"`       // coding agent; empty = default
+}
+
+// sessionResponse joins the session lifecycle record with its run log. Cost
+// and time are derived from every run, successful or failed, rather than kept
+// as a second set of mutable aggregates on the session document.
+type sessionResponse struct {
+	session.Session
+	AgentRuns        []session.AgentRun `json:"agent_runs"`
+	TotalCostUSD     float64            `json:"total_cost_usd"`
+	TotalTimeSeconds float64            `json:"total_time_seconds"`
 }
 
 // New builds the HTTP handler.
@@ -53,7 +64,12 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusAccepted, s)
+		resp, err := makeSessionResponse(st, s)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, resp)
 	})
 
 	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) {
@@ -62,7 +78,16 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, list)
+		responses := make([]sessionResponse, 0, len(list))
+		for _, s := range list {
+			resp, err := makeSessionResponse(st, s)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			responses = append(responses, resp)
+		}
+		writeJSON(w, http.StatusOK, responses)
 	})
 
 	mux.HandleFunc("GET /api/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -75,7 +100,12 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			writeError(w, http.StatusNotFound, "session not found")
 			return
 		}
-		writeJSON(w, http.StatusOK, s)
+		resp, err := makeSessionResponse(st, s)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
 	})
 
 	mux.HandleFunc("DELETE /api/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -94,7 +124,12 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			return
 		}
 		s, _, _ := st.Get(id)
-		writeJSON(w, http.StatusAccepted, s)
+		resp, err := makeSessionResponse(st, s)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, resp)
 	})
 
 	mux.HandleFunc("GET /api/agents", func(w http.ResponseWriter, r *http.Request) {
@@ -116,6 +151,19 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 	mux.Handle("GET /", http.FileServer(http.FS(sub)))
 
 	return mux
+}
+
+func makeSessionResponse(st store.Store, s session.Session) (sessionResponse, error) {
+	runs, err := st.ListAgentRuns(s.ID)
+	if err != nil {
+		return sessionResponse{}, err
+	}
+	resp := sessionResponse{Session: s, AgentRuns: runs}
+	for _, run := range runs {
+		resp.TotalCostUSD += run.CostUSD
+		resp.TotalTimeSeconds += run.DurationSeconds
+	}
+	return resp, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

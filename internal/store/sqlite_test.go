@@ -89,6 +89,57 @@ func TestSQLiteUpdate(t *testing.T) {
 	}
 }
 
+func TestSQLiteAgentRuns(t *testing.T) {
+	st := newTestStore(t, filepath.Join(t.TempDir(), "s.db"))
+	started := time.Date(2026, 7, 18, 13, 30, 0, 123, time.UTC)
+	runs := []session.AgentRun{
+		{
+			SessionID: "session-1", Kind: "initial", Agent: "codex",
+			Prompt: "build it", Output: "done", AgentSessionID: "agent-1",
+			CostUSD: 0.125, StartedAt: started, CompletedAt: started.Add(2 * time.Second),
+		},
+		{
+			SessionID: "session-1", Kind: "feedback", Agent: "codex",
+			Prompt: "fix it", Error: "agent failed: exit status 1",
+			ResumeAgentSessionID: "agent-1", StartedAt: started.Add(time.Minute),
+			CompletedAt: started.Add(time.Minute + time.Second),
+		},
+		{
+			SessionID: "session-2", Kind: "review", Agent: "claude",
+			Prompt: "review it", Output: "{}", StartedAt: started,
+			CompletedAt: started.Add(time.Second),
+		},
+	}
+	for _, run := range runs {
+		if err := st.RecordAgentRun(run); err != nil {
+			t.Fatalf("RecordAgentRun: %v", err)
+		}
+	}
+
+	got, err := st.ListAgentRuns("session-1")
+	if err != nil {
+		t.Fatalf("ListAgentRuns: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("agent runs = %+v, want two", got)
+	}
+	if got[0].ID == 0 || got[1].ID <= got[0].ID {
+		t.Fatalf("agent run IDs not ordered: %+v", got)
+	}
+	if got[0].Prompt != "build it" || got[0].Output != "done" || got[0].AgentSessionID != "agent-1" || got[0].CostUSD != 0.125 {
+		t.Fatalf("successful agent run = %+v", got[0])
+	}
+	if got[1].Prompt != "fix it" || got[1].Error == "" || got[1].ResumeAgentSessionID != "agent-1" {
+		t.Fatalf("failed agent run = %+v", got[1])
+	}
+	if !got[0].StartedAt.Equal(started) || !got[0].CompletedAt.Equal(started.Add(2*time.Second)) {
+		t.Fatalf("agent run timestamps = %+v", got[0])
+	}
+	if got[0].DurationSeconds != 2 || got[1].DurationSeconds != 1 {
+		t.Fatalf("agent run durations = %v, %v", got[0].DurationSeconds, got[1].DurationSeconds)
+	}
+}
+
 func TestSQLitePersistsAcrossReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.db")
 	st := newTestStore(t, path)

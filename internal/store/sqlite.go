@@ -23,6 +23,36 @@ type SQLite struct {
 
 var _ Store = (*SQLite)(nil)
 
+// currentSchemaStatements is the complete table layout used by the current
+// application. One-time legacy data conversions do not belong here.
+var currentSchemaStatements = []string{
+	`CREATE TABLE IF NOT EXISTS sessions (
+		id         TEXT PRIMARY KEY,
+		data       TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS meta (
+		key   TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS agent_runs (
+		id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id              TEXT NOT NULL,
+		kind                    TEXT NOT NULL,
+		agent                   TEXT NOT NULL,
+		prompt                  TEXT NOT NULL,
+		output                  TEXT NOT NULL,
+		error                   TEXT NOT NULL,
+		agent_session_id        TEXT NOT NULL,
+		resume_agent_session_id TEXT NOT NULL,
+		cost_usd                REAL NOT NULL,
+		started_at              TEXT NOT NULL,
+		completed_at            TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS agent_runs_session_id
+	ON agent_runs(session_id, id)`,
+}
+
 func NewSQLite(path string) (*SQLite, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
@@ -34,18 +64,11 @@ func NewSQLite(path string) (*SQLite, error) {
 	// SQLite allows one writer; a single connection serializes all access and
 	// makes read-modify-write transactions safe across goroutines.
 	db.SetMaxOpenConns(1)
-	for _, stmt := range []string{
-		`PRAGMA journal_mode = WAL`,
-		`CREATE TABLE IF NOT EXISTS sessions (
-			id         TEXT PRIMARY KEY,
-			data       TEXT NOT NULL,
-			created_at TEXT NOT NULL
-		)`,
-		`CREATE TABLE IF NOT EXISTS meta (
-			key   TEXT PRIMARY KEY,
-			value TEXT NOT NULL
-		)`,
-	} {
+	if _, err := db.Exec(`PRAGMA journal_mode = WAL`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("enable sqlite WAL: %w", err)
+	}
+	for _, stmt := range currentSchemaStatements {
 		if _, err := db.Exec(stmt); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("init sqlite schema: %w", err)
@@ -65,7 +88,7 @@ func NewSQLite(path string) (*SQLite, error) {
 // backfill needs to run.
 const (
 	schemaVersionKey = "schema_version"
-	schemaVersion    = "1"
+	schemaVersion    = "2"
 )
 
 func (st *SQLite) migrate() error {
@@ -93,7 +116,9 @@ func (st *SQLite) migrate() error {
 	if err != nil {
 		return err
 	}
-	if ver != schemaVersion {
+	// Version 1 introduced the extracted session columns. A database without a
+	// recorded version still needs that original backfill before later migrations.
+	if ver != "1" && ver != schemaVersion {
 		if err := st.backfillSessionColumns(); err != nil {
 			return err
 		}
@@ -115,8 +140,8 @@ func (st *SQLite) migrate() error {
 	if _, err := st.db.Exec(`DELETE FROM meta WHERE key = 'pr_review_trigger_cursor'`); err != nil {
 		return fmt.Errorf("remove stale review trigger cursor: %w", err)
 	}
-	// Record the version only after the whole pass (backfill + indexes)
-	// succeeded, so an interrupted migration is retried on the next open.
+	// Record the version only after the schema and any required extracted-column
+	// backfill succeeded.
 	if ver != schemaVersion {
 		if err := st.PutMeta(schemaVersionKey, schemaVersion); err != nil {
 			return err
@@ -295,6 +320,66 @@ func (st *SQLite) Update(id string, fn func(*session.Session)) error {
 		return fmt.Errorf("update session %s: %w", id, err)
 	}
 	return tx.Commit()
+}
+
+func (st *SQLite) RecordAgentRun(run session.AgentRun) error {
+	_, err := st.db.Exec(`
+		INSERT INTO agent_runs (
+			session_id, kind, agent, prompt, output, error,
+			agent_session_id, resume_agent_session_id, cost_usd,
+			started_at, completed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		run.SessionID, run.Kind, run.Agent, run.Prompt, run.Output, run.Error,
+		run.AgentSessionID, run.ResumeAgentSessionID, run.CostUSD,
+		run.StartedAt.UTC().Format(time.RFC3339Nano),
+		run.CompletedAt.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return fmt.Errorf("record agent run for session %s: %w", run.SessionID, err)
+	}
+	return nil
+}
+
+func (st *SQLite) ListAgentRuns(sessionID string) ([]session.AgentRun, error) {
+	rows, err := st.db.Query(`
+		SELECT id, session_id, kind, agent, prompt, output, error,
+		       agent_session_id, resume_agent_session_id, cost_usd,
+		       started_at, completed_at
+		FROM agent_runs
+		WHERE session_id = ?
+		ORDER BY id`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("list agent runs for session %s: %w", sessionID, err)
+	}
+	defer rows.Close()
+
+	var out []session.AgentRun
+	for rows.Next() {
+		var run session.AgentRun
+		var startedAt, completedAt string
+		if err := rows.Scan(
+			&run.ID, &run.SessionID, &run.Kind, &run.Agent,
+			&run.Prompt, &run.Output, &run.Error,
+			&run.AgentSessionID, &run.ResumeAgentSessionID, &run.CostUSD,
+			&startedAt, &completedAt,
+		); err != nil {
+			return nil, err
+		}
+		if run.StartedAt, err = time.Parse(time.RFC3339Nano, startedAt); err != nil {
+			return nil, fmt.Errorf("parse agent run %d started_at: %w", run.ID, err)
+		}
+		if run.CompletedAt, err = time.Parse(time.RFC3339Nano, completedAt); err != nil {
+			return nil, fmt.Errorf("parse agent run %d completed_at: %w", run.ID, err)
+		}
+		if run.CompletedAt.Before(run.StartedAt) {
+			run.CompletedAt = run.StartedAt
+		}
+		run.DurationSeconds = run.CompletedAt.Sub(run.StartedAt).Seconds()
+		out = append(out, run)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list agent runs for session %s: %w", sessionID, err)
+	}
+	return out, nil
 }
 
 func (st *SQLite) GetMeta(key string) (string, bool, error) {

@@ -17,6 +17,10 @@ type Store interface {
 	// Update applies fn to the stored session atomically (read-modify-write
 	// under a transaction or lock), stamps UpdatedAt, and persists it.
 	Update(id string, fn func(*session.Session)) error
+	// RecordAgentRun appends a diagnostic record for an agent invocation.
+	RecordAgentRun(run session.AgentRun) error
+	// ListAgentRuns returns a session's agent invocations in execution order.
+	ListAgentRuns(sessionID string) ([]session.AgentRun, error)
 	// GetMeta returns a small persistent metadata value, used for global
 	// poller cursors that don't belong to one session.
 	GetMeta(key string) (value string, ok bool, err error)

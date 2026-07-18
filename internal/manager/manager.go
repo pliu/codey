@@ -210,36 +210,44 @@ func (m *Manager) handleInitialLimit(le *agent.LimitError, s session.Session) {
 		s.ID, current, next)
 }
 
-// runAgent runs one turn of the session's coding agent (or the test override).
-func (m *Manager) runAgent(ctx context.Context, s session.Session, workdir, prompt, resumeID string) (*agent.Result, error) {
+// runAgent runs one turn of the session's coding agent (or the test override)
+// and durably records its input and outcome for debugging. A logging failure is
+// reported separately and never masks the agent's result or error.
+func (m *Manager) runAgent(ctx context.Context, s session.Session, kind, workdir, prompt, resumeID string) (*agent.Result, error) {
+	started := time.Now().UTC()
+	var res *agent.Result
+	var runErr error
 	if m.runAgentOverride != nil {
-		return m.runAgentOverride(ctx, workdir, prompt, resumeID)
+		res, runErr = m.runAgentOverride(ctx, workdir, prompt, resumeID)
+	} else {
+		var ag agent.Agent
+		ag, runErr = m.agents.Get(s.Agent)
+		if runErr == nil {
+			res, runErr = ag.Run(ctx, workdir, prompt, resumeID)
+		}
 	}
-	ag, err := m.agents.Get(s.Agent)
-	if err != nil {
-		return nil, err
+	completed := time.Now().UTC()
+	run := session.AgentRun{
+		SessionID:            s.ID,
+		Kind:                 kind,
+		Agent:                m.agentName(s),
+		Prompt:               prompt,
+		ResumeAgentSessionID: resumeID,
+		StartedAt:            started,
+		CompletedAt:          completed,
 	}
-	return ag.Run(ctx, workdir, prompt, resumeID)
-}
-
-func recordInteraction(s *session.Session, kind string, started, completed time.Time, res *agent.Result) {
-	if completed.Before(started) {
-		completed = started
-	}
-	duration := completed.Sub(started).Seconds()
-	cost := 0.0
 	if res != nil {
-		cost = res.CostUSD
+		run.Output = res.Result
+		run.AgentSessionID = res.SessionID
+		run.CostUSD = res.CostUSD
 	}
-	s.TotalCostUSD += cost
-	s.TotalTimeSeconds += duration
-	s.Interactions = append(s.Interactions, session.Interaction{
-		Kind:            kind,
-		CostUSD:         cost,
-		DurationSeconds: duration,
-		StartedAt:       started,
-		CompletedAt:     completed,
-	})
+	if runErr != nil {
+		run.Error = runErr.Error()
+	}
+	if err := m.store.RecordAgentRun(run); err != nil {
+		log.Printf("session %s: record %s agent run: %v", s.ID, kind, err)
+	}
+	return res, runErr
 }
 
 func isTerminal(st session.Status) bool {
@@ -549,9 +557,7 @@ func (m *Manager) runInitialTask(id string) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
-	started := time.Now().UTC()
-	res, err := m.runAgent(cctx, s, s.Workspace, prompt, "")
-	completed := time.Now().UTC()
+	res, err := m.runAgent(cctx, s, "initial", s.Workspace, prompt, "")
 	if err != nil {
 		if le := agent.AsLimit(err); le != nil {
 			// Leave the session pending (working, no PR); the poll loop retries
@@ -565,7 +571,6 @@ func (m *Manager) runInitialTask(id string) {
 	}
 	_, _ = m.updateUnlessTerminal(id, func(x *session.Session) {
 		x.AgentSessionID = res.SessionID
-		recordInteraction(x, "initial", started, completed, res)
 	})
 
 	title := titleFromPrompt(s.Prompt)

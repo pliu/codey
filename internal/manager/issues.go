@@ -80,15 +80,12 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
-	started := time.Now().UTC()
-	res, err := m.runAgent(cctx, s, s.Workspace, prompt, s.AgentSessionID)
-	completed := time.Now().UTC()
+	res, err := m.runAgent(cctx, s, "issue", s.Workspace, prompt, s.AgentSessionID)
 	if err != nil {
 		return err
 	}
 	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 		x.AgentSessionID = res.SessionID
-		recordInteraction(x, "issue", started, completed, res)
 	})
 
 	ahead, err := commitIfDirty(s.Workspace, titleFromPrompt(s.Prompt), "origin/"+s.BaseBranch)

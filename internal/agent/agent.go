@@ -28,7 +28,9 @@ type Agent interface {
 	Name() string
 	// Run executes one turn in workdir. If resumeID is non-empty the prior
 	// conversation is resumed; the returned SessionID is used to resume next
-	// time. The agent runs unattended (no interactive approvals).
+	// time. A failed run may return both a partial Result and an error so callers
+	// can retain any output and reported cost. The agent runs unattended (no
+	// interactive approvals).
 	Run(ctx context.Context, workdir, prompt, resumeID string) (*Result, error)
 }
 

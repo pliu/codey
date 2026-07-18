@@ -50,6 +50,10 @@ func (g Grok) Run(ctx context.Context, workdir, prompt, resumeID string) (*Resul
 
 	var res grokResult
 	parseErr := json.Unmarshal(stdout.Bytes(), &res)
+	var result *Result
+	if parseErr == nil {
+		result = &Result{SessionID: res.SessionID, Result: res.Text}
+	}
 
 	if runErr != nil {
 		detail := stderr.String()
@@ -57,21 +61,21 @@ func (g Grok) Run(ctx context.Context, workdir, prompt, resumeID string) (*Resul
 			detail = res.Message
 		}
 		if le := limitErrorFor("grok", detail+"\n"+stdout.String()); le != nil {
-			return nil, le
+			return result, le
 		}
-		return nil, fmt.Errorf("grok failed: %w: %s", runErr, truncate(detail, 2000))
+		return result, fmt.Errorf("grok failed: %w: %s", runErr, truncate(detail, 2000))
 	}
 	if parseErr != nil {
 		return nil, fmt.Errorf("parse grok output: %w: %s", parseErr, truncate(stdout.String(), 2000))
 	}
 	if res.Type == "error" {
 		if le := limitErrorFor("grok", res.Message); le != nil {
-			return nil, le
+			return result, le
 		}
-		return nil, fmt.Errorf("grok run ended with error: %s", truncate(res.Message, 2000))
+		return result, fmt.Errorf("grok run ended with error: %s", truncate(res.Message, 2000))
 	}
 	if res.SessionID == "" {
-		return nil, fmt.Errorf("grok output missing sessionId")
+		return result, fmt.Errorf("grok output missing sessionId")
 	}
-	return &Result{SessionID: res.SessionID, Result: res.Text}, nil
+	return result, nil
 }

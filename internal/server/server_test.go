@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -87,6 +88,56 @@ func TestGetAndListSessions(t *testing.T) {
 	}
 }
 
+func TestSessionResponsesUseAgentRunsAndDerivedTotals(t *testing.T) {
+	h, st := newTestServer(t)
+	started := time.Date(2026, 7, 18, 13, 30, 0, 0, time.UTC)
+	if err := st.Put(session.Session{
+		ID: "runs", Owner: "owner", Repo: "repo", Prompt: "p",
+		Status: session.StatusError, CreatedAt: started,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range []session.AgentRun{
+		{
+			SessionID: "runs", Kind: "initial", Agent: "codex",
+			Prompt: "first prompt", Output: "first output", CostUSD: 0.1,
+			StartedAt: started, CompletedAt: started.Add(2 * time.Second),
+		},
+		{
+			SessionID: "runs", Kind: "review", Agent: "codex",
+			Prompt: "failed prompt", Error: "invalid output", CostUSD: 0.2,
+			StartedAt: started.Add(time.Minute), CompletedAt: started.Add(time.Minute + 3*time.Second),
+		},
+	} {
+		if err := st.RecordAgentRun(run); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	w := do(t, h, "GET", "/api/sessions/runs", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("get = %d: %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), `"interactions"`) {
+		t.Fatalf("response still contains interactions: %s", w.Body.String())
+	}
+	var got sessionResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.AgentRuns) != 2 || got.AgentRuns[0].Output != "first output" || got.AgentRuns[1].Error != "invalid output" {
+		t.Fatalf("agent runs = %+v", got.AgentRuns)
+	}
+	if math.Abs(got.TotalCostUSD-0.3) > 0.000001 || got.TotalTimeSeconds != 5 {
+		t.Fatalf("derived totals = cost %.6f, time %.6f", got.TotalCostUSD, got.TotalTimeSeconds)
+	}
+
+	w = do(t, h, "GET", "/api/sessions", "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"agent_runs"`) || !strings.Contains(w.Body.String(), `"failed prompt"`) {
+		t.Fatalf("list response = %d: %s", w.Code, w.Body.String())
+	}
+}
+
 func TestDeleteSession(t *testing.T) {
 	h, st := newTestServer(t)
 	if err := st.Put(session.Session{ID: "del", Status: session.StatusWatching, CreatedAt: time.Now().UTC()}); err != nil {
@@ -158,5 +209,13 @@ func TestServesWebUI(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "<title>codey</title>") {
 		t.Fatal("root should serve the embedded index.html")
+	}
+	for _, want := range []string{
+		"expandedAgentRuns", "data-run-key", `addEventListener("toggle"`,
+		"renderedSessionKeys", "data-session-id", "updateRelativeTimes",
+	} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("web UI missing run expansion persistence %q", want)
+		}
 	}
 }

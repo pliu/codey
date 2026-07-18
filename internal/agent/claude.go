@@ -46,27 +46,37 @@ func (c ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID string) (
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
-		if le := limitErrorFor("claude", stderr.String()+"\n"+stdout.String()); le != nil {
-			return nil, le
-		}
-		return nil, fmt.Errorf("claude failed: %w: %s", err, truncate(stderr.String(), 2000))
-	}
+	runErr := cmd.Run()
 
-	var res claudeResult
-	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
-		return nil, fmt.Errorf("parse claude output: %w: %s", err, truncate(stdout.String(), 2000))
-	}
-	if res.IsError || (res.Subtype != "" && res.Subtype != "success") {
-		if le := limitErrorFor("claude", res.Result+" "+res.Subtype); le != nil {
-			return nil, le
+	var cliResult claudeResult
+	parseErr := json.Unmarshal(stdout.Bytes(), &cliResult)
+	var result *Result
+	if parseErr == nil {
+		result = &Result{
+			SessionID: cliResult.SessionID,
+			Result:    cliResult.Result,
+			CostUSD:   cliResult.TotalCostUSD,
 		}
-		return nil, fmt.Errorf("claude run ended with %q: %s", res.Subtype, truncate(res.Result, 2000))
 	}
-	if res.SessionID == "" {
-		return nil, fmt.Errorf("claude output missing session_id")
+	if runErr != nil {
+		if le := limitErrorFor("claude", stderr.String()+"\n"+stdout.String()); le != nil {
+			return result, le
+		}
+		return result, fmt.Errorf("claude failed: %w: %s", runErr, truncate(stderr.String(), 2000))
 	}
-	return &Result{SessionID: res.SessionID, Result: res.Result, CostUSD: res.TotalCostUSD}, nil
+	if parseErr != nil {
+		return nil, fmt.Errorf("parse claude output: %w: %s", parseErr, truncate(stdout.String(), 2000))
+	}
+	if cliResult.IsError || (cliResult.Subtype != "" && cliResult.Subtype != "success") {
+		if le := limitErrorFor("claude", cliResult.Result+" "+cliResult.Subtype); le != nil {
+			return result, le
+		}
+		return result, fmt.Errorf("claude run ended with %q: %s", cliResult.Subtype, truncate(cliResult.Result, 2000))
+	}
+	if cliResult.SessionID == "" {
+		return result, fmt.Errorf("claude output missing session_id")
+	}
+	return result, nil
 }
 
 func truncate(s string, n int) string {

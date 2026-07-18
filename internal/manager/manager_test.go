@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -402,20 +401,15 @@ func TestInitialTaskOpensPR(t *testing.T) {
 	if s.AgentSessionID != "cs-1" {
 		t.Fatalf("agent session id = %q", s.AgentSessionID)
 	}
-	if math.Abs(s.TotalCostUSD-0.01) > 0.000001 {
-		t.Fatalf("total cost = %.6f, want 0.01", s.TotalCostUSD)
+	runs, err := st.ListAgentRuns(s.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(s.Interactions) != 1 {
-		t.Fatalf("interactions = %+v, want one initial run", s.Interactions)
+	if len(runs) != 1 || runs[0].Kind != "initial" || runs[0].CostUSD != 0.01 {
+		t.Fatalf("initial agent runs = %+v", runs)
 	}
-	if s.Interactions[0].Kind != "initial" || math.Abs(s.Interactions[0].CostUSD-0.01) > 0.000001 {
-		t.Fatalf("initial interaction = %+v", s.Interactions[0])
-	}
-	if s.Interactions[0].StartedAt.IsZero() || s.Interactions[0].CompletedAt.IsZero() || s.Interactions[0].CompletedAt.Before(s.Interactions[0].StartedAt) {
-		t.Fatalf("initial interaction timestamps = %+v", s.Interactions[0])
-	}
-	if math.Abs(s.TotalTimeSeconds-s.Interactions[0].DurationSeconds) > 0.000001 {
-		t.Fatalf("total time %.6f != interaction duration %.6f", s.TotalTimeSeconds, s.Interactions[0].DurationSeconds)
+	if runs[0].StartedAt.IsZero() || runs[0].CompletedAt.Before(runs[0].StartedAt) || runs[0].DurationSeconds < 0 {
+		t.Fatalf("initial agent run timestamps = %+v", runs[0])
 	}
 	if s.BaseBranch != "main" {
 		t.Fatalf("base branch = %q", s.BaseBranch)
@@ -940,6 +934,54 @@ func TestDispatchesToSelectedAgent(t *testing.T) {
 	}
 	if s.AgentSessionID != "codex-1" {
 		t.Fatalf("agent session id = %q, want codex-1", s.AgentSessionID)
+	}
+}
+
+func TestRunAgentRecordsInputsAndOutcomes(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s := session.Session{
+		ID: "run-log", Agent: "codex", Status: session.StatusWorking,
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := st.Put(s); err != nil {
+		t.Fatal(err)
+	}
+
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		if prompt == "successful prompt" {
+			return &agent.Result{SessionID: "agent-2", Result: "successful output", CostUSD: 0.25}, nil
+		}
+		return &agent.Result{SessionID: "agent-2", Result: "partial failed output", CostUSD: 0.5}, fmt.Errorf("agent failed: exit status 1")
+	}
+	if _, err := m.runAgent(context.Background(), s, "review", t.TempDir(), "successful prompt", "agent-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.runAgent(context.Background(), s, "review", t.TempDir(), "failed prompt", "agent-2"); err == nil {
+		t.Fatal("failed run unexpectedly succeeded")
+	}
+
+	runs, err := st.ListAgentRuns(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 2 {
+		t.Fatalf("agent runs = %+v, want success and failure", runs)
+	}
+	if runs[0].Kind != "review" || runs[0].Agent != "codex" ||
+		runs[0].Prompt != "successful prompt" || runs[0].Output != "successful output" ||
+		runs[0].AgentSessionID != "agent-2" || runs[0].ResumeAgentSessionID != "agent-1" ||
+		runs[0].CostUSD != 0.25 || runs[0].Error != "" {
+		t.Fatalf("successful run log = %+v", runs[0])
+	}
+	if runs[1].Prompt != "failed prompt" || runs[1].Output != "partial failed output" || runs[1].CostUSD != 0.5 ||
+		runs[1].Error != "agent failed: exit status 1" || runs[1].ResumeAgentSessionID != "agent-2" {
+		t.Fatalf("failed run log = %+v", runs[1])
+	}
+	for _, run := range runs {
+		if run.StartedAt.IsZero() || run.CompletedAt.Before(run.StartedAt) {
+			t.Fatalf("invalid run timestamps: %+v", run)
+		}
 	}
 }
 

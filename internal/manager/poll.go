@@ -285,16 +285,13 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
-	started := time.Now().UTC()
-	res, err := m.runAgent(cctx, s, s.Workspace, workPrompt(promptFeedback, newCommits, s.LastHeadSHA, headSHA), s.AgentSessionID)
-	completed := time.Now().UTC()
+	res, err := m.runAgent(cctx, s, "feedback", s.Workspace, workPrompt(promptFeedback, newCommits, s.LastHeadSHA, headSHA), s.AgentSessionID)
 	if err != nil {
 		revert()
 		return err
 	}
 	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 		x.AgentSessionID = res.SessionID
-		recordInteraction(x, "feedback", started, completed, res)
 	})
 
 	newLastHead := headSHA
