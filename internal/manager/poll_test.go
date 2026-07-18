@@ -393,12 +393,10 @@ func TestReviewTriggerOnlyCommentDoesNotStartImplementWork(t *testing.T) {
 		{Kind: session.KindComment, Author: "alice", Body: "/codey review", CreatedAt: at},
 	}
 	// Review-trigger discovery (separate from implement feedback).
-	fake.searchPRs = []session.PullRequest{
-		{Owner: "owner", Repo: "repo", Number: s.PRNumber, HTMLURL: s.PRURL},
-	}
-	fake.prComments = []session.Comment{
-		{ID: 501, Author: "codey-bot", Body: "/codey review", CreatedAt: at},
-	}
+	fake.prCommentEvents = []session.PRComment{{
+		PR:      session.PullRequest{Owner: "owner", Repo: "repo", Number: s.PRNumber, HTMLURL: s.PRURL},
+		Comment: session.Comment{ID: 501, Author: "codey-bot", Body: "/codey review", CreatedAt: at},
+	}}
 	fake.diffLines = map[string]map[int]bool{"feature.txt": {1: true}}
 
 	// Review agent returns structured JSON; implement agent must not run.

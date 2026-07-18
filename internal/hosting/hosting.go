@@ -51,12 +51,14 @@ type Provider interface {
 	// PRInfo returns the PR's state (PROpen/PRMerged/PRClosed) and its
 	// current head commit SHA.
 	PRInfo(ctx context.Context, owner, repo string, number int) (state, headSHA string, err error)
-	// SearchOpenPRsByComment finds open PRs whose top-level conversation
-	// comments match trigger/commenter/update filters.
-	SearchOpenPRsByComment(ctx context.Context, trigger, commenter string, updatedSince time.Time) ([]session.PullRequest, error)
-	// ListPRConversationCommentsSince returns top-level PR conversation
-	// comments created strictly after since, oldest first.
-	ListPRConversationCommentsSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Comment, error)
+	// ListRecentSelfPRComments returns top-level PR conversation comments
+	// recently authored by the authenticated user across repositories visible
+	// to this credential, oldest first. Backed by the provider's activity/event
+	// feed rather than its search index, so results appear within seconds of
+	// the comment but only cover the feed's retention window (GitHub: ~300
+	// events / 90 days). Callers must deduplicate: the same comment is
+	// returned on every call while it remains in the feed.
+	ListRecentSelfPRComments(ctx context.Context) ([]session.PRComment, error)
 	// PRDiffLines returns final-file line numbers that can receive inline
 	// review comments, keyed by path.
 	PRDiffLines(ctx context.Context, owner, repo string, number int) (map[string]map[int]bool, error)

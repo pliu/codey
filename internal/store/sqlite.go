@@ -110,6 +110,11 @@ func (st *SQLite) migrate() error {
 		WHERE review_trigger_comment_id IS NOT NULL`); err != nil {
 		return fmt.Errorf("create review trigger index: %w", err)
 	}
+	// Review-trigger discovery no longer keeps a cursor; drop the row it left
+	// behind in databases created by older versions.
+	if _, err := st.db.Exec(`DELETE FROM meta WHERE key = 'pr_review_trigger_cursor'`); err != nil {
+		return fmt.Errorf("remove stale review trigger cursor: %w", err)
+	}
 	// Record the version only after the whole pass (backfill + indexes)
 	// succeeded, so an interrupted migration is retried on the next open.
 	if ver != schemaVersion {

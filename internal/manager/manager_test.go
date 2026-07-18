@@ -48,8 +48,7 @@ type fakeProvider struct {
 	removedLabels         []string
 	postCommentStarted    chan struct{}
 	continuePostComment   chan struct{}
-	searchPRs             []session.PullRequest
-	prComments            []session.Comment
+	prCommentEvents       []session.PRComment
 	diffLines             map[string]map[int]bool
 	postedReviews         []session.Review
 	existingReviewMarkers []string
@@ -113,17 +112,8 @@ func (f *fakeProvider) PRInfo(ctx context.Context, owner, repo string, number in
 	}
 	return f.state, f.headSHA, nil
 }
-func (f *fakeProvider) SearchOpenPRsByComment(ctx context.Context, trigger, commenter string, updatedSince time.Time) ([]session.PullRequest, error) {
-	return f.searchPRs, nil
-}
-func (f *fakeProvider) ListPRConversationCommentsSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Comment, error) {
-	var out []session.Comment
-	for _, cm := range f.prComments {
-		if cm.CreatedAt.After(since) {
-			out = append(out, cm)
-		}
-	}
-	return out, nil
+func (f *fakeProvider) ListRecentSelfPRComments(ctx context.Context) ([]session.PRComment, error) {
+	return f.prCommentEvents, nil
 }
 func (f *fakeProvider) PRDiffLines(ctx context.Context, owner, repo string, number int) (map[string]map[int]bool, error) {
 	return f.diffLines, nil

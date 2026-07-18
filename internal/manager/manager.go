@@ -50,7 +50,6 @@ type Config struct {
 	MaxConsecutiveErrors int
 	IssueLabel           string        // watch issues with this label ("" disables)
 	PRReviewTrigger      string        // top-level PR comment trigger ("" disables)
-	PRReviewAuthor       string        // GitHub login allowed to trigger PR reviews ("" = authenticated user)
 	MaxConcurrency       int           // max sessions per agent running at once; 0 = unlimited
 	LimitCooldown        time.Duration // pause length when an agent's limit reset time is unknown
 	NotifyAllEvents      bool          // deliver all events, not just attention-needed events

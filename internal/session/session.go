@@ -130,7 +130,7 @@ type Issue struct {
 	HTMLURL string
 }
 
-// PullRequest is an open PR discovered via hosting-provider search.
+// PullRequest is a PR discovered during review-trigger discovery.
 type PullRequest struct {
 	Owner   string
 	Repo    string
@@ -138,6 +138,13 @@ type PullRequest struct {
 	Title   string
 	Body    string
 	HTMLURL string
+}
+
+// PRComment is a top-level PR conversation comment paired with the pull
+// request it was posted on, as reported by the hosting provider's event feed.
+type PRComment struct {
+	PR      PullRequest
+	Comment Comment
 }
 
 // Comment is a top-level issue/PR conversation comment.

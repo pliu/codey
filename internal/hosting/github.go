@@ -146,36 +146,59 @@ func (c *GitHub) PRInfo(ctx context.Context, owner, repo string, number int) (st
 	}
 }
 
-func (c *GitHub) SearchOpenPRsByComment(ctx context.Context, trigger, commenter string, updatedSince time.Time) ([]session.PullRequest, error) {
-	scope, err := c.searchScope(ctx)
+// ListRecentSelfPRComments reads the authenticated user's activity feed
+// (GET /users/{login}/events) instead of the search index: the feed reflects
+// comments within seconds, whereas search indexing can lag by hours or drop
+// items entirely. The feed includes private-repo events only for the
+// authenticated user's own feed, and retains at most ~300 events over 90 days.
+func (c *GitHub) ListRecentSelfPRComments(ctx context.Context) ([]session.PRComment, error) {
+	self, err := c.SelfLogin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	q := fmt.Sprintf(`is:pr is:open in:comments %q commenter:%s updated:>=%s %s`,
-		trigger, commenter, updatedSince.UTC().Format("2006-01-02"), scope)
-
-	var out []session.PullRequest
-	opts := &github.SearchOptions{ListOptions: github.ListOptions{PerPage: 100}}
+	var out []session.PRComment
+	opts := &github.ListOptions{PerPage: 100}
 	for {
-		res, resp, err := c.gh.Search.Issues(ctx, q, opts)
+		events, resp, err := c.gh.Activity.ListEventsPerformedByUser(ctx, self, false, opts)
 		if err != nil {
-			return nil, fmt.Errorf("search PR comments: %w", err)
+			return nil, fmt.Errorf("list events for %s: %w", self, err)
 		}
-		for _, iss := range res.Issues {
+		for _, ev := range events {
+			if ev.GetType() != "IssueCommentEvent" {
+				continue
+			}
+			payload, err := ev.ParsePayload()
+			if err != nil {
+				continue
+			}
+			ice, ok := payload.(*github.IssueCommentEvent)
+			if !ok || ice.GetAction() != "created" {
+				continue
+			}
+			iss := ice.GetIssue()
 			if !iss.IsPullRequest() {
 				continue
 			}
-			owner, repo := ownerRepoFromURL(iss.GetRepositoryURL())
-			if owner == "" {
+			cm := ice.GetComment()
+			owner, repo, ok := strings.Cut(ev.GetRepo().GetName(), "/")
+			if !ok {
 				continue
 			}
-			out = append(out, session.PullRequest{
-				Owner:   owner,
-				Repo:    repo,
-				Number:  iss.GetNumber(),
-				Title:   iss.GetTitle(),
-				Body:    iss.GetBody(),
-				HTMLURL: iss.GetHTMLURL(),
+			out = append(out, session.PRComment{
+				PR: session.PullRequest{
+					Owner:   owner,
+					Repo:    repo,
+					Number:  iss.GetNumber(),
+					Title:   iss.GetTitle(),
+					Body:    iss.GetBody(),
+					HTMLURL: iss.GetHTMLURL(),
+				},
+				Comment: session.Comment{
+					ID:        cm.GetID(),
+					Author:    cm.GetUser().GetLogin(),
+					Body:      cm.GetBody(),
+					CreatedAt: cm.GetCreatedAt().Time,
+				},
 			})
 		}
 		if resp.NextPage == 0 {
@@ -183,37 +206,7 @@ func (c *GitHub) SearchOpenPRsByComment(ctx context.Context, trigger, commenter 
 		}
 		opts.Page = resp.NextPage
 	}
-	return out, nil
-}
-
-func (c *GitHub) ListPRConversationCommentsSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Comment, error) {
-	var out []session.Comment
-	opts := &github.IssueListCommentsOptions{
-		Since:       github.Ptr(since),
-		ListOptions: github.ListOptions{PerPage: 100},
-	}
-	for {
-		comments, resp, err := c.gh.Issues.ListComments(ctx, owner, repo, number, opts)
-		if err != nil {
-			return nil, fmt.Errorf("list PR conversation comments: %w", err)
-		}
-		for _, cm := range comments {
-			if !cm.GetCreatedAt().Time.After(since) {
-				continue
-			}
-			out = append(out, session.Comment{
-				ID:        cm.GetID(),
-				Author:    cm.GetUser().GetLogin(),
-				Body:      cm.GetBody(),
-				CreatedAt: cm.GetCreatedAt().Time,
-			})
-		}
-		if resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	sort.Slice(out, func(i, j int) bool { return out[i].Comment.CreatedAt.Before(out[j].Comment.CreatedAt) })
 	return out, nil
 }
 

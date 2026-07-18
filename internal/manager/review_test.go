@@ -12,9 +12,10 @@ import (
 	"github.com/pliu/codey/internal/session"
 )
 
-func TestPRReviewTriggerFullBackfillOnEmptyCursor(t *testing.T) {
-	// A trigger comment older than the former now-10m default window must still
-	// be claimed on the first poll when no meta cursor exists.
+func TestPRReviewTriggerClaimsOldCommentOnce(t *testing.T) {
+	// Any trigger comment still in the event feed's retention window is
+	// claimed on the first poll, and repeated scans of the same feed must not
+	// create a second session for it.
 	dir := t.TempDir()
 	bare := seedOrigin(t, dir)
 	head := seedPullRef(t, bare, 1)
@@ -23,11 +24,9 @@ func TestPRReviewTriggerFullBackfillOnEmptyCursor(t *testing.T) {
 		bare:    bare,
 		state:   hosting.PROpen,
 		headSHA: head,
-		searchPRs: []session.PullRequest{{
-			Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1",
-		}},
-		prComments: []session.Comment{{
-			ID: 777, Author: "codey-bot", Body: "/codey review", CreatedAt: old,
+		prCommentEvents: []session.PRComment{{
+			PR:      session.PullRequest{Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1"},
+			Comment: session.Comment{ID: 777, Author: "codey-bot", Body: "/codey review", CreatedAt: old},
 		}},
 		diffLines: map[string]map[int]bool{"README.md": {1: true}},
 	}
@@ -52,21 +51,9 @@ func TestPRReviewTriggerFullBackfillOnEmptyCursor(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("expected backfill to claim old trigger comment 777, last=%+v", review)
+	t.Fatalf("expected scan to claim old trigger comment 777, last=%+v", review)
 done:
-	raw, ok, err := st.GetMeta(prReviewCursorKey)
-	if err != nil || !ok {
-		t.Fatalf("cursor should advance after successful backfill: ok=%v err=%v", ok, err)
-	}
-	cursor, err := time.Parse(time.RFC3339Nano, raw)
-	if err != nil {
-		t.Fatalf("cursor value %q: %v", raw, err)
-	}
-	if !cursor.Equal(old) {
-		t.Fatalf("cursor should advance to the newest comment seen (%v), got %v", old, cursor)
-	}
-
-	// Incremental poll must not create another session for the same comment.
+	// The feed returns the same comment again; it must not be claimed twice.
 	m.PollOnce()
 	n := 0
 	list, _ := st.List()
@@ -80,21 +67,17 @@ done:
 	}
 }
 
-func TestPRReviewTriggerClaimsCommentIndexedLateBySearch(t *testing.T) {
-	// GitHub search can take arbitrarily long to index a comment. A scan that
-	// sees no comments must not advance the cursor, so the comment is still
-	// claimed once search finally returns its PR.
+func TestPRReviewTriggerClaimsCommentDeliveredLateByEventFeed(t *testing.T) {
+	// The event feed can trail comment creation. A comment absent from one
+	// scan is claimed as soon as its event shows up in a later one.
 	dir := t.TempDir()
 	bare := seedOrigin(t, dir)
 	head := seedPullRef(t, bare, 1)
 	posted := time.Now().UTC().Add(-30 * time.Minute)
 	fake := &fakeProvider{
-		bare:    bare,
-		state:   hosting.PROpen,
-		headSHA: head,
-		prComments: []session.Comment{{
-			ID: 888, Author: "codey-bot", Body: "/codey review claude", CreatedAt: posted,
-		}},
+		bare:      bare,
+		state:     hosting.PROpen,
+		headSHA:   head,
 		diffLines: map[string]map[int]bool{"README.md": {1: true}},
 	}
 	m, st := newTestManager(t, fake)
@@ -103,28 +86,30 @@ func TestPRReviewTriggerClaimsCommentIndexedLateBySearch(t *testing.T) {
 		return &agent.Result{SessionID: "rev-late", Result: `{"event":"COMMENT","summary":"ok","comments":[]}`}, nil
 	}
 
-	// Comment exists but search has not indexed it yet: no PRs returned.
+	// Comment exists but its event has not been delivered yet: feed is empty.
 	m.PollOnce()
-	if _, ok, err := st.GetMeta(prReviewCursorKey); err != nil || ok {
-		t.Fatalf("cursor must not advance when no comments were seen: ok=%v err=%v", ok, err)
+	if list, _ := st.List(); len(list) != 0 {
+		t.Fatalf("nothing should be claimed from an empty feed: %+v", list)
 	}
 
-	// Search catches up.
-	fake.searchPRs = []session.PullRequest{{
-		Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1",
+	// The event feed catches up.
+	fake.prCommentEvents = []session.PRComment{{
+		PR:      session.PullRequest{Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1"},
+		Comment: session.Comment{ID: 888, Author: "codey-bot", Body: "/codey review claude", CreatedAt: posted},
 	}}
 	m.PollOnce()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		list, _ := st.List()
 		for _, s := range list {
-			if s.Mode == session.ModeReview && s.ReviewTriggerCommentID == 888 {
+			// Wait for completion so temp-dir cleanup doesn't race the clone.
+			if s.Mode == session.ModeReview && s.ReviewTriggerCommentID == 888 && s.Status == session.StatusReviewed {
 				return
 			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatal("late-indexed trigger comment 888 was never claimed")
+	t.Fatal("late-delivered trigger comment 888 was never claimed")
 }
 
 func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T) {
@@ -136,11 +121,9 @@ func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T)
 		bare:    bare,
 		state:   hosting.PROpen,
 		headSHA: head,
-		searchPRs: []session.PullRequest{{
-			Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1",
-		}},
-		prComments: []session.Comment{{
-			ID: 101, Author: "codey-bot", Body: "/codey review codex", CreatedAt: now,
+		prCommentEvents: []session.PRComment{{
+			PR:      session.PullRequest{Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1"},
+			Comment: session.Comment{ID: 101, Author: "codey-bot", Body: "/codey review codex", CreatedAt: now},
 		}},
 		diffLines: map[string]map[int]bool{"README.md": {1: true}},
 	}

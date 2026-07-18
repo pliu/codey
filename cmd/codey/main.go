@@ -109,7 +109,6 @@ func loadConfig() manager.Config {
 		NotifyAllEvents:      os.Getenv("NOTIFY_ALL_EVENTS") != "",
 		IssueLabel:           issueLabel(),
 		PRReviewTrigger:      prReviewTrigger(),
-		PRReviewAuthor:       os.Getenv("PR_REVIEW_AUTHOR"),
 	}
 }
 

@@ -15,17 +15,6 @@ import (
 	"github.com/pliu/codey/internal/session"
 )
 
-const (
-	prReviewCursorKey = "pr_review_trigger_cursor"
-	prReviewLag       = time.Hour
-)
-
-// prReviewBackfillSince is used when no discovery cursor exists yet: scan
-// essentially all history, claim matching trigger comments, then lock the
-// cursor to "now". GitHub rejects year-0001 timestamps, so pick a date before
-// public GitHub issues existed. A var so tests can shrink the window if needed.
-var prReviewBackfillSince = time.Date(2008, 1, 1, 0, 0, 0, 0, time.UTC)
-
 // startReview launches the one-shot review task for a pending review session.
 func (m *Manager) startReview(id string) {
 	m.launch(id, func(s session.Session) bool {
@@ -151,95 +140,68 @@ func reviewMarker(s session.Session) string {
 	return fmt.Sprintf("<!-- codey review session: %s trigger_comment: %d -->", s.ID, s.ReviewTriggerCommentID)
 }
 
+// pollReviewTriggers scans each provider's event feed for trigger comments by
+// the authenticated user. The feed returns the same comments on every scan
+// while they remain in its retention window, so there is no cursor: comments
+// already claimed (unique index on the trigger comment ID) are skipped, and a
+// comment whose event is delivered late is simply picked up on a later scan.
 func (m *Manager) pollReviewTriggers(ctx context.Context) {
 	trigger := strings.TrimSpace(m.cfg.PRReviewTrigger)
 	if trigger == "" {
 		return
 	}
-	since, cursor, err := m.reviewTriggerSince()
+	claimed, err := m.claimedReviewTriggers()
 	if err != nil {
-		log.Printf("PR review trigger poll: get cursor: %v", err)
+		log.Printf("PR review trigger poll: list claimed triggers: %v", err)
 		return
 	}
-
-	// The cursor only ever advances to the newest comment timestamp actually
-	// observed, never to "now": GitHub search can lag behind comment creation
-	// by more than prReviewLag, and a wall-clock cursor would skip past a
-	// comment that gets indexed late.
-	newest := cursor
-	allOK := true
 	for _, prov := range m.registry.All() {
-		author := strings.TrimPrefix(strings.TrimSpace(m.cfg.PRReviewAuthor), "@")
-		if author == "" {
-			self, err := prov.SelfLogin(ctx)
-			if err != nil {
-				log.Printf("PR review trigger poll (%s): self login: %v", prov.Name(), err)
-				allOK = false
-				continue
-			}
-			author = self
-		}
-		prs, err := prov.SearchOpenPRsByComment(ctx, trigger, author, since)
+		prComments, err := prov.ListRecentSelfPRComments(ctx)
 		if err != nil {
-			log.Printf("PR review trigger search (%s): %v", prov.Name(), err)
-			allOK = false
+			log.Printf("PR review trigger discovery (%s): %v", prov.Name(), err)
 			continue
 		}
-		for _, pr := range prs {
-			comments, err := prov.ListPRConversationCommentsSince(ctx, pr.Owner, pr.Repo, pr.Number, since)
-			if err != nil {
-				log.Printf("list PR trigger comments %s/%s#%d: %v", pr.Owner, pr.Repo, pr.Number, err)
-				allOK = false
+		for _, pc := range prComments {
+			pr, cm := pc.PR, pc.Comment
+			requestedAgent, matches := parseReviewTrigger(cm.Body, trigger)
+			if !matches || claimed[triggerKey{prov.Name(), pr.Owner, pr.Repo, cm.ID}] {
 				continue
 			}
-			for _, cm := range comments {
-				if cm.CreatedAt.After(newest) {
-					newest = cm.CreatedAt
-				}
-				requestedAgent, matches := parseReviewTrigger(cm.Body, trigger)
-				if cm.Author != author || !matches {
-					continue
-				}
-				s, claimed, err := m.createReviewSession(ctx, prov, pr, cm, requestedAgent)
-				if err != nil {
-					log.Printf("create review session for %s/%s#%d comment %d: %v", pr.Owner, pr.Repo, pr.Number, cm.ID, err)
-					continue
-				}
-				if claimed {
-					m.startReview(s.ID)
-				}
+			s, ok, err := m.createReviewSession(ctx, prov, pr, cm, requestedAgent)
+			if err != nil {
+				log.Printf("create review session for %s/%s#%d comment %d: %v", pr.Owner, pr.Repo, pr.Number, cm.ID, err)
+				continue
 			}
-		}
-	}
-	if allOK && newest.After(cursor) {
-		// Advance the watermark only after a complete successful scan
-		// (including the first full backfill). Failures leave meta
-		// unset/unchanged so the next tick retries the same window, and a scan
-		// that saw no comments leaves the cursor where it was.
-		if err := m.store.PutMeta(prReviewCursorKey, newest.Format(time.RFC3339Nano)); err != nil {
-			log.Printf("PR review trigger poll: advance cursor: %v", err)
+			if ok {
+				m.startReview(s.ID)
+			}
 		}
 	}
 }
 
-// reviewTriggerSince returns the lower bound for PR/comment discovery and the
-// stored cursor (zero when unset or unparsable, meaning full backfill).
-// No stored cursor → full backfill from prReviewBackfillSince ("start empty").
-// Stored cursor → cursor minus prReviewLag (overlap for search lag).
-func (m *Manager) reviewTriggerSince() (since, cursor time.Time, err error) {
-	raw, ok, err := m.store.GetMeta(prReviewCursorKey)
+// triggerKey identifies a claimed review trigger comment, mirroring the
+// store's unique index on (provider, owner, repo, review_trigger_comment_id).
+type triggerKey struct {
+	provider, owner, repo string
+	commentID             int64
+}
+
+// claimedReviewTriggers returns the trigger comments already claimed by a
+// review session, so repeated feed scans skip them without touching the
+// provider API. The store's unique index remains the authority: a concurrent
+// claim still fails Put with a duplicate error.
+func (m *Manager) claimedReviewTriggers() (map[triggerKey]bool, error) {
+	sessions, err := m.store.List()
 	if err != nil {
-		return time.Time{}, time.Time{}, err
+		return nil, err
 	}
-	if !ok {
-		return prReviewBackfillSince, time.Time{}, nil
+	out := make(map[triggerKey]bool)
+	for _, s := range sessions {
+		if s.ReviewTriggerCommentID != 0 {
+			out[triggerKey{s.Provider, s.Owner, s.Repo, s.ReviewTriggerCommentID}] = true
+		}
 	}
-	cursor, err = time.Parse(time.RFC3339Nano, raw)
-	if err != nil {
-		log.Printf("PR review trigger poll: bad cursor %q: %v; falling back to full backfill", raw, err)
-		return prReviewBackfillSince, time.Time{}, nil
-	}
-	return cursor.Add(-prReviewLag), cursor, nil
+	return out, nil
 }
 
 // parseReviewTrigger matches either the configured trigger by itself or the
