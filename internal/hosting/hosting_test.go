@@ -1,6 +1,13 @@
 package hosting
 
-import "testing"
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+)
 
 func TestGitHubMatch(t *testing.T) {
 	gh := NewGitHub("tok")
@@ -79,4 +86,59 @@ func TestRegistryGet(t *testing.T) {
 	if _, err := reg.Get("gitlab"); err == nil {
 		t.Fatal("Get of unconfigured provider should error")
 	}
+}
+
+func TestCreatePRReusesExistingOpenPR(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /repos/o/r/pulls", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		fmt.Fprint(w, `{"message":"Validation Failed","errors":[{"message":"A pull request already exists for o:codey/abc."}]}`)
+	})
+	var listedHead string
+	mux.HandleFunc("GET /repos/o/r/pulls", func(w http.ResponseWriter, r *http.Request) {
+		listedHead = r.URL.Query().Get("head")
+		fmt.Fprint(w, `[{"number":7,"html_url":"https://github.com/o/r/pull/7"}]`)
+	})
+	c := newTestGitHub(t, mux)
+
+	num, url, err := c.CreatePR(context.Background(), "o", "r", "title", "body", "codey/abc", "main")
+	if err != nil {
+		t.Fatalf("CreatePR should reuse the existing PR, got error: %v", err)
+	}
+	if num != 7 || url != "https://github.com/o/r/pull/7" {
+		t.Fatalf("CreatePR = (%d, %q), want existing PR 7", num, url)
+	}
+	if listedHead != "o:codey/abc" {
+		t.Fatalf("existing-PR lookup used head %q, want %q", listedHead, "o:codey/abc")
+	}
+}
+
+func TestCreatePRFailsWhenNoExistingPR(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /repos/o/r/pulls", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		fmt.Fprint(w, `{"message":"Validation Failed"}`)
+	})
+	mux.HandleFunc("GET /repos/o/r/pulls", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[]`)
+	})
+	c := newTestGitHub(t, mux)
+
+	if _, _, err := c.CreatePR(context.Background(), "o", "r", "title", "body", "codey/abc", "main"); err == nil {
+		t.Fatal("CreatePR should fail when creation fails and no open PR exists for the branch")
+	}
+}
+
+// newTestGitHub returns a GitHub provider pointed at a stub API server.
+func newTestGitHub(t *testing.T, mux *http.ServeMux) *GitHub {
+	t.Helper()
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := NewGitHub("test-token")
+	base, err := url.Parse(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.gh.BaseURL = base
+	return c
 }

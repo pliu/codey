@@ -12,6 +12,7 @@ import (
 	"github.com/pliu/codey/internal/gitops"
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/session"
+	"github.com/pliu/codey/internal/textutil"
 )
 
 // reviewCommentBatchWindow is how long codey waits after the newest inline
@@ -24,6 +25,13 @@ const reviewCommentBatchWindow = 15 * time.Minute
 
 var retryablePushInitialBackoff = time.Second
 var retryablePushMaxBackoff = time.Minute
+
+// retryablePushMaxElapsed caps how long one delivery attempt keeps retrying a
+// push in-process. When it runs out the error is returned to the caller, which
+// leaves the pending delivery persisted and retries it on a later poll tick —
+// so a long outage (or a rejection misclassified as retryable) never wedges
+// the poll loop or pins a concurrency slot indefinitely.
+var retryablePushMaxElapsed = 15 * time.Minute
 
 // failPoll marks a watched session as failed and notifies. It is used only for
 // terminal poll failures — the PR, issue, or repository no longer exists — so
@@ -343,6 +351,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 
 func (m *Manager) pushWithRetry(ctx context.Context, prov hosting.Provider, s session.Session) error {
 	backoff := retryablePushInitialBackoff
+	deadline := time.Now().Add(retryablePushMaxElapsed)
 	for {
 		err := m.push(prov, s)
 		if err == nil {
@@ -350,6 +359,9 @@ func (m *Manager) pushWithRetry(ctx context.Context, prov hosting.Provider, s se
 		}
 		if gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
 			return err
+		}
+		if !time.Now().Add(backoff).Before(deadline) {
+			return fmt.Errorf("push retries exhausted after %s: %w", retryablePushMaxElapsed, err)
 		}
 		log.Printf("session %s: retryable push error, retrying in %s: %v", s.ID, backoff, err)
 		if backoff > 0 {
@@ -379,7 +391,7 @@ func nextPushBackoff(d time.Duration) time.Duration {
 func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, headSHA string, pushErr error) error {
 	msg := gitops.RedactToken(pushErr.Error())
 	body := "I couldn't push the changes for this turn because Git rejected the push with a non-retryable error.\n\n" +
-		"Git reported:\n\n```text\n" + truncate(msg, 4000) + "\n```\n\n" +
+		"Git reported:\n\n```text\n" + textutil.Truncate(msg, 4000) + "\n```\n\n" +
 		"I won't retry this same activity automatically. After the authorization or repository policy issue is fixed, comment again to retrigger codey.\n\n" +
 		commentMarker
 	if err := prov.PostComment(ctx, s.Owner, s.Repo, s.PRNumber, body); err != nil {

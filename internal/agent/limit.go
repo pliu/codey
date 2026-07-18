@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pliu/codey/internal/textutil"
 )
 
 // LimitError indicates a coding agent could not complete because it hit a
@@ -31,7 +33,7 @@ func (e *LimitError) Error() string {
 		msg += " (resets " + e.RetryAt.UTC().Format(time.RFC3339) + ")"
 	}
 	if e.Detail != "" {
-		msg += ": " + truncate(e.Detail, 300)
+		msg += ": " + textutil.Truncate(e.Detail, 300)
 	}
 	return msg
 }

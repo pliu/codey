@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+
+	"github.com/pliu/codey/internal/textutil"
 )
 
 // Codex drives the OpenAI Codex CLI (`codex exec`).
@@ -114,7 +116,7 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID string) (*Resu
 	if runErr != nil {
 		detail := codexErr
 		if detail == "" {
-			detail = truncate(stderr.String(), 2000)
+			detail = textutil.Truncate(stderr.String(), 2000)
 		}
 		if le := limitErrorFor("codex", codexErr+"\n"+stderr.String()); le != nil {
 			return result, le
@@ -125,10 +127,10 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID string) (*Resu
 		if le := limitErrorFor("codex", codexErr); le != nil {
 			return result, le
 		}
-		return result, fmt.Errorf("codex run reported an error: %s", truncate(codexErr, 2000))
+		return result, fmt.Errorf("codex run reported an error: %s", textutil.Truncate(codexErr, 2000))
 	}
 	if sessionID == "" {
-		return result, fmt.Errorf("codex output missing thread id: %s", truncate(stdout.String(), 2000))
+		return result, fmt.Errorf("codex output missing thread id: %s", textutil.Truncate(stdout.String(), 2000))
 	}
 	return result, nil
 }

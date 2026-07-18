@@ -96,10 +96,10 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	// No changes → the agent is asking for clarification. Post its message on
 	// the issue and keep watching the issue for answers.
 	if ahead == 0 {
-		cursor := time.Now().UTC()
-		if len(handled) > 0 {
-			cursor = handled[len(handled)-1].CreatedAt.Add(time.Second)
-		}
+		// Advance only past the comments this turn actually handled (codey's own
+		// reply is filtered by marker), so comments posted while the agent was
+		// running are picked up on the next tick instead of skipped.
+		cursor := lastCheckedAfterFeedback(s.LastCheckedAt, handled)
 		pending := session.PendingDelivery{
 			Kind: session.PendingComment, Body: m.agentReplyBody(s, res.Result),
 			LastCheckedAt: cursor, Summary: "codey asked clarifying questions on the issue.",

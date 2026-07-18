@@ -47,13 +47,6 @@ func formatMessage(e session.Event) string {
 	return b.String()
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n-1] + "…"
-}
-
 // postJSON POSTs body as JSON and returns an error for non-2xx responses,
 // including a snippet of the response body to aid debugging.
 func postJSON(ctx context.Context, client *http.Client, url string, headers map[string]string, body any) error {

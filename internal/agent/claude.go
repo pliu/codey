@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+
+	"github.com/pliu/codey/internal/textutil"
 )
 
 // ClaudeCode drives the Claude Code CLI (`claude -p`).
@@ -62,26 +64,19 @@ func (c ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID string) (
 		if le := limitErrorFor("claude", stderr.String()+"\n"+stdout.String()); le != nil {
 			return result, le
 		}
-		return result, fmt.Errorf("claude failed: %w: %s", runErr, truncate(stderr.String(), 2000))
+		return result, fmt.Errorf("claude failed: %w: %s", runErr, textutil.Truncate(stderr.String(), 2000))
 	}
 	if parseErr != nil {
-		return nil, fmt.Errorf("parse claude output: %w: %s", parseErr, truncate(stdout.String(), 2000))
+		return nil, fmt.Errorf("parse claude output: %w: %s", parseErr, textutil.Truncate(stdout.String(), 2000))
 	}
 	if cliResult.IsError || (cliResult.Subtype != "" && cliResult.Subtype != "success") {
 		if le := limitErrorFor("claude", cliResult.Result+" "+cliResult.Subtype); le != nil {
 			return result, le
 		}
-		return result, fmt.Errorf("claude run ended with %q: %s", cliResult.Subtype, truncate(cliResult.Result, 2000))
+		return result, fmt.Errorf("claude run ended with %q: %s", cliResult.Subtype, textutil.Truncate(cliResult.Result, 2000))
 	}
 	if cliResult.SessionID == "" {
 		return result, fmt.Errorf("claude output missing session_id")
 	}
 	return result, nil
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "..."
 }

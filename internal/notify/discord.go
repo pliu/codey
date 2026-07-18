@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/pliu/codey/internal/session"
+	"github.com/pliu/codey/internal/textutil"
 )
 
 // discordContentLimit is the max length of a Discord webhook message.
@@ -32,7 +33,7 @@ func NewDiscord(webhookURL string) *Discord {
 
 func (d *Discord) Notify(ctx context.Context, e session.Event) {
 	body := map[string]any{
-		"content": truncate(formatMessage(e), discordContentLimit),
+		"content": textutil.Truncate(formatMessage(e), discordContentLimit),
 		"flags":   discordSuppressEmbeds,
 	}
 	if err := postJSON(ctx, d.client, d.url, nil, body); err != nil {

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+
+	"github.com/pliu/codey/internal/textutil"
 )
 
 // Grok drives the Grok Build CLI (`grok -p`).
@@ -63,16 +65,16 @@ func (g Grok) Run(ctx context.Context, workdir, prompt, resumeID string) (*Resul
 		if le := limitErrorFor("grok", detail+"\n"+stdout.String()); le != nil {
 			return result, le
 		}
-		return result, fmt.Errorf("grok failed: %w: %s", runErr, truncate(detail, 2000))
+		return result, fmt.Errorf("grok failed: %w: %s", runErr, textutil.Truncate(detail, 2000))
 	}
 	if parseErr != nil {
-		return nil, fmt.Errorf("parse grok output: %w: %s", parseErr, truncate(stdout.String(), 2000))
+		return nil, fmt.Errorf("parse grok output: %w: %s", parseErr, textutil.Truncate(stdout.String(), 2000))
 	}
 	if res.Type == "error" {
 		if le := limitErrorFor("grok", res.Message); le != nil {
 			return result, le
 		}
-		return result, fmt.Errorf("grok run ended with error: %s", truncate(res.Message, 2000))
+		return result, fmt.Errorf("grok run ended with error: %s", textutil.Truncate(res.Message, 2000))
 	}
 	if res.SessionID == "" {
 		return result, fmt.Errorf("grok output missing sessionId")

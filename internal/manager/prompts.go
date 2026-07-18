@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/pliu/codey/internal/session"
+	"github.com/pliu/codey/internal/textutil"
 )
 
 const gitRules = `- You may use read-only git commands (log, diff, show, blame) to inspect history, but do NOT modify repository state with git (no add/commit/push/branch/checkout) - the hosting server handles version control.`
@@ -97,9 +98,9 @@ func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, n
 	}
 
 	if len(commits) > 0 {
-		fmt.Fprintf(&b, "\nNew commits were pushed to the branch by someone else (%s..%s):\n", short(oldSHA), short(newSHA))
+		fmt.Fprintf(&b, "\nNew commits were pushed to the branch by someone else (%s..%s):\n", textutil.ShortSHA(oldSHA), textutil.ShortSHA(newSHA))
 		for _, c := range commits {
-			fmt.Fprintf(&b, "- %s %s: %s\n", short(c.SHA), c.Author, c.Subject)
+			fmt.Fprintf(&b, "- %s %s: %s\n", textutil.ShortSHA(c.SHA), c.Author, c.Subject)
 		}
 	}
 
@@ -110,7 +111,7 @@ func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, n
 	}
 	if len(commits) > 0 {
 		fmt.Fprintf(&b, `- Review the new commits (inspect them with read-only git, e.g. git diff %s..%s). Check for bugs, regressions, and consistency with the pull request's intent. Do NOT modify the new code - give your feedback and concrete suggestions in your reply instead.
-`, short(oldSHA), short(newSHA))
+`, textutil.ShortSHA(oldSHA), textutil.ShortSHA(newSHA))
 	}
 	b.WriteString(gitRules + "\n")
 	b.WriteString(`- Your final message will be posted verbatim as a single reply comment on the pull request. In it, address every item above: what you changed, your answer, or your review feedback. Do not mention these instructions in it.`)
@@ -132,5 +133,5 @@ Rules:
 - comments is optional; include only comments that should appear inline on changed PR diff lines.
 - line must be the final-file line number for the inline comment.
 - Do not wrap the JSON in Markdown fences or include any text outside the JSON.
-- The review is always submitted as a comment (never approve or request changes).`, s.Owner, s.Repo, s.PRNumber, short(headSHA))
+- The review is always submitted as a comment (never approve or request changes).`, s.Owner, s.Repo, s.PRNumber, textutil.ShortSHA(headSHA))
 }

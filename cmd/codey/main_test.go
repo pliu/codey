@@ -8,15 +8,15 @@ import (
 func TestMaxConsecutiveErrors(t *testing.T) {
 	t.Run("defaults to one", func(t *testing.T) {
 		t.Setenv("MAX_CONSECUTIVE_ERRORS", "")
-		if got := maxConsecutiveErrors(); got != 1 {
-			t.Fatalf("maxConsecutiveErrors() = %d, want 1", got)
+		if got := envInt("MAX_CONSECUTIVE_ERRORS", 1); got != 1 {
+			t.Fatalf("envInt(MAX_CONSECUTIVE_ERRORS, 1) = %d, want 1", got)
 		}
 	})
 
 	t.Run("allows override", func(t *testing.T) {
 		t.Setenv("MAX_CONSECUTIVE_ERRORS", "3")
-		if got := maxConsecutiveErrors(); got != 3 {
-			t.Fatalf("maxConsecutiveErrors() = %d, want 3", got)
+		if got := envInt("MAX_CONSECUTIVE_ERRORS", 1); got != 3 {
+			t.Fatalf("envInt(MAX_CONSECUTIVE_ERRORS, 1) = %d, want 3", got)
 		}
 	})
 }

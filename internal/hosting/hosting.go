@@ -47,6 +47,9 @@ type Provider interface {
 	SelfLogin(ctx context.Context) (string, error)
 	// EnsureRepo creates the repository if it doesn't exist yet (idempotent).
 	EnsureRepo(ctx context.Context, owner, repo string, private bool) error
+	// CreatePR opens a pull request. Idempotent: if an open PR for head already
+	// exists (e.g. an earlier interrupted delivery created it), that PR is
+	// returned instead of an error.
 	CreatePR(ctx context.Context, owner, repo, title, body, head, base string) (number int, url string, err error)
 	// PRInfo returns the PR's state (PROpen/PRMerged/PRClosed) and its
 	// current head commit SHA.

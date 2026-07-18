@@ -35,6 +35,7 @@ import (
 	"github.com/pliu/codey/internal/notify"
 	"github.com/pliu/codey/internal/session"
 	"github.com/pliu/codey/internal/store"
+	"github.com/pliu/codey/internal/textutil"
 )
 
 // commentMarker tags every comment/PR body codey posts, so the poller can
@@ -134,6 +135,9 @@ func (m *Manager) agentPRBody(s session.Session, body, footer string) string {
 // agentReviewBody formats the conversation-level summary of a one-shot pull
 // request review. The visible footer identifies which agent performed the
 // review, while the hidden marker preserves restart-safe deduplication.
+// The review marker deliberately does not contain commentMarker: a review
+// posted on a codey-managed PR is meant to be picked up by that PR's implement
+// session as feedback to address, not filtered out as codey's own output.
 func (m *Manager) agentReviewBody(s session.Session, body string) string {
 	return fmt.Sprintf("%s\n\n%s\n_Review by `%s`._", strings.TrimSpace(body), reviewMarker(s), m.agentName(s))
 }
@@ -486,7 +490,7 @@ func (m *Manager) runInitialTask(id string) {
 		return
 	}
 
-	log.Printf("session %s: implementing %q in %s/%s on agent %q", id, truncate(s.Prompt, 80), s.Owner, s.Repo, m.agentName(s))
+	log.Printf("session %s: implementing %q in %s/%s on agent %q", id, textutil.Truncate(s.Prompt, 80), s.Owner, s.Repo, m.agentName(s))
 
 	if err := clearWorkspace(s); err != nil {
 		fail(err)
@@ -585,7 +589,7 @@ func (m *Manager) runInitialTask(id string) {
 		return
 	}
 	if ahead == 0 {
-		fail(fmt.Errorf("agent produced no changes; its report: %s", truncate(res.Result, 500)))
+		fail(fmt.Errorf("agent produced no changes; its report: %s", textutil.Truncate(res.Result, 500)))
 		return
 	}
 	pushedSHA, err := gitops.HeadSHA(s.Workspace)
@@ -880,18 +884,4 @@ func titleFromPrompt(prompt string) string {
 		line = line[:67] + "..."
 	}
 	return line
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "..."
-}
-
-func short(sha string) string {
-	if len(sha) > 7 {
-		return sha[:7]
-	}
-	return sha
 }

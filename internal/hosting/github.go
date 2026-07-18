@@ -15,7 +15,32 @@ import (
 	"github.com/google/go-github/v68/github"
 
 	"github.com/pliu/codey/internal/session"
+	"github.com/pliu/codey/internal/textutil"
 )
+
+// errStopPaginate can be returned by a paginate callback to stop before the
+// last page; paginate reports it as success.
+var errStopPaginate = errors.New("stop pagination")
+
+// paginate fetches every page of a GitHub list endpoint. It calls fetch with
+// the page to request (0 first, i.e. the API default) until the response
+// reports no next page, fetch returns errStopPaginate (success), or fetch
+// returns any other error (returned as-is).
+func paginate(fetch func(page int) (*github.Response, error)) error {
+	for page := 0; ; {
+		resp, err := fetch(page)
+		if errors.Is(err, errStopPaginate) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if resp.NextPage == 0 {
+			return nil
+		}
+		page = resp.NextPage
+	}
+}
 
 // isNotFound reports whether err is a GitHub 404, i.e. the resource (PR, issue,
 // or repo) doesn't exist or is no longer accessible to this token.
@@ -121,10 +146,21 @@ func (c *GitHub) CreatePR(ctx context.Context, owner, repo, title, body, head, b
 		Head:  github.Ptr(head),
 		Base:  github.Ptr(base),
 	})
-	if err != nil {
-		return 0, "", fmt.Errorf("create PR: %w", err)
+	if err == nil {
+		return pr.GetNumber(), pr.GetHTMLURL(), nil
 	}
-	return pr.GetNumber(), pr.GetHTMLURL(), nil
+	// Creation failed; a previous interrupted attempt (e.g. a crash between
+	// creating the PR and recording it) may have already opened a PR for this
+	// head branch. Reuse it so the delivery is idempotent.
+	existing, _, listErr := c.gh.PullRequests.List(ctx, owner, repo, &github.PullRequestListOptions{
+		State:       "open",
+		Head:        owner + ":" + head,
+		ListOptions: github.ListOptions{PerPage: 1},
+	})
+	if listErr == nil && len(existing) > 0 {
+		return existing[0].GetNumber(), existing[0].GetHTMLURL(), nil
+	}
+	return 0, "", fmt.Errorf("create PR: %w", err)
 }
 
 func (c *GitHub) PRInfo(ctx context.Context, owner, repo string, number int) (state, headSHA string, err error) {
@@ -158,7 +194,8 @@ func (c *GitHub) ListRecentSelfPRComments(ctx context.Context) ([]session.PRComm
 	}
 	var out []session.PRComment
 	opts := &github.ListOptions{PerPage: 100}
-	for {
+	err = paginate(func(page int) (*github.Response, error) {
+		opts.Page = page
 		events, resp, err := c.gh.Activity.ListEventsPerformedByUser(ctx, self, false, opts)
 		if err != nil {
 			return nil, fmt.Errorf("list events for %s: %w", self, err)
@@ -201,10 +238,10 @@ func (c *GitHub) ListRecentSelfPRComments(ctx context.Context) ([]session.PRComm
 				},
 			})
 		}
-		if resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
+		return resp, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Comment.CreatedAt.Before(out[j].Comment.CreatedAt) })
 	return out, nil
@@ -213,7 +250,8 @@ func (c *GitHub) ListRecentSelfPRComments(ctx context.Context) ([]session.PRComm
 func (c *GitHub) PRDiffLines(ctx context.Context, owner, repo string, number int) (map[string]map[int]bool, error) {
 	out := map[string]map[int]bool{}
 	opts := &github.ListOptions{PerPage: 100}
-	for {
+	err := paginate(func(page int) (*github.Response, error) {
+		opts.Page = page
 		files, resp, err := c.gh.PullRequests.ListFiles(ctx, owner, repo, number, opts)
 		if err != nil {
 			return nil, fmt.Errorf("list PR files: %w", err)
@@ -228,10 +266,10 @@ func (c *GitHub) PRDiffLines(ctx context.Context, owner, repo string, number int
 				out[path] = lines
 			}
 		}
-		if resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
+		return resp, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -262,23 +300,26 @@ func (c *GitHub) PostReview(ctx context.Context, owner, repo string, number int,
 }
 
 func (c *GitHub) ReviewWithMarkerExists(ctx context.Context, owner, repo string, number int, marker string) (bool, error) {
+	found := false
 	opts := &github.ListOptions{PerPage: 100}
-	for {
+	err := paginate(func(page int) (*github.Response, error) {
+		opts.Page = page
 		reviews, resp, err := c.gh.PullRequests.ListReviews(ctx, owner, repo, number, opts)
 		if err != nil {
-			return false, fmt.Errorf("list PR reviews: %w", err)
+			return nil, fmt.Errorf("list PR reviews: %w", err)
 		}
 		for _, r := range reviews {
 			if strings.Contains(r.GetBody(), marker) {
-				return true, nil
+				found = true
+				return nil, errStopPaginate
 			}
 		}
-		if resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
+		return resp, nil
+	})
+	if err != nil {
+		return false, err
 	}
-	return false, nil
+	return found, nil
 }
 
 // ListFeedbackSince gathers issue comments, inline review comments, and review
@@ -291,7 +332,8 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 		Since:       github.Ptr(since),
 		ListOptions: github.ListOptions{PerPage: 100},
 	}
-	for {
+	err := paginate(func(page int) (*github.Response, error) {
+		icOpts.Page = page
 		comments, resp, err := c.gh.Issues.ListComments(ctx, owner, repo, number, icOpts)
 		if err != nil {
 			return nil, fmt.Errorf("list PR comments: %w", err)
@@ -307,10 +349,10 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 				CreatedAt: cm.GetCreatedAt().Time,
 			})
 		}
-		if resp.NextPage == 0 {
-			break
-		}
-		icOpts.Page = resp.NextPage
+		return resp, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	// Inline review comments (attached to a diff location).
@@ -318,7 +360,8 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 		Since:       since,
 		ListOptions: github.ListOptions{PerPage: 100},
 	}
-	for {
+	err = paginate(func(page int) (*github.Response, error) {
+		rcOpts.Page = page
 		comments, resp, err := c.gh.PullRequests.ListComments(ctx, owner, repo, number, rcOpts)
 		if err != nil {
 			return nil, fmt.Errorf("list review comments: %w", err)
@@ -336,15 +379,16 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 				Line:      cm.GetLine(),
 			})
 		}
-		if resp.NextPage == 0 {
-			break
-		}
-		rcOpts.Page = resp.NextPage
+		return resp, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	// Review summaries (the body typed when submitting a review).
 	rvOpts := &github.ListOptions{PerPage: 100}
-	for {
+	err = paginate(func(page int) (*github.Response, error) {
+		rvOpts.Page = page
 		reviews, resp, err := c.gh.PullRequests.ListReviews(ctx, owner, repo, number, rvOpts)
 		if err != nil {
 			return nil, fmt.Errorf("list reviews: %w", err)
@@ -361,10 +405,10 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 				State:     r.GetState(),
 			})
 		}
-		if resp.NextPage == 0 {
-			break
-		}
-		rvOpts.Page = resp.NextPage
+		return resp, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
@@ -374,10 +418,11 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 func (c *GitHub) CompareCommits(ctx context.Context, owner, repo, base, head string) ([]session.Commit, error) {
 	var out []session.Commit
 	opts := &github.ListOptions{PerPage: 100}
-	for {
+	err := paginate(func(page int) (*github.Response, error) {
+		opts.Page = page
 		cmp, resp, err := c.gh.Repositories.CompareCommits(ctx, owner, repo, base, head, opts)
 		if err != nil {
-			return nil, fmt.Errorf("compare %s..%s: %w", short(base), short(head), err)
+			return nil, fmt.Errorf("compare %s..%s: %w", textutil.ShortSHA(base), textutil.ShortSHA(head), err)
 		}
 		for _, rc := range cmp.Commits {
 			subject := rc.GetCommit().GetMessage()
@@ -391,10 +436,10 @@ func (c *GitHub) CompareCommits(ctx context.Context, owner, repo, base, head str
 				Subject:   subject,
 			})
 		}
-		if resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
+		return resp, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -411,7 +456,8 @@ func (c *GitHub) SearchOpenIssuesByLabel(ctx context.Context, label string) ([]s
 
 	var out []session.Issue
 	opts := &github.SearchOptions{ListOptions: github.ListOptions{PerPage: 100}}
-	for {
+	err = paginate(func(page int) (*github.Response, error) {
+		opts.Page = page
 		res, resp, err := c.gh.Search.Issues(ctx, q, opts)
 		if err != nil {
 			return nil, fmt.Errorf("search issues: %w", err)
@@ -433,10 +479,10 @@ func (c *GitHub) SearchOpenIssuesByLabel(ctx context.Context, label string) ([]s
 				HTMLURL: iss.GetHTMLURL(),
 			})
 		}
-		if resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
+		return resp, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -526,7 +572,8 @@ func (c *GitHub) ListIssueCommentsSince(ctx context.Context, owner, repo string,
 		Since:       github.Ptr(since),
 		ListOptions: github.ListOptions{PerPage: 100},
 	}
-	for {
+	err := paginate(func(page int) (*github.Response, error) {
+		opts.Page = page
 		comments, resp, err := c.gh.Issues.ListComments(ctx, owner, repo, number, opts)
 		if err != nil {
 			return nil, fmt.Errorf("list issue comments: %w", err)
@@ -542,10 +589,10 @@ func (c *GitHub) ListIssueCommentsSince(ctx context.Context, owner, repo string,
 				CreatedAt: cm.GetCreatedAt().Time,
 			})
 		}
-		if resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
+		return resp, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out, nil
@@ -571,11 +618,4 @@ func (c *GitHub) PostComment(ctx context.Context, owner, repo string, number int
 		return fmt.Errorf("post PR comment: %w", err)
 	}
 	return nil
-}
-
-func short(sha string) string {
-	if len(sha) > 7 {
-		return sha[:7]
-	}
-	return sha
 }

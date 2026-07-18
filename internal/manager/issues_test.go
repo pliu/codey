@@ -254,3 +254,39 @@ func TestIssueWatchingDisabledWhenNoLabel(t *testing.T) {
 		t.Fatalf("issue watching should be off with no label; got %d sessions", len(list))
 	}
 }
+
+func TestIssueCommentsDuringInitialTurnAreNotSkipped(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake)
+	m.cfg.IssueLabel = "codey"
+	fake.searchIssues = []session.Issue{
+		{Owner: "owner", Repo: "repo", Number: 9, Title: "Add caching", Body: "cache the results", HTMLURL: "http://issue/9"},
+	}
+	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
+		return &agent.Result{SessionID: "cs-1", Result: "Which cache backend should I use?"}, nil
+	}
+	m.PollOnce()
+	s := waitForIssueSession(t, st, 9)
+	s = waitStatus(t, st, s.ID, session.StatusWatching)
+
+	// A comment posted while the agent was running (after the session's
+	// creation-time cursor but before the turn finished) must still be seen:
+	// the clarification turn advances the cursor only past comments it handled.
+	fake.issueComments = []session.Feedback{
+		{Kind: "comment", Author: "alice", Body: "use redis", CreatedAt: s.CreatedAt.Add(time.Millisecond)},
+	}
+	var secondPrompt string
+	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
+		secondPrompt = prompt
+		return &agent.Result{SessionID: "cs-1", Result: "Any preference on TTLs?"}, nil
+	}
+	m.PollOnce()
+	waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if !strings.Contains(secondPrompt, "use redis") {
+		t.Fatalf("mid-run issue comment was skipped; second prompt:\n%s", secondPrompt)
+	}
+	if len(fake.posted) != 2 || !strings.Contains(fake.posted[1], "Any preference on TTLs?") {
+		t.Fatalf("second clarification not posted: %v", fake.posted)
+	}
+}

@@ -764,3 +764,69 @@ func TestPollFailsWhenResourceGone(t *testing.T) {
 		t.Fatalf("expected an error event, got %v", rec.types())
 	}
 }
+
+func TestRetryablePushExhaustsElapsedCapAndResumesOnLaterPoll(t *testing.T) {
+	oldInitial, oldMax, oldElapsed := retryablePushInitialBackoff, retryablePushMaxBackoff, retryablePushMaxElapsed
+	retryablePushInitialBackoff = 10 * time.Millisecond
+	retryablePushMaxBackoff = 10 * time.Millisecond
+	retryablePushMaxElapsed = 20 * time.Millisecond
+	t.Cleanup(func() {
+		retryablePushInitialBackoff = oldInitial
+		retryablePushMaxBackoff = oldMax
+		retryablePushMaxElapsed = oldElapsed
+	})
+
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+	rejectPushesWithMessageForAttempts(t, fake.bare, "fatal: unable to access 'https://github.com/owner/repo.git/': Could not resolve host: github.com", 2)
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "please add CI", CreatedAt: time.Now().UTC().Add(time.Second)},
+	}
+	var calls atomic.Int32
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		calls.Add(1)
+		if err := os.WriteFile(filepath.Join(workdir, "ci.txt"), []byte("v1\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-1", Result: "Updated."}, nil
+	}
+
+	// First poll: the agent runs, the push keeps failing past the elapsed cap,
+	// and PollOnce returns with the delivery still persisted — instead of
+	// blocking the poll loop until the push succeeds.
+	m.PollOnce()
+	cur, ok, err := st.Get(s.ID)
+	if err != nil || !ok {
+		t.Fatalf("get session: ok=%v err=%v", ok, err)
+	}
+	if cur.Status != session.StatusWorking || cur.PendingDelivery == nil || !cur.PendingDelivery.Push {
+		t.Fatalf("push exhaustion should leave the delivery pending, got status %q pending %+v", cur.Status, cur.PendingDelivery)
+	}
+
+	// Later polls retry only the delivery until the push goes through.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		m.PollOnce()
+		cur, _, err = st.Get(s.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur.Status == session.StatusWatching {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if cur.Status != session.StatusWatching {
+		t.Fatalf("delivery never completed, status %q error %q", cur.Status, cur.Error)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("agent should not rerun for deferred push delivery, ran %d times", calls.Load())
+	}
+	if len(fake.posted) != 1 || !strings.Contains(fake.posted[0], "Updated.") {
+		t.Fatalf("reply not posted after deferred delivery: %v", fake.posted)
+	}
+}

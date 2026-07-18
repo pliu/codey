@@ -103,17 +103,13 @@ func loadConfig() manager.Config {
 		DataDir:              envOr("DATA_DIR", "data"),
 		PollInterval:         envDuration("POLL_INTERVAL", time.Minute),
 		AgentTimeout:         envDuration("AGENT_TIMEOUT", 30*time.Minute),
-		MaxConsecutiveErrors: maxConsecutiveErrors(),
+		MaxConsecutiveErrors: envInt("MAX_CONSECUTIVE_ERRORS", 1),
 		MaxConcurrency:       envInt("MAX_CONCURRENCY", 1),
 		LimitCooldown:        envDuration("LIMIT_COOLDOWN", time.Hour),
 		NotifyAllEvents:      os.Getenv("NOTIFY_ALL_EVENTS") != "",
 		IssueLabel:           issueLabel(),
 		PRReviewTrigger:      prReviewTrigger(),
 	}
-}
-
-func maxConsecutiveErrors() int {
-	return envInt("MAX_CONSECUTIVE_ERRORS", 1)
 }
 
 // issueLabel returns the issue-watch label. Unset → "codey"; explicitly set to
