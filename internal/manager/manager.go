@@ -383,8 +383,10 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 // session's agent, the agent is not paused for a usage limit, and the session
 // isn't already launched. Otherwise it does nothing: the session stays pending
 // and the poll loop relaunches it once a slot frees or the pause lifts. A
-// non-nil ready filter can veto the launch based on the loaded session.
-func (m *Manager) launch(id string, ready func(session.Session) bool, task func(string)) {
+// non-nil ready filter can veto the launch based on the loaded session. When
+// gated is false the agent gate is bypassed — only the inflight dedup applies —
+// for tasks that don't consume coding-agent quota or concurrency.
+func (m *Manager) launch(id string, gated bool, ready func(session.Session) bool, task func(string)) {
 	s, ok, err := m.store.Get(id)
 	if err != nil || !ok {
 		return
@@ -392,13 +394,16 @@ func (m *Manager) launch(id string, ready func(session.Session) bool, task func(
 	if ready != nil && !ready(s) {
 		return
 	}
-	g := m.gateFor(m.agentName(s))
+	var g *gate
+	if gated {
+		g = m.gateFor(m.agentName(s))
+	}
 	m.inflightMu.Lock()
 	if m.inflight[id] {
 		m.inflightMu.Unlock()
 		return
 	}
-	if !g.acquire() {
+	if g != nil && !g.acquire() {
 		m.inflightMu.Unlock()
 		return
 	}
@@ -406,7 +411,9 @@ func (m *Manager) launch(id string, ready func(session.Session) bool, task func(
 	m.inflightMu.Unlock()
 	go func() {
 		defer func() {
-			g.release()
+			if g != nil {
+				g.release()
+			}
 			m.inflightMu.Lock()
 			delete(m.inflight, id)
 			m.inflightMu.Unlock()
@@ -418,7 +425,7 @@ func (m *Manager) launch(id string, ready func(session.Session) bool, task func(
 // startInitial launches the initial implement-and-open-PR task for a pending
 // session (status working, no PR yet).
 func (m *Manager) startInitial(id string) {
-	m.launch(id, nil, m.runInitialTask)
+	m.launch(id, true, nil, m.runInitialTask)
 }
 
 // failTask counts one failed attempt at a session's task. Until the configured

@@ -381,6 +381,36 @@ func waitStatus(t *testing.T, st store.Store, id string, want session.Status) se
 	return session.Session{}
 }
 
+// pollAndWait runs one poll tick and waits for every task it launched to
+// finish, restoring the synchronous semantics most assertions rely on now
+// that work units and issue turns run in goroutines. It also drains tasks
+// from a previous phase first: a finished task's inflight slot is released
+// slightly after its final store update, and a stale slot would silently
+// suppress this tick's launch (harmless in production — the next tick
+// rediscovers the work — but a race in tests that poll exactly once).
+func pollAndWait(t *testing.T, m *Manager) {
+	t.Helper()
+	waitIdle(t, m)
+	m.PollOnce()
+	waitIdle(t, m)
+}
+
+// waitIdle waits until no launched task is in flight.
+func waitIdle(t *testing.T, m *Manager) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		m.inflightMu.Lock()
+		n := len(m.inflight)
+		m.inflightMu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for launched tasks to finish")
+}
+
 func waitInitialIdle(t *testing.T, m *Manager, id string) {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
@@ -397,7 +427,9 @@ func waitInitialIdle(t *testing.T, m *Manager, id string) {
 }
 
 // startSession runs the initial implement-and-open-PR flow to completion and
-// returns the watching session — shared setup for the work-unit tests.
+// returns the watching session — shared setup for the work-unit tests. It
+// waits for the initial task to fully release its inflight slot, so a poll
+// that immediately follows can launch a work unit for this session.
 func startSession(t *testing.T, m *Manager, st store.Store) session.Session {
 	t.Helper()
 	m.runAgentOverride = agentStub("Implemented the feature.", map[string]string{"feature.txt": "v1\n"})
@@ -405,7 +437,9 @@ func startSession(t *testing.T, m *Manager, st store.Store) session.Session {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return waitStatus(t, st, s.ID, session.StatusWatching)
+	cur := waitStatus(t, st, s.ID, session.StatusWatching)
+	waitIdle(t, m)
+	return cur
 }
 
 // --- tests ------------------------------------------------------------------
@@ -693,7 +727,7 @@ func TestAgentTurnsSeeTokenFreeRemote(t *testing.T) {
 		{Kind: "comment", Author: "alice", Body: "please tweak it", CreatedAt: time.Now().UTC().Add(time.Second)},
 	}
 	m.runAgentOverride = observeRemote("Tweaked.", map[string]string{"feature.txt": "v2\n"})
-	m.PollOnce()
+	pollAndWait(t, m)
 	s2 := waitStatus(t, st, s.ID, session.StatusWatching)
 
 	mu.Lock()
@@ -850,7 +884,7 @@ func TestEmitsLifecycleEvents(t *testing.T) {
 	fake.headSHA = s.LastHeadSHA
 	fake.feedback = []session.Feedback{{Kind: "comment", Author: "alice", Body: "tweak", CreatedAt: time.Now().UTC().Add(time.Second)}}
 	m.runAgentOverride = agentStub("Tweaked.", map[string]string{"f.txt": "v2\n"})
-	m.PollOnce()
+	pollAndWait(t, m)
 	s = waitStatus(t, st, s.ID, session.StatusWatching)
 
 	// Merge.

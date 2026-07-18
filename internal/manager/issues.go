@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/pliu/codey/internal/agent"
 	"github.com/pliu/codey/internal/gitops"
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/session"
@@ -175,39 +174,40 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 		return nil
 	}
 
-	// Gate the turn like a PR work unit: skip (and retry on a later poll, since
-	// the comment cursor only advances on success) when no concurrency slot is
-	// free or the agent is paused for a usage limit.
-	agentName := m.agentName(s)
-	g := m.gateFor(agentName)
-	if !g.acquire() {
-		return nil
-	}
-	defer g.release()
+	// Launch the answer turn in a goroutine through the agent gate, like a PR
+	// work unit: a full slot or usage-limit pause makes this a no-op and the
+	// same answers are rediscovered on a later poll (the comment cursor only
+	// advances on success).
+	m.launch(s.ID, true, isWatching, func(string) {
+		m.runIssueTurnTask(ctx, prov, s, answers)
+	})
+	return nil
+}
 
-	log.Printf("session %s: %d new answer(s) on issue %s/%s#%d on agent %q", s.ID, len(answers), s.Owner, s.Repo, s.IssueNumber, agentName)
+// runIssueTurnTask runs one asynchronous answer turn for a watched issue
+// session. On failure the workspace is released and the session returns to
+// watching so a later poll retries the same answers — unless the agent already
+// succeeded and only the delivery is pending, which the next poll retries on
+// its own.
+func (m *Manager) runIssueTurnTask(ctx context.Context, prov hosting.Provider, s session.Session, answers []session.Feedback) {
+	log.Printf("session %s: %d new answer(s) on issue %s/%s#%d on agent %q", s.ID, len(answers), s.Owner, s.Repo, s.IssueNumber, m.agentName(s))
 	updated, err := m.updateIfStatus(s.ID, session.StatusWatching, func(x *session.Session) { x.Status = session.StatusWorking })
 	if err != nil || !updated {
-		return err
+		m.finishWatchTask(s, "issue turn", err)
+		return
 	}
-	if err := m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers); err != nil {
-		if cur, ok, _ := m.store.Get(s.ID); ok && cur.PendingDelivery != nil {
-			// The agent already succeeded. Leave the durable delivery pending and
-			// working so the next poll retries only the provider operation.
-			return err
+	err = m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers)
+	if err != nil {
+		if cur, ok, _ := m.store.Get(s.ID); !ok || cur.PendingDelivery == nil {
+			// Leave the comment cursor unadvanced and return to watching so the
+			// next tick retries the same answers. (With a pending delivery the
+			// agent already succeeded: leave it working so the next poll retries
+			// only the provider operation.)
+			m.releaseWorkspace(s)
+			_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
 		}
-		// Leave the comment cursor unadvanced and return to watching so the
-		// next tick retries the same answers.
-		m.releaseWorkspace(s)
-		_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
-		if le := agent.AsLimit(err); le != nil {
-			// Not a real failure: hold this agent and retry once it refreshes.
-			m.pauseForLimit(le, s.ID, agentName)
-			return nil
-		}
-		return err
 	}
-	return nil
+	m.finishWatchTask(s, "issue turn", err)
 }
 
 // pollIssues scans every provider for open issues carrying the configured

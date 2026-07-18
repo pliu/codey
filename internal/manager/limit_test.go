@@ -89,13 +89,13 @@ func TestPausedAgentSkipsPolling(t *testing.T) {
 
 	// Pause the agent; the comment must be ignored while paused.
 	m.gateFor("claude").pause(time.Now().Add(80 * time.Millisecond))
-	called := false
+	var called atomic.Bool
 	m.runAgentOverride = func(context.Context, string, string, string) (*agent.Result, error) {
-		called = true
+		called.Store(true)
 		return &agent.Result{SessionID: "cs-1", Result: "tweaked"}, nil
 	}
-	m.PollOnce()
-	if called {
+	pollAndWait(t, m)
+	if called.Load() {
 		t.Fatal("work unit must not run while the agent is paused")
 	}
 
@@ -103,12 +103,12 @@ func TestPausedAgentSkipsPolling(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		m.PollOnce()
-		if called {
+		if called.Load() {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !called {
+	if !called.Load() {
 		t.Fatal("work unit should run after the pause lifts")
 	}
 	waitStatus(t, st, s.ID, session.StatusWatching)

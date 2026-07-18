@@ -17,7 +17,7 @@ import (
 
 // startReview launches the one-shot review task for a pending review session.
 func (m *Manager) startReview(id string) {
-	m.launch(id, func(s session.Session) bool {
+	m.launch(id, true, func(s session.Session) bool {
 		return s.Mode == session.ModeReview && s.Status == session.StatusWorking
 	}, m.runReviewTask)
 }

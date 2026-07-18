@@ -10,30 +10,13 @@ import (
 	"github.com/pliu/codey/internal/session"
 )
 
-// startPendingDelivery launches a persisted post-agent continuation. The
-// per-session inflight flag prevents a retry from racing another turn, while
-// deliberately avoiding the agent gate: pushing and provider API calls do not
-// consume coding-agent quota or concurrency.
+// startPendingDelivery launches a persisted post-agent continuation. It runs
+// ungated (only the inflight dedup applies): pushing and provider API calls do
+// not consume coding-agent quota or concurrency.
 func (m *Manager) startPendingDelivery(id string) {
-	s, ok, err := m.store.Get(id)
-	if err != nil || !ok || s.Status != session.StatusWorking || s.PendingDelivery == nil {
-		return
-	}
-	m.inflightMu.Lock()
-	if m.inflight[id] {
-		m.inflightMu.Unlock()
-		return
-	}
-	m.inflight[id] = true
-	m.inflightMu.Unlock()
-	go func() {
-		defer func() {
-			m.inflightMu.Lock()
-			delete(m.inflight, id)
-			m.inflightMu.Unlock()
-		}()
-		m.runPendingDeliveryTask(id)
-	}()
+	m.launch(id, false, func(s session.Session) bool {
+		return s.Status == session.StatusWorking && s.PendingDelivery != nil
+	}, m.runPendingDeliveryTask)
 }
 
 func (m *Manager) runPendingDeliveryTask(id string) {

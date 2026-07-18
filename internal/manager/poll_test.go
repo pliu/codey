@@ -39,7 +39,7 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 		return &agent.Result{SessionID: "cs-1", Result: "Renamed as requested.", CostUSD: 0.02}, nil
 	}
 
-	m.PollOnce()
+	pollAndWait(t, m)
 	s2 := waitStatus(t, st, s.ID, session.StatusWatching)
 
 	if gotResume != "cs-1" {
@@ -84,7 +84,7 @@ func TestFeedbackAddressedAndPushed(t *testing.T) {
 		return nil, nil
 	}
 	fake.headSHA = s2.LastHeadSHA
-	m.PollOnce()
+	pollAndWait(t, m)
 	if called {
 		t.Fatal("already-handled feedback must not trigger another work unit")
 	}
@@ -111,12 +111,12 @@ func TestFeedbackCommentRetryDoesNotRerunAgent(t *testing.T) {
 		return &agent.Result{SessionID: "cs-1", Result: "Updated."}, nil
 	}
 
-	m.PollOnce()
+	pollAndWait(t, m)
 	pending := waitStatus(t, st, s.ID, session.StatusWorking)
 	if pending.PendingDelivery == nil || pending.PendingDelivery.Kind != session.PendingComment {
 		t.Fatalf("comment delivery not preserved: %+v", pending.PendingDelivery)
 	}
-	m.PollOnce()
+	pollAndWait(t, m)
 	cur := waitStatus(t, st, s.ID, session.StatusWatching)
 	if calls.Load() != 1 {
 		t.Fatalf("agent ran %d times, want 1", calls.Load())
@@ -161,7 +161,7 @@ func TestNonRetryablePushErrorCommentsAndAdvancesCursor(t *testing.T) {
 		return &agent.Result{SessionID: "cs-1", Result: "Added CI."}, nil
 	}
 
-	m.PollOnce()
+	pollAndWait(t, m)
 	cur := waitStatus(t, st, s.ID, session.StatusWatching)
 
 	if len(fake.posted) != 1 {
@@ -185,7 +185,7 @@ func TestNonRetryablePushErrorCommentsAndAdvancesCursor(t *testing.T) {
 		t.Fatalf("expected an error notification event, got %v", rec.types())
 	}
 
-	m.PollOnce()
+	pollAndWait(t, m)
 	if calls.Load() != 1 {
 		t.Fatalf("same feedback should not be retried after non-retryable push rejection, agent ran %d times", calls.Load())
 	}
@@ -355,7 +355,7 @@ func TestReviewCommentsBatchedUntilQuiet(t *testing.T) {
 	fake.feedback = []session.Feedback{
 		{Kind: "review_comment", Author: "alice", Body: "nit: rename", CreatedAt: time.Now().UTC().Add(-2 * time.Minute)},
 	}
-	m.PollOnce()
+	pollAndWait(t, m)
 	if called {
 		t.Fatal("a recent inline comment should be batched, not run immediately")
 	}
@@ -370,7 +370,7 @@ func TestReviewCommentsBatchedUntilQuiet(t *testing.T) {
 	fake.feedback = []session.Feedback{
 		{Kind: "review_comment", Author: "alice", Body: "nit: rename", CreatedAt: time.Now().UTC().Add(-(reviewCommentBatchWindow + time.Minute))},
 	}
-	m.PollOnce()
+	pollAndWait(t, m)
 	waitStatus(t, st, s.ID, session.StatusWatching)
 	if !called {
 		t.Fatal("an inline comment older than the batch window should run")
@@ -432,7 +432,7 @@ func TestCommentsFilteredByMarkerNotAuthor(t *testing.T) {
 		return &agent.Result{SessionID: "cs-1", Result: "Added a test."}, nil
 	}
 
-	m.PollOnce()
+	pollAndWait(t, m)
 	waitStatus(t, st, s.ID, session.StatusWatching)
 
 	if !strings.Contains(gotPrompt, "please add a test") {
@@ -544,7 +544,7 @@ func TestReviewTriggerInMiddleDoesNotDropEarlierComments(t *testing.T) {
 		return &agent.Result{SessionID: "cs-1", Result: "Fixed and tested."}, nil
 	}
 
-	m.PollOnce()
+	pollAndWait(t, m)
 	cur := waitStatus(t, st, s.ID, session.StatusWatching)
 
 	if !strings.Contains(gotPrompt, "please fix the typo in foo") {
@@ -582,7 +582,7 @@ func TestReviewTriggerStrippedFromMixedFeedbackPrompt(t *testing.T) {
 		return &agent.Result{SessionID: "cs-1", Result: "Renamed."}, nil
 	}
 
-	m.PollOnce()
+	pollAndWait(t, m)
 	cur := waitStatus(t, st, s.ID, session.StatusWatching)
 
 	if !strings.Contains(gotPrompt, "please rename the helper") {
@@ -650,7 +650,7 @@ func TestExternalCommitsReviewedNotModified(t *testing.T) {
 		return &agent.Result{SessionID: "cs-1", Result: "Looks fine; one suggestion about naming."}, nil
 	}
 
-	m.PollOnce()
+	pollAndWait(t, m)
 	s2 := waitStatus(t, st, s.ID, session.StatusWatching)
 
 	if !strings.Contains(gotPrompt, "Add extra file") || !strings.Contains(gotPrompt, "Review") {
@@ -686,7 +686,7 @@ func TestOwnCommitsNotReviewed(t *testing.T) {
 		return nil, nil
 	}
 
-	m.PollOnce()
+	pollAndWait(t, m)
 	s2 := waitStatus(t, st, s.ID, session.StatusWatching)
 
 	if called {
@@ -798,7 +798,7 @@ func TestRetryablePushExhaustsElapsedCapAndResumesOnLaterPoll(t *testing.T) {
 	// First poll: the agent runs, the push keeps failing past the elapsed cap,
 	// and PollOnce returns with the delivery still persisted — instead of
 	// blocking the poll loop until the push succeeds.
-	m.PollOnce()
+	pollAndWait(t, m)
 	cur, ok, err := st.Get(s.ID)
 	if err != nil || !ok {
 		t.Fatalf("get session: ok=%v err=%v", ok, err)

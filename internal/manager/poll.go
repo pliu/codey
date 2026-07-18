@@ -220,29 +220,50 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		return nil
 	}
 
-	// Gate the work unit: skip (and retry on a later poll, since cursors only
-	// advance on success) when no concurrency slot is free or the agent is
-	// paused for a usage limit. The work unit runs inline, so it counts against
-	// the cap alongside any initial tasks running in goroutines.
-	agentName := m.agentName(s)
-	g := m.gateFor(agentName)
-	if !g.acquire() {
-		return nil
-	}
-	defer g.release()
-	// On success, advance past actionable feedback and any review triggers in
+	// Launch the work unit in a goroutine through the agent gate: when no
+	// concurrency slot is free or the agent is paused for a usage limit this
+	// is a no-op and the same activity is rediscovered on a later poll
+	// (cursors only advance on success). Running asynchronously keeps a long
+	// agent turn from blocking the poll loop; the watching→working flip in
+	// runWorkUnit and launch's inflight dedup keep a later tick from
+	// double-processing the same activity while the unit runs.
+	//
+	// The cursor advances past actionable feedback and any review triggers in
 	// the same batch so a middle/trailing "/codey review" isn't left behind
 	// without skipping earlier reals (they were in promptFeedback this tick).
 	cursorFeedback := append(append([]session.Feedback{}, promptFeedback...), triggerFeedback...)
-	if err := m.runWorkUnit(ctx, prov, s, promptFeedback, cursorFeedback, newCommits, headSHA); err != nil {
-		if le := agent.AsLimit(err); le != nil {
-			// Not a real failure: hold this agent and retry once it refreshes.
-			m.pauseForLimit(le, s.ID, agentName)
-			return nil
-		}
-		return err
-	}
+	m.launch(s.ID, true, isWatching, func(string) {
+		m.finishWatchTask(s, "work unit",
+			m.runWorkUnit(ctx, prov, s, promptFeedback, cursorFeedback, newCommits, headSHA))
+	})
 	return nil
+}
+
+// isWatching is the launch ready filter for watch-driven tasks; the
+// watching→working flip inside the task re-guards atomically.
+func isWatching(s session.Session) bool { return s.Status == session.StatusWatching }
+
+// finishWatchTask applies the poll loop's error policy to an asynchronous
+// watch-driven task (a PR work unit or an issue answer turn): usage limits
+// pause the agent so the activity retries after the refresh, a vanished
+// PR/issue/repo fails the session, and any other failure is logged and
+// retried when a later poll rediscovers the same activity (cursors only
+// advance on success).
+func (m *Manager) finishWatchTask(s session.Session, kind string, err error) {
+	if err == nil {
+		return
+	}
+	if le := agent.AsLimit(err); le != nil {
+		// Not a real failure: hold this agent and retry once it refreshes.
+		m.pauseForLimit(le, s.ID, m.agentName(s))
+		return
+	}
+	if errors.Is(err, hosting.ErrNotFound) {
+		log.Printf("session %s: %s error, no longer exists: %v", s.ID, kind, err)
+		m.failPoll(s, err)
+		return
+	}
+	log.Printf("session %s: %s error, will retry: %v", s.ID, kind, err)
 }
 
 // splitReviewTriggerFeedback partitions PR feedback into comments the implement

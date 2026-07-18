@@ -84,7 +84,7 @@ func TestIssueClarifyThenImplement(t *testing.T) {
 		}
 		return &agent.Result{SessionID: "cs-1", Result: "Added the --verbose flag."}, nil
 	}
-	m.PollOnce()
+	pollAndWait(t, m)
 	s = waitStatus(t, st, s.ID, session.StatusWatching)
 
 	if resumeID != "cs-1" {
@@ -280,7 +280,7 @@ func TestIssueCommentsDuringInitialTurnAreNotSkipped(t *testing.T) {
 		secondPrompt = prompt
 		return &agent.Result{SessionID: "cs-1", Result: "Any preference on TTLs?"}, nil
 	}
-	m.PollOnce()
+	pollAndWait(t, m)
 	waitStatus(t, st, s.ID, session.StatusWatching)
 
 	if !strings.Contains(secondPrompt, "use redis") {
