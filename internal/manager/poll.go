@@ -375,7 +375,7 @@ func (m *Manager) completeFeedbackTurn(ctx context.Context, prov hosting.Provide
 	s.PendingDelivery = &pending
 	if err := m.deliverPending(ctx, prov, s); err != nil {
 		if pending.Push && gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
-			if err := m.handleNonRetryablePushError(ctx, prov, s, continuation.LastCheckedAt, continuation.HeadSHA, err); err != nil {
+			if err := m.handleNonRetryablePushError(ctx, s, continuation.LastCheckedAt, continuation.HeadSHA, err); err != nil {
 				return err
 			}
 			return nil
@@ -426,16 +426,8 @@ func nextPushBackoff(d time.Duration) time.Duration {
 	return next
 }
 
-func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.Provider, s session.Session, lastCheckedAt time.Time, headSHA string, pushErr error) error {
+func (m *Manager) handleNonRetryablePushError(ctx context.Context, s session.Session, lastCheckedAt time.Time, headSHA string, pushErr error) error {
 	msg := gitops.RedactToken(pushErr.Error())
-	body := "I couldn't push the changes for this turn because Git rejected the push with a non-retryable error.\n\n" +
-		"Git reported:\n\n```text\n" + textutil.Truncate(msg, 4000) + "\n```\n\n" +
-		"I won't retry this same activity automatically. After the authorization or repository policy issue is fixed, comment again to retrigger codey.\n\n" +
-		commentMarker
-	if err := prov.PostComment(ctx, s.Owner, s.Repo, s.PRNumber, body); err != nil {
-		return err
-	}
-
 	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
 		x.Status = session.StatusWatching
 		x.LastCheckedAt = lastCheckedAt
@@ -454,7 +446,8 @@ func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.
 	}
 	m.emit(ctx, s, session.EventError,
 		fmt.Sprintf("Push failed on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
-		"Git rejected the push with a non-retryable error. I posted the error on the PR and will wait for new activity before retrying.")
+		"Git rejected the push with a non-retryable error:\n\n"+textutil.Truncate(msg, 1500)+
+			"\n\nThis activity won't be retried automatically. After the authorization or repository policy issue is fixed, comment on the PR to retrigger codey.")
 	log.Printf("session %s: non-retryable push rejected on PR %s/%s#%d; advanced cursors and waiting for new activity",
 		s.ID, s.Owner, s.Repo, s.PRNumber)
 	return nil

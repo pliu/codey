@@ -136,7 +136,7 @@ func TestFeedbackCommentRetryDoesNotRerunAgent(t *testing.T) {
 	}
 }
 
-func TestNonRetryablePushErrorCommentsAndAdvancesCursor(t *testing.T) {
+func TestNonRetryablePushErrorNotifiesAndAdvancesCursor(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st, rec := newTestManagerN(t, fake)
 	s := startSession(t, m, st)
@@ -164,13 +164,8 @@ func TestNonRetryablePushErrorCommentsAndAdvancesCursor(t *testing.T) {
 	pollAndWait(t, m)
 	cur := waitStatus(t, st, s.ID, session.StatusWatching)
 
-	if len(fake.posted) != 1 {
-		t.Fatalf("expected one PR comment with the push error, got %d", len(fake.posted))
-	}
-	if !strings.Contains(fake.posted[0], "non-retryable error") ||
-		!strings.Contains(fake.posted[0], "without `workflow` scope") ||
-		!strings.Contains(fake.posted[0], commentMarker) {
-		t.Fatalf("push error comment missing details or marker:\n%s", fake.posted[0])
+	if len(fake.posted) != 0 {
+		t.Fatalf("push errors notify via the event channel only, but a PR comment was posted: %v", fake.posted)
 	}
 	if !cur.LastCheckedAt.After(commentAt) {
 		t.Fatal("comment cursor should advance past the handled feedback")
@@ -183,6 +178,17 @@ func TestNonRetryablePushErrorCommentsAndAdvancesCursor(t *testing.T) {
 	}
 	if !slices.Contains(rec.types(), session.EventError) {
 		t.Fatalf("expected an error notification event, got %v", rec.types())
+	}
+	rec.mu.Lock()
+	var errMessage string
+	for _, e := range rec.events {
+		if e.Type == session.EventError {
+			errMessage = e.Message
+		}
+	}
+	rec.mu.Unlock()
+	if !strings.Contains(errMessage, "without `workflow` scope") {
+		t.Fatalf("error event should carry the git error detail, got %q", errMessage)
 	}
 
 	pollAndWait(t, m)
