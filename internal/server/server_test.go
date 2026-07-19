@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -184,6 +185,15 @@ func TestRerunSession(t *testing.T) {
 }
 
 func TestListAgents(t *testing.T) {
+	// The registry probes PATH for agent CLIs when it is built (and the server
+	// re-probes periodically); pin PATH to a dir holding only a fake `claude`
+	// so discovery is deterministic.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
 	h, _ := newTestServer(t)
 	w := do(t, h, "GET", "/api/agents", "")
 	if w.Code != http.StatusOK {
@@ -196,8 +206,10 @@ func TestListAgents(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Default != "claude" || len(resp.Agents) != 3 {
-		t.Fatalf("agents response = %+v", resp)
+	// Only the discovered agents are listed; codex and grok have no CLI on the
+	// pinned PATH.
+	if resp.Default != "claude" || len(resp.Agents) != 1 || resp.Agents[0] != "claude" {
+		t.Fatalf("agents response = %+v, want agents [claude], default claude", resp)
 	}
 }
 

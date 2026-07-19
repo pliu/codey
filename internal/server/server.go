@@ -134,7 +134,7 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 
 	mux.HandleFunc("GET /api/agents", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"agents":  m.AgentNames(),
+			"agents":  m.AvailableAgentNames(),
 			"default": m.DefaultAgentName(),
 		})
 	})

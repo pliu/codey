@@ -20,6 +20,9 @@ var _ Agent = ClaudeCode{}
 
 func (ClaudeCode) Name() string { return "claude" }
 
+// Available reports whether the `claude` CLI is installed on this host.
+func (ClaudeCode) Available() bool { return cliInstalled("claude") }
+
 // claudeResult is the JSON the Claude Code CLI prints with --output-format json.
 type claudeResult struct {
 	Subtype      string  `json:"subtype"`

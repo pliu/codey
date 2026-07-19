@@ -20,6 +20,9 @@ var _ Agent = Grok{}
 
 func (Grok) Name() string { return "grok" }
 
+// Available reports whether the `grok` CLI is installed on this host.
+func (Grok) Available() bool { return cliInstalled("grok") }
+
 // grokResult is the JSON the Grok CLI prints with --output-format json.
 // Success objects carry text/sessionId; failures use type "error" with message.
 type grokResult struct {
