@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"time"
 
@@ -51,16 +50,7 @@ func main() {
 		log.Fatalf("DEFAULT_AGENT: %v", err)
 	}
 	log.Printf("agents: %v available of %v (default %q)", agents.Available(), agents.Names(), agents.Default())
-	go func() {
-		prev := agents.Available()
-		for range time.Tick(time.Minute) {
-			cur := agents.Refresh()
-			if !slices.Equal(cur, prev) {
-				log.Printf("agents: available set changed %v -> %v", prev, cur)
-				prev = cur
-			}
-		}
-	}()
+	agents.AutoRefresh(time.Minute)
 
 	mgr := manager.New(st, registry, agents, buildNotifier(), cfg)
 

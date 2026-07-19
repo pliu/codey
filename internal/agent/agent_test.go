@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // stubBin puts a fake executable named `name` on PATH that runs `script`.
@@ -72,6 +73,24 @@ func TestRegistryAvailability(t *testing.T) {
 	}
 	if got := r.Available(); !slices.Equal(got, []string{"claude", "grok"}) {
 		t.Fatalf("Available = %v, want [claude grok]", got)
+	}
+}
+
+// TestAutoRefresh covers the registry's own refresh loop: a CLI installed
+// after startup is discovered without an explicit Refresh call.
+func TestAutoRefresh(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // start with no agent CLIs installed
+	r := NewRegistry("claude", ClaudeCode{}, Codex{}, Grok{})
+	stop := r.AutoRefresh(5 * time.Millisecond)
+	defer stop()
+
+	stubBin(t, "grok", "exit 0")
+	deadline := time.Now().Add(5 * time.Second)
+	for !r.IsAvailable("grok") {
+		if time.Now().After(deadline) {
+			t.Fatal("AutoRefresh never discovered the newly installed grok CLI")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

@@ -291,10 +291,10 @@ func (m *Manager) updateUnlessTerminal(id string, fn func(*session.Session)) (bo
 	return updated, err
 }
 
-// AgentNames returns all configured agent names; AvailableAgentNames returns
-// the subset discovered on this host; DefaultAgentName returns the default.
-// All back the GET /api/agents endpoint.
-func (m *Manager) AgentNames() []string          { return m.agents.Names() }
+// AvailableAgentNames returns the agent names discovered on this host.
+// DefaultAgentName returns the default. Both back the GET /api/agents
+// endpoint, which deliberately omits undiscovered agents: they can't take
+// sessions, so clients have no use for them.
 func (m *Manager) AvailableAgentNames() []string { return m.agents.Available() }
 func (m *Manager) DefaultAgentName() string      { return m.agents.Default() }
 

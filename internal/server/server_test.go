@@ -200,18 +200,16 @@ func TestListAgents(t *testing.T) {
 		t.Fatalf("GET /api/agents = %d", w.Code)
 	}
 	var resp struct {
-		Agents    []string `json:"agents"`
-		Available []string `json:"available"`
-		Default   string   `json:"default"`
+		Agents  []string `json:"agents"`
+		Default string   `json:"default"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Default != "claude" || len(resp.Agents) != 3 {
-		t.Fatalf("agents response = %+v", resp)
-	}
-	if len(resp.Available) != 1 || resp.Available[0] != "claude" {
-		t.Fatalf("available = %v, want [claude]", resp.Available)
+	// Only the discovered agents are listed; codex and grok have no CLI on the
+	// pinned PATH.
+	if resp.Default != "claude" || len(resp.Agents) != 1 || resp.Agents[0] != "claude" {
+		t.Fatalf("agents response = %+v, want agents [claude], default claude", resp)
 	}
 }
 

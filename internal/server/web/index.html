@@ -495,10 +495,10 @@ async function loadAgents() {
     const sel = $("agent");
     // The empty-valued "Auto" option leaves the agent unspecified, so the server
     // picks one at random from the available agents (CLI discovered on the host
-    // and not currently paused on a usage limit). Only discovered agents are
-    // offered explicitly.
+    // and not currently paused on a usage limit). /api/agents only lists agents
+    // discovered on the host, so the dropdown never offers one that can't run.
     const opts = ['<option value="" selected>Auto (random available)</option>'];
-    for (const a of (data.available || data.agents || [])) {
+    for (const a of (data.agents || [])) {
       opts.push(`<option value="${esc(a)}">${esc(a)}</option>`);
     }
     sel.innerHTML = opts.join("");

@@ -8,9 +8,12 @@ package agent
 import (
 	"context"
 	"fmt"
+	"log"
 	"os/exec"
+	"slices"
 	"sort"
 	"sync"
+	"time"
 )
 
 // Result is the outcome of one agent turn.
@@ -76,6 +79,33 @@ func (r *Registry) Refresh() []string {
 	r.available = available
 	r.mu.Unlock()
 	return r.Available()
+}
+
+// AutoRefresh re-probes availability every interval in a background
+// goroutine — like a config reloader, so installing or removing an agent CLI
+// is picked up without a restart — and logs whenever the available set
+// changes. It returns a function that stops the loop; the server runs it for
+// the life of the process and never calls it.
+func (r *Registry) AutoRefresh(interval time.Duration) (stop func()) {
+	ticker := time.NewTicker(interval)
+	done := make(chan struct{})
+	go func() {
+		defer ticker.Stop()
+		prev := r.Available()
+		for {
+			select {
+			case <-ticker.C:
+				cur := r.Refresh()
+				if !slices.Equal(cur, prev) {
+					log.Printf("agents: available set changed %v -> %v", prev, cur)
+					prev = cur
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	return func() { close(done) }
 }
 
 // Available returns the names of the agents available on this host as of the
