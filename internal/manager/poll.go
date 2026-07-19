@@ -47,12 +47,8 @@ func (m *Manager) failPoll(s session.Session, err error) {
 	if !updated {
 		return
 	}
-	ref := s.PRNumber
-	if ref == 0 {
-		ref = s.IssueNumber
-	}
 	m.emit(context.Background(), s, session.EventError,
-		fmt.Sprintf("Session failed: %s/%s #%d", s.Owner, s.Repo, ref), msg)
+		fmt.Sprintf("Session failed: %s/%s #%d", s.Owner, s.Repo, sessionRef(s)), msg)
 }
 
 // PollOnce checks every watched session for merge/close, new comments, and

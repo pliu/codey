@@ -88,8 +88,14 @@ func NewSQLite(path string) (*SQLite, error) {
 // backfill needs to run.
 const (
 	schemaVersionKey = "schema_version"
-	schemaVersion    = "2"
+	schemaVersion    = "3"
 )
+
+// createdAtFormat is RFC 3339 with fixed-width nanoseconds. Unlike
+// time.RFC3339Nano, which trims trailing zeros, every UTC timestamp renders at
+// the same width, so the lexicographic ORDER BY on created_at matches
+// chronological order at sub-second precision.
+const createdAtFormat = "2006-01-02T15:04:05.000000000Z07:00"
 
 func (st *SQLite) migrate() error {
 	for _, c := range []struct {
@@ -118,8 +124,16 @@ func (st *SQLite) migrate() error {
 	}
 	// Version 1 introduced the extracted session columns. A database without a
 	// recorded version still needs that original backfill before later migrations.
-	if ver != "1" && ver != schemaVersion {
+	if ver == "" {
 		if err := st.backfillSessionColumns(); err != nil {
+			return err
+		}
+	}
+	// Version 3 rewrote created_at in the fixed-width createdAtFormat; earlier
+	// versions stored RFC3339Nano, whose trimmed trailing zeros break the
+	// lexicographic ORDER BY for timestamps within the same second.
+	if ver != schemaVersion {
+		if err := st.normalizeCreatedAt(); err != nil {
 			return err
 		}
 	}
@@ -210,6 +224,40 @@ func (st *SQLite) backfillSessionColumns() error {
 	return nil
 }
 
+// normalizeCreatedAt rewrites created_at values into createdAtFormat. Rows are
+// collected before updating because the single connection is held until the
+// read finishes.
+func (st *SQLite) normalizeCreatedAt() error {
+	rows, err := st.db.Query(`SELECT id, created_at FROM sessions`)
+	if err != nil {
+		return fmt.Errorf("normalize created_at: %w", err)
+	}
+	defer rows.Close()
+	updates := map[string]string{}
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			return err
+		}
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return fmt.Errorf("parse session %s created_at during normalization: %w", id, err)
+		}
+		if formatted := t.UTC().Format(createdAtFormat); formatted != raw {
+			updates[id] = formatted
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for id, formatted := range updates {
+		if _, err := st.db.Exec(`UPDATE sessions SET created_at = ? WHERE id = ?`, formatted, id); err != nil {
+			return fmt.Errorf("normalize session %s created_at: %w", id, err)
+		}
+	}
+	return nil
+}
+
 func (st *SQLite) List() ([]session.Session, error) {
 	rows, err := st.db.Query(`SELECT data FROM sessions ORDER BY created_at, id`)
 	if err != nil {
@@ -276,7 +324,7 @@ func (st *SQLite) Put(s session.Session) error {
 	_, err = st.db.Exec(`
 		INSERT INTO sessions (id, data, created_at, provider, owner, repo, issue_number, review_trigger_comment_id)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		s.ID, string(data), s.CreatedAt.UTC().Format(time.RFC3339Nano),
+		s.ID, string(data), s.CreatedAt.UTC().Format(createdAtFormat),
 		nullString(s.Provider), nullString(s.Owner), nullString(s.Repo), nullIssueNumber(s), nullReviewTriggerID(s))
 	if err != nil {
 		return fmt.Errorf("put session %s: %w", s.ID, err)

@@ -153,7 +153,7 @@ func TestInitialLimitResumesConversationAndWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runs) != 2 || runs[1].ResumeAgentSessionID != "initial-resume" || runs[1].Prompt != continuationPrompt {
+	if len(runs) != 2 || runs[1].ResumeAgentSessionID != "initial-resume" || runs[1].Prompt != continuationPrompt(*checkpoint.PendingAgentRun) {
 		t.Fatalf("continuation agent runs = %+v", runs)
 	}
 }

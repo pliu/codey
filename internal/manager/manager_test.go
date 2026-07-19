@@ -1333,10 +1333,35 @@ func TestTitleFromPrompt(t *testing.T) {
 		{"first line\nsecond line", "first line"},
 		{"  padded  ", "padded"},
 		{strings.Repeat("x", 80), strings.Repeat("x", 67) + "..."},
+		// 2-byte runes: the 67-byte cut lands mid-rune and must back up to a
+		// rune boundary instead of emitting invalid UTF-8.
+		{strings.Repeat("é", 40), strings.Repeat("é", 33) + "..."},
 	}
 	for _, c := range cases {
 		if got := titleFromPrompt(c.in); got != c.want {
 			t.Errorf("titleFromPrompt(%q) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+func TestCloseSessionLeavesReviewedSessionTerminal(t *testing.T) {
+	m, st := newTestManager(t, &fakeProvider{})
+	now := time.Now().UTC()
+	if err := st.Put(session.Session{
+		ID: "rev-done", Mode: session.ModeReview, Provider: "fake",
+		Owner: "owner", Repo: "repo", PRNumber: 4,
+		Status: session.StatusReviewed, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CloseSession("rev-done"); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	s, _, err := st.Get("rev-done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Status != session.StatusReviewed {
+		t.Fatalf("closing a reviewed session changed status to %q; terminal states must be preserved", s.Status)
 	}
 }

@@ -88,20 +88,36 @@ func (m *Manager) deliverPending(ctx context.Context, prov hosting.Provider, s s
 	}
 }
 
+// finishDelivery consumes a completed delivery: the guarded update applies the
+// delivery's cursor/PR fields, flips working → watching, and clears the error
+// counters and pending payload; the workspace is then released. It reports
+// whether the update applied, so callers only notify for the attempt that
+// actually completed the delivery.
+func (m *Manager) finishDelivery(s session.Session, apply func(*session.Session)) (bool, error) {
+	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
+		apply(x)
+		x.Status = session.StatusWatching
+		x.ConsecutiveErrors = 0
+		x.Error = ""
+		x.PendingDelivery = nil
+	})
+	if err != nil || !updated {
+		return updated, err
+	}
+	m.releaseWorkspace(s)
+	return true, nil
+}
+
 func (m *Manager) deliverOpenPR(ctx context.Context, prov hosting.Provider, s session.Session, pending session.PendingDelivery) error {
 	num, url, err := prov.CreatePR(ctx, s.Owner, s.Repo, pending.Title, pending.Body, s.Branch, s.BaseBranch)
 	if err != nil {
 		return err
 	}
-	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
+	updated, err := m.finishDelivery(s, func(x *session.Session) {
 		x.PRNumber = num
 		x.PRURL = url
-		x.Status = session.StatusWatching
 		x.LastHeadSHA = pending.HeadSHA
 		x.LastCheckedAt = time.Now().UTC()
-		x.ConsecutiveErrors = 0
-		x.Error = ""
-		x.PendingDelivery = nil
 	})
 	if err != nil {
 		return err
@@ -109,7 +125,6 @@ func (m *Manager) deliverOpenPR(ctx context.Context, prov hosting.Provider, s se
 	if !updated {
 		return nil
 	}
-	m.releaseWorkspace(s)
 	s.PRNumber, s.PRURL = num, url
 	if s.IssueNumber != 0 {
 		m.emit(ctx, s, session.EventPROpened,
@@ -136,15 +151,11 @@ func (m *Manager) deliverComment(ctx context.Context, prov hosting.Provider, s s
 	if err := prov.PostComment(ctx, s.Owner, s.Repo, target, pending.Body); err != nil {
 		return err
 	}
-	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
-		x.Status = session.StatusWatching
+	updated, err := m.finishDelivery(s, func(x *session.Session) {
 		x.LastCheckedAt = pending.LastCheckedAt
 		if pending.LastHeadSHA != "" {
 			x.LastHeadSHA = pending.LastHeadSHA
 		}
-		x.ConsecutiveErrors = 0
-		x.Error = ""
-		x.PendingDelivery = nil
 	})
 	if err != nil {
 		return err
@@ -152,7 +163,6 @@ func (m *Manager) deliverComment(ctx context.Context, prov hosting.Provider, s s
 	if !updated {
 		return nil
 	}
-	m.releaseWorkspace(s)
 	if s.PRNumber != 0 {
 		m.emit(ctx, s, session.EventReplied,
 			fmt.Sprintf("Replied on %s/%s #%d", s.Owner, s.Repo, s.PRNumber), pending.Summary)
@@ -172,7 +182,10 @@ func (m *Manager) deliverReview(ctx context.Context, prov hosting.Provider, s se
 		return err
 	}
 	if !exists {
-		if err := prov.PostReview(ctx, s.Owner, s.Repo, s.PRNumber, pending.HeadSHA, pending.Review); err != nil {
+		if pending.Review == nil {
+			return fmt.Errorf("session %s: pending review delivery has no review payload", s.ID)
+		}
+		if err := prov.PostReview(ctx, s.Owner, s.Repo, s.PRNumber, pending.HeadSHA, *pending.Review); err != nil {
 			return err
 		}
 	}

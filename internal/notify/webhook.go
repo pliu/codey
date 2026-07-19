@@ -20,8 +20,13 @@ type Webhook struct {
 
 var _ Notifier = (*Webhook)(nil)
 
+// webhookClient is shared by all Webhook notifiers: the manager constructs one
+// per event for per-session webhooks, and a shared client reuses connections
+// instead of building a new pool each time.
+var webhookClient = &http.Client{Timeout: 10 * time.Second}
+
 func NewWebhook(rawURL string) *Webhook {
-	return &Webhook{url: rawURL, client: &http.Client{Timeout: 10 * time.Second}}
+	return &Webhook{url: rawURL, client: webhookClient}
 }
 
 func (w *Webhook) Notify(ctx context.Context, e session.Event) {

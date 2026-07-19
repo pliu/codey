@@ -57,8 +57,11 @@ func main() {
 	go func() {
 		ticker := time.NewTicker(cfg.PollInterval)
 		defer ticker.Stop()
-		for range ticker.C {
+		// Poll immediately so a restart picks up pending work without waiting
+		// out the first interval.
+		for {
 			mgr.PollOnce()
+			<-ticker.C
 		}
 	}()
 

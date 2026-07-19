@@ -292,3 +292,66 @@ func TestSQLiteIssueClaimIsUnique(t *testing.T) {
 		t.Fatalf("claim same issue number in another repo: %v", err)
 	}
 }
+
+func TestSQLiteListOrdersSubSecondCreations(t *testing.T) {
+	st := newTestStore(t, filepath.Join(t.TempDir(), "s.db"))
+	base := time.Date(2026, 7, 18, 10, 0, 0, 0, time.UTC)
+	// Under the old RFC3339Nano formatting the flat second ("…00Z") sorted
+	// lexicographically after "…00.5Z"; the fixed-width format must not.
+	for _, s := range []session.Session{
+		{ID: "late", Status: session.StatusWorking, CreatedAt: base.Add(500 * time.Millisecond)},
+		{ID: "early", Status: session.StatusWorking, CreatedAt: base},
+	} {
+		if err := st.Put(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := st.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].ID != "early" || list[1].ID != "late" {
+		t.Fatalf("List = [%s %s], want [early late]", list[0].ID, list[1].ID)
+	}
+}
+
+func TestSQLiteMigrationNormalizesCreatedAt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.db")
+	st := newTestStore(t, path)
+	base := time.Date(2026, 7, 18, 10, 0, 0, 0, time.UTC)
+	for _, s := range []session.Session{
+		{ID: "late", Status: session.StatusWorking, CreatedAt: base.Add(500 * time.Millisecond)},
+		{ID: "early", Status: session.StatusWorking, CreatedAt: base},
+	} {
+		if err := st.Put(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Rewrite the rows as a version-2 database stored them: trimmed
+	// RFC3339Nano timestamps, which misorder within a second.
+	for id, ts := range map[string]time.Time{
+		"late":  base.Add(500 * time.Millisecond),
+		"early": base,
+	} {
+		if _, err := st.db.Exec(`UPDATE sessions SET created_at = ? WHERE id = ?`,
+			ts.Format(time.RFC3339Nano), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PutMeta(schemaVersionKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	st2 := newTestStore(t, path)
+	list, err := st2.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].ID != "early" || list[1].ID != "late" {
+		t.Fatalf("List after migration = [%s %s], want [early late]", list[0].ID, list[1].ID)
+	}
+	if v, _, err := st2.GetMeta(schemaVersionKey); err != nil || v != schemaVersion {
+		t.Fatalf("schema version after migration = %q err=%v, want %q", v, err, schemaVersion)
+	}
+}

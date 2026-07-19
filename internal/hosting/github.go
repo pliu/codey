@@ -282,14 +282,10 @@ func (c *GitHub) PostReview(ctx context.Context, owner, repo string, number int,
 		Event:    github.Ptr("COMMENT"),
 	}
 	for _, cm := range review.Comments {
-		side := strings.ToUpper(strings.TrimSpace(cm.Side))
-		if side == "" {
-			side = "RIGHT"
-		}
 		req.Comments = append(req.Comments, &github.DraftReviewComment{
 			Path: github.Ptr(cm.Path),
 			Line: github.Ptr(cm.Line),
-			Side: github.Ptr(side),
+			Side: github.Ptr(cm.Side),
 			Body: github.Ptr(cm.Body),
 		})
 	}
@@ -322,21 +318,20 @@ func (c *GitHub) ReviewWithMarkerExists(ctx context.Context, owner, repo string,
 	return found, nil
 }
 
-// ListFeedbackSince gathers issue comments, inline review comments, and review
-// bodies on a PR that were created strictly after `since`, sorted oldest first.
-func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Feedback, error) {
+// listIssueComments returns the top-level conversation (issue) comments on an
+// issue or PR created strictly after since, in API order. Shared by PR
+// feedback and issue-answer polling.
+func (c *GitHub) listIssueComments(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Feedback, error) {
 	var out []session.Feedback
-
-	// Top-level PR conversation comments (issue comments).
-	icOpts := &github.IssueListCommentsOptions{
+	opts := &github.IssueListCommentsOptions{
 		Since:       github.Ptr(since),
 		ListOptions: github.ListOptions{PerPage: 100},
 	}
 	err := paginate(func(page int) (*github.Response, error) {
-		icOpts.Page = page
-		comments, resp, err := c.gh.Issues.ListComments(ctx, owner, repo, number, icOpts)
+		opts.Page = page
+		comments, resp, err := c.gh.Issues.ListComments(ctx, owner, repo, number, opts)
 		if err != nil {
-			return nil, fmt.Errorf("list PR comments: %w", err)
+			return nil, fmt.Errorf("list comments: %w", err)
 		}
 		for _, cm := range comments {
 			if !cm.GetCreatedAt().Time.After(since) {
@@ -351,6 +346,17 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 		}
 		return resp, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListFeedbackSince gathers issue comments, inline review comments, and review
+// bodies on a PR that were created strictly after `since`, sorted oldest first.
+func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Feedback, error) {
+	// Top-level PR conversation comments (issue comments).
+	out, err := c.listIssueComments(ctx, owner, repo, number, since)
 	if err != nil {
 		return nil, err
 	}
@@ -525,7 +531,7 @@ func parsePatchRightLines(patch string) map[int]bool {
 	lines := map[int]bool{}
 	rightLine := 0
 	inHunk := false
-	for _, line := range strings.Split(patch, "\n") {
+	for line := range strings.SplitSeq(patch, "\n") {
 		if m := patchHunkRe.FindStringSubmatch(line); m != nil {
 			n, err := strconv.Atoi(m[1])
 			if err != nil {
@@ -567,30 +573,7 @@ func (c *GitHub) IssueState(ctx context.Context, owner, repo string, number int)
 }
 
 func (c *GitHub) ListIssueCommentsSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Feedback, error) {
-	var out []session.Feedback
-	opts := &github.IssueListCommentsOptions{
-		Since:       github.Ptr(since),
-		ListOptions: github.ListOptions{PerPage: 100},
-	}
-	err := paginate(func(page int) (*github.Response, error) {
-		opts.Page = page
-		comments, resp, err := c.gh.Issues.ListComments(ctx, owner, repo, number, opts)
-		if err != nil {
-			return nil, fmt.Errorf("list issue comments: %w", err)
-		}
-		for _, cm := range comments {
-			if !cm.GetCreatedAt().Time.After(since) {
-				continue
-			}
-			out = append(out, session.Feedback{
-				Kind:      session.KindComment,
-				Author:    cm.GetUser().GetLogin(),
-				Body:      cm.GetBody(),
-				CreatedAt: cm.GetCreatedAt().Time,
-			})
-		}
-		return resp, nil
-	})
+	out, err := c.listIssueComments(ctx, owner, repo, number, since)
 	if err != nil {
 		return nil, err
 	}

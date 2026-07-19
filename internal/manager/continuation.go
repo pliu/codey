@@ -12,7 +12,18 @@ import (
 	"github.com/pliu/codey/internal/session"
 )
 
-const continuationPrompt = `Continue the interrupted task from where you left off. Inspect the current workspace and preserve work already completed. Finish the original task, then provide the final response in the format originally requested.`
+const continuationInstructions = `Continue the interrupted task from where you left off. Inspect the current workspace and preserve work already completed. Finish the original task, then provide the final response in the format originally requested.`
+
+// continuationPrompt builds the prompt for resuming an interrupted turn. The
+// original request is restated because a usage limit can cut the run off
+// before the agent ever received it (the CLI may fail at startup), leaving the
+// resumed conversation with no record of what this turn was meant to do.
+func continuationPrompt(pending session.PendingAgentRun) string {
+	if pending.OriginalPrompt == "" {
+		return continuationInstructions
+	}
+	return continuationInstructions + "\n\nFor reference, the original request for the interrupted turn was:\n\n" + pending.OriginalPrompt
+}
 
 func (m *Manager) checkpointAgentLimit(s session.Session, pending session.PendingAgentRun, res *agent.Result, resumeID string) (bool, error) {
 	agentSessionID := resumeID
@@ -65,17 +76,12 @@ func (m *Manager) runPendingAgentTask(id string) {
 		return
 	}
 	if pending.Kind == session.PendingAgentReview {
-		state, headSHA, infoErr := prov.PRInfo(ctx, s.Owner, s.Repo, s.PRNumber)
-		if infoErr != nil {
-			m.failTask(ctx, id, "agent continuation", "Agent continuation failed", infoErr)
+		proceed, guardErr := m.reviewStillCurrent(ctx, prov, s, pending)
+		if guardErr != nil {
+			m.failTask(ctx, id, "agent continuation", "Agent continuation failed", guardErr)
 			return
 		}
-		if state != hosting.PROpen {
-			m.finish(s, session.StatusClosed)
-			return
-		}
-		if headSHA != pending.HeadSHA {
-			m.abandonAgentContinuation(s, "pull request head changed while the review was paused")
+		if !proceed {
 			return
 		}
 	}
@@ -87,7 +93,7 @@ func (m *Manager) runPendingAgentTask(id string) {
 			return
 		}
 		cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
-		res, err = m.runAgent(cctx, s, pending.Kind, s.Workspace, continuationPrompt, pending.AgentSessionID)
+		res, err = m.runAgent(cctx, s, pending.Kind, s.Workspace, continuationPrompt(pending), pending.AgentSessionID)
 		cancel()
 		if err != nil {
 			if le := agent.AsLimit(err); le != nil {
@@ -152,17 +158,11 @@ func (m *Manager) completeAgentContinuation(ctx context.Context, prov hosting.Pr
 	case session.PendingAgentFeedback:
 		return m.completeFeedbackTurn(ctx, prov, s, res, pending)
 	case session.PendingAgentReview:
-		state, headSHA, err := prov.PRInfo(ctx, s.Owner, s.Repo, s.PRNumber)
-		if err != nil {
+		// Re-check even though runPendingAgentTask guarded before the agent ran:
+		// the PR may have closed or gained commits during the (long) agent turn.
+		proceed, err := m.reviewStillCurrent(ctx, prov, s, pending)
+		if err != nil || !proceed {
 			return err
-		}
-		if state != hosting.PROpen {
-			m.finish(s, session.StatusClosed)
-			return nil
-		}
-		if headSHA != pending.HeadSHA {
-			m.abandonAgentContinuation(s, "pull request head changed while the review was paused")
-			return nil
 		}
 		diffLines, err := prov.PRDiffLines(ctx, s.Owner, s.Repo, s.PRNumber)
 		if err != nil {
@@ -172,6 +172,25 @@ func (m *Manager) completeAgentContinuation(ctx context.Context, prov hosting.Pr
 	default:
 		return fmt.Errorf("unknown pending agent run kind %q", pending.Kind)
 	}
+}
+
+// reviewStillCurrent re-checks that a paused review's PR is still open at the
+// same head. When it isn't, the session is finished (PR closed) or the
+// continuation abandoned (head moved), and proceed is false.
+func (m *Manager) reviewStillCurrent(ctx context.Context, prov hosting.Provider, s session.Session, pending session.PendingAgentRun) (proceed bool, err error) {
+	state, headSHA, err := prov.PRInfo(ctx, s.Owner, s.Repo, s.PRNumber)
+	if err != nil {
+		return false, err
+	}
+	if state != hosting.PROpen {
+		m.finish(s, session.StatusClosed)
+		return false, nil
+	}
+	if headSHA != pending.HeadSHA {
+		m.abandonAgentContinuation(s, "pull request head changed while the review was paused")
+		return false, nil
+	}
+	return true, nil
 }
 
 func workspaceCanResume(workspace string) bool {

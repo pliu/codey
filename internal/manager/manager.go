@@ -713,20 +713,32 @@ func isDuplicateClaim(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unique")
 }
 
+// sessionRef is the number a notification should reference: the PR once one
+// exists, otherwise the triggering issue.
+func sessionRef(s session.Session) int {
+	if s.PRNumber != 0 {
+		return s.PRNumber
+	}
+	return s.IssueNumber
+}
+
 func (m *Manager) finish(s session.Session, status session.Status) {
 	m.releaseWorkspace(s)
-	_ = m.store.Update(s.ID, func(x *session.Session) {
+	updated, _ := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 		x.Status = status
 		x.PendingAgentRun = nil
 		x.PendingDelivery = nil
 	})
+	if !updated {
+		return
+	}
 	switch status {
 	case session.StatusMerged:
 		m.emit(context.Background(), s, session.EventMerged,
 			fmt.Sprintf("Merged: %s/%s #%d", s.Owner, s.Repo, s.PRNumber), "The pull request was merged; session closed.")
 	case session.StatusClosed:
 		m.emit(context.Background(), s, session.EventClosed,
-			fmt.Sprintf("Closed: %s/%s #%d", s.Owner, s.Repo, s.PRNumber), "The session was closed.")
+			fmt.Sprintf("Closed: %s/%s #%d", s.Owner, s.Repo, sessionRef(s)), "The session was closed.")
 	}
 }
 
@@ -765,14 +777,7 @@ func (m *Manager) Rerun(id string) error {
 		return err
 	}
 	if !updated {
-		cur, ok, err := m.store.Get(id)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("session %s not found", id)
-		}
-		return fmt.Errorf("session %s is %s, not error; nothing to rerun", id, cur.Status)
+		return fmt.Errorf("session %s left the error state concurrently; nothing to rerun", id)
 	}
 	return nil
 }
@@ -789,62 +794,43 @@ func (m *Manager) Rerun(id string) error {
 // (used by Rerun to clear error fields atomically). The boolean is whether that
 // update matched s.Status and applied; store errors are returned to the caller.
 func (m *Manager) resume(s session.Session, before func(*session.Session)) (bool, error) {
-	apply := func(next session.Status) (bool, error) {
-		return m.updateIfStatus(s.ID, s.Status, func(x *session.Session) {
-			if before != nil {
-				before(x)
-			}
-			x.Status = next
-		})
-	}
+	// Pick the next status and, for working states, the task to relaunch;
+	// watching states need no task — the poller rediscovers the activity.
+	next := session.StatusWorking
+	var start func(string)
 	switch {
 	case s.PendingAgentRun != nil:
 		log.Printf("session %s: resuming interrupted %s agent run", s.ID, s.PendingAgentRun.Kind)
-		updated, err := apply(session.StatusWorking)
-		if err != nil {
-			return false, err
-		}
-		if updated {
-			m.startPendingAgentRun(s.ID)
-		}
-		return updated, nil
+		start = m.startPendingAgentRun
 	case s.PendingDelivery != nil:
 		log.Printf("session %s: resuming pending %s delivery", s.ID, s.PendingDelivery.Kind)
-		updated, err := apply(session.StatusWorking)
-		if err != nil {
-			return false, err
-		}
-		if updated {
-			m.startPendingDelivery(s.ID)
-		}
-		return updated, nil
+		start = m.startPendingDelivery
 	case s.Mode == session.ModeReview:
 		log.Printf("session %s: resuming PR review task", s.ID)
-		updated, err := apply(session.StatusWorking)
-		if err != nil {
-			return false, err
-		}
-		if updated {
-			m.startReview(s.ID)
-		}
-		return updated, nil
+		start = m.startReview
 	case s.PRNumber != 0:
 		log.Printf("session %s: resuming work unit via watching", s.ID)
-		return apply(session.StatusWatching)
+		next = session.StatusWatching
 	case s.IssueNumber != 0 && s.AgentSessionID != "":
 		log.Printf("session %s: resuming issue turn via watching", s.ID)
-		return apply(session.StatusWatching)
+		next = session.StatusWatching
 	default:
 		log.Printf("session %s: (re)starting initial task", s.ID)
-		updated, err := apply(session.StatusWorking)
-		if err != nil {
-			return false, err
-		}
-		if updated {
-			m.startInitial(s.ID)
-		}
-		return updated, nil
+		start = m.startInitial
 	}
+	updated, err := m.updateIfStatus(s.ID, s.Status, func(x *session.Session) {
+		if before != nil {
+			before(x)
+		}
+		x.Status = next
+	})
+	if err != nil || !updated {
+		return updated, err
+	}
+	if start != nil {
+		start(s.ID)
+	}
+	return true, nil
 }
 
 // CloseSession manually closes an open session (DELETE /sessions/{id}). The PR
@@ -860,8 +846,7 @@ func (m *Manager) CloseSession(id string) error {
 	if !ok {
 		return fmt.Errorf("session %s not found", id)
 	}
-	switch s.Status {
-	case session.StatusMerged, session.StatusClosed:
+	if isTerminal(s.Status) {
 		return nil
 	}
 	// Flip to closed before the (network-bound) issue release below, so the poll
@@ -911,8 +896,5 @@ func newID() string {
 // titleFromPrompt derives a one-line commit/PR title from the user's prompt.
 func titleFromPrompt(prompt string) string {
 	line := strings.TrimSpace(strings.SplitN(prompt, "\n", 2)[0])
-	if len(line) > 70 {
-		line = line[:67] + "..."
-	}
-	return line
+	return textutil.Truncate(line, 70)
 }

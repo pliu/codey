@@ -89,7 +89,7 @@ type PendingAgentRun struct {
 	PreviousAgentSessionID string    `json:"previous_agent_session_id,omitempty"`
 	OriginalPrompt         string    `json:"original_prompt"`
 	WatchDriven            bool      `json:"watch_driven,omitempty"`
-	LastCheckedAt          time.Time `json:"last_checked_at,omitempty"`
+	LastCheckedAt          time.Time `json:"last_checked_at,omitzero"`
 	HeadSHA                string    `json:"head_sha,omitempty"`
 	Summary                string    `json:"summary,omitempty"`
 	Completed              bool      `json:"completed,omitempty"`
@@ -110,9 +110,9 @@ type PendingDelivery struct {
 	Title         string    `json:"title,omitempty"`
 	Body          string    `json:"body,omitempty"`
 	HeadSHA       string    `json:"head_sha,omitempty"`
-	Review        Review    `json:"review,omitempty"`
+	Review        *Review   `json:"review,omitempty"`
 	Push          bool      `json:"push,omitempty"`
-	LastCheckedAt time.Time `json:"last_checked_at,omitempty"`
+	LastCheckedAt time.Time `json:"last_checked_at,omitzero"`
 	LastHeadSHA   string    `json:"last_head_sha,omitempty"`
 	Summary       string    `json:"summary,omitempty"`
 }

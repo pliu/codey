@@ -239,35 +239,28 @@ func (m *Manager) pollIssues(ctx context.Context) {
 				log.Printf("get issue session for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
 				continue
 			}
-			if ok {
-				// One session per issue — never create a second. If that
-				// session has finished but the issue still carries the label,
-				// the earlier label cleanup didn't take; strip it now
-				// (idempotent, so retrying every tick until it sticks is safe).
-				m.maybeStripStaleIssueLabel(ctx, prov, iss, existing)
-				continue
-			}
-
-			s, claimed, err := m.createIssueSession(prov, iss)
-			if err != nil {
-				log.Printf("create issue session for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
-				continue
-			}
-			if claimed {
-				m.startInitial(s.ID)
-				continue
-			}
-			// Lost the claim race: another writer inserted first. Re-load for
-			// stale-label cleanup (same as the ok path above).
-			existing, ok, err = m.store.GetByIssue(prov.Name(), iss.Owner, iss.Repo, iss.Number)
-			if err != nil {
-				log.Printf("get issue session after claim race for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
-				continue
-			}
 			if !ok {
-				log.Printf("issue %s/%s#%d: unique claim failed but no session found", iss.Owner, iss.Repo, iss.Number)
-				continue
+				s, claimed, err := m.createIssueSession(prov, iss)
+				if err != nil {
+					log.Printf("create issue session for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
+					continue
+				}
+				if claimed {
+					m.startInitial(s.ID)
+					continue
+				}
+				// Lost the claim race: another writer inserted first. Re-load
+				// its session for the stale-label check below.
+				existing, ok, err = m.store.GetByIssue(prov.Name(), iss.Owner, iss.Repo, iss.Number)
+				if err != nil || !ok {
+					log.Printf("get issue session after claim race for %s/%s#%d: found=%v err=%v", iss.Owner, iss.Repo, iss.Number, ok, err)
+					continue
+				}
 			}
+			// One session per issue — never create a second. If that session
+			// has finished but the issue still carries the label, the earlier
+			// label cleanup didn't take; strip it now (idempotent, so retrying
+			// every tick until it sticks is safe).
 			m.maybeStripStaleIssueLabel(ctx, prov, iss, existing)
 		}
 	}

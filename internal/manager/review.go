@@ -111,7 +111,7 @@ func (m *Manager) completeReviewTurn(ctx context.Context, prov hosting.Provider,
 	review = validateReview(review, diffLines)
 	review.Body = m.agentReviewBody(s, review.Body)
 	pending := session.PendingDelivery{
-		Kind: session.PendingReview, HeadSHA: headSHA, Review: review,
+		Kind: session.PendingReview, HeadSHA: headSHA, Review: &review,
 	}
 	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
 		return err
