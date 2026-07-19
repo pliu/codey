@@ -248,6 +248,10 @@ func (m *Manager) createReviewSession(ctx context.Context, prov hosting.Provider
 			log.Printf("PR review trigger comment %d requested unknown agent %q; selecting an available agent", cm.ID, requestedAgent)
 			requestedAgent = ""
 			autoSelected = true
+		} else if !m.agents.IsAvailable(requestedAgent) {
+			log.Printf("PR review trigger comment %d requested agent %q, which is not installed on this host; selecting an available agent", cm.ID, requestedAgent)
+			requestedAgent = ""
+			autoSelected = true
 		}
 	}
 	s := session.Session{

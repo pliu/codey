@@ -62,7 +62,7 @@ Discovery keeps no cursor: every poll scans the whole feed and skips comments al
   - [Claude Code](https://code.claude.com) — `claude` (`claude login` or `ANTHROPIC_API_KEY`)
   - [OpenAI Codex](https://developers.openai.com/codex) — `codex` (`codex login` or `OPENAI_API_KEY`)
   - Grok Build — `grok` (`grok login` or `XAI_API_KEY`)
-  - Only the agents you actually use need to be installed; a session fails with a clear error if its agent's CLI is missing.
+  - Only the agents you actually use need to be installed: codey autodiscovers which agent CLIs are on PATH at startup and re-checks every minute (like a config reloader), so installing or removing a CLI is picked up without a restart. Auto-selection only considers discovered agents, and if `DEFAULT_AGENT` is needed but not installed, another discovered agent is picked at random.
 - `GITHUB_TOKEN` — a GitHub token with **Contents: read & write** and **Pull requests: read & write** on the target repos (plus **Administration: write** / repo-creation permission if you use `new_repo`)
 
 ## Run
@@ -112,7 +112,7 @@ curl -X POST localhost:8080/api/sessions \
 
 `repo_url` accepts `owner/repo`, an HTTPS URL, or an SSH URL. `base_branch` is optional (defaults to the repo's default branch). Returns `202` with the session record; implementation happens asynchronously.
 
-**Choosing the agent.** Pass `"agent"` (`"claude"`, `"codex"`, or `"grok"`) to pick the coding agent for the session; omit it to use `DEFAULT_AGENT`. An unknown agent is rejected. `GET /api/agents` returns the available agents and the default (the web UI uses it to populate the agent dropdown).
+**Choosing the agent.** Pass `"agent"` (`"claude"`, `"codex"`, or `"grok"`) to pick the coding agent for the session; omit it to have one chosen from the agents discovered on the host. An unknown agent, or one whose CLI isn't currently installed, is rejected. `GET /api/agents` returns the configured agents, the subset currently discovered on the host (`available`), and the default (the web UI uses it to populate the agent dropdown).
 
 **Cost and time tracking.** Claude reports run cost directly. Codex reports token usage in its JSONL stream, so codey estimates USD using standard OpenAI API token prices for known OpenAI models. Unknown or custom Codex models leave cost at `0`; set `CODEX_MODEL` when you want the estimate tied to a specific model. Grok does not currently report cost, so its runs leave cost at `0`. codey records every successful and failed agent run with its prompt, output or error, elapsed time, and available cost, and exposes both aggregate totals and per-run details.
 

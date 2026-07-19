@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -38,6 +39,39 @@ func TestRegistry(t *testing.T) {
 	}
 	if _, err := r.Get("nope"); err == nil {
 		t.Fatal("Get(nope) should error")
+	}
+}
+
+// TestRegistryAvailability covers CLI autodiscovery: availability reflects
+// which agent CLIs are on PATH, is cached between probes, and updates on
+// Refresh (which the server runs once a minute).
+func TestRegistryAvailability(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // start with no agent CLIs installed
+	r := NewRegistry("claude", ClaudeCode{}, Codex{}, Grok{})
+	if got := r.Available(); len(got) != 0 {
+		t.Fatalf("available with empty PATH = %v, want none", got)
+	}
+	if r.IsAvailable("claude") {
+		t.Fatal("claude must not be available with an empty PATH")
+	}
+	if _, err := r.Get("claude"); err != nil {
+		t.Fatalf("Get must still resolve undiscovered agents (running sessions keep their agent): %v", err)
+	}
+
+	stubBin(t, "claude", "exit 0")
+	stubBin(t, "grok", "exit 0")
+	if r.IsAvailable("claude") {
+		t.Fatal("availability must only change on Refresh")
+	}
+	if got := r.Refresh(); !slices.Equal(got, []string{"claude", "grok"}) {
+		t.Fatalf("Refresh after install = %v, want [claude grok]", got)
+	}
+	if !r.IsAvailable("claude") || !r.IsAvailable("grok") || r.IsAvailable("codex") {
+		t.Fatalf("IsAvailable after refresh: claude=%v grok=%v codex=%v",
+			r.IsAvailable("claude"), r.IsAvailable("grok"), r.IsAvailable("codex"))
+	}
+	if got := r.Available(); !slices.Equal(got, []string{"claude", "grok"}) {
+		t.Fatalf("Available = %v, want [claude grok]", got)
 	}
 }
 

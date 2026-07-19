@@ -22,6 +22,9 @@ var _ Agent = Codex{}
 
 func (Codex) Name() string { return "codex" }
 
+// Available reports whether the `codex` CLI is installed on this host.
+func (Codex) Available() bool { return cliInstalled("codex") }
+
 // codexEvent is one line of `codex exec --json` output (JSONL). The schema
 // carries the session id on a "thread.started" event and the agent's output
 // on "agent_message" items (which may be emitted flat or wrapped in an

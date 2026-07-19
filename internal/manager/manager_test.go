@@ -350,10 +350,14 @@ func agentStub(result string, files map[string]string) func(context.Context, str
 // (when runAgentOverride is not set).
 type stubAgent struct {
 	name string
-	fn   func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error)
+	// unavailable simulates the agent's CLI missing from the host; the registry
+	// picks the change up on its next Refresh.
+	unavailable bool
+	fn          func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error)
 }
 
-func (s *stubAgent) Name() string { return s.name }
+func (s *stubAgent) Name() string    { return s.name }
+func (s *stubAgent) Available() bool { return !s.unavailable }
 func (s *stubAgent) Run(ctx context.Context, wd, p, r string) (*agent.Result, error) {
 	if s.fn == nil {
 		return nil, fmt.Errorf("stubAgent %q has no behavior set", s.name)
@@ -1007,6 +1011,59 @@ func TestPickAgent(t *testing.T) {
 	m.randIntn = func(int) int { t.Fatal("randIntn must not be called when no agent is available"); return 0 }
 	if got := m.pickAgent(""); got != "claude" {
 		t.Fatalf("all paused fallback: got %q, want claude (default)", got)
+	}
+}
+
+// TestPickAgentHonorsDiscovery covers autodiscovery-driven selection: agents
+// whose CLI isn't discovered on the host are never chosen, and when the
+// default is needed but not discovered another discovered agent is picked at
+// random instead.
+func TestPickAgentHonorsDiscovery(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, _ := newTestManager(t, fake) // agents: claude, codex; default claude
+
+	// Simulate the claude CLI disappearing from the host; the registry sees it
+	// on the next refresh (in the server this runs once a minute).
+	cl, err := m.agents.Get("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.(*stubAgent).unavailable = true
+	m.agents.Refresh()
+
+	// Auto-selection only considers discovered agents.
+	m.randIntn = func(n int) int {
+		if n != 1 {
+			t.Fatalf("expected 1 available agent, got %d", n)
+		}
+		return 0
+	}
+	if got := m.pickAgent(""); got != "codex" {
+		t.Fatalf("with claude undiscovered: got %q, want codex", got)
+	}
+
+	// Every discovered agent paused and the default undiscovered: pick a
+	// discovered agent at random rather than the missing default.
+	m.gateFor("codex").pause(time.Now().Add(time.Minute))
+	if got := m.pickAgent(""); got != "codex" {
+		t.Fatalf("default undiscovered fallback: got %q, want codex", got)
+	}
+
+	// Explicitly requesting an undiscovered agent is rejected at creation.
+	if _, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "x", Agent: "claude"}); err == nil {
+		t.Fatal("expected an error for an explicitly requested undiscovered agent")
+	}
+
+	// Nothing discovered at all: fall back to the default as a last resort.
+	cx, err := m.agents.Get("codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cx.(*stubAgent).unavailable = true
+	m.agents.Refresh()
+	m.randIntn = func(int) int { t.Fatal("randIntn must not be called when nothing is discovered"); return 0 }
+	if got := m.pickAgent(""); got != "claude" {
+		t.Fatalf("nothing discovered fallback: got %q, want claude (default)", got)
 	}
 }
 

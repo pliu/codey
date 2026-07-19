@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -32,10 +33,13 @@ func main() {
 	// further hosting.Provider implementations land.
 	registry := hosting.NewRegistry(hosting.NewGitHub(cfg.GitHubToken))
 
-	// Coding agents. All are always registered; whether the CLI is installed
-	// is discovered when a session runs. A session that doesn't name an agent
-	// gets one chosen at random from those not currently paused on a usage
-	// limit; DEFAULT_AGENT is the fallback when every agent is paused.
+	// Coding agents. All are registered; which CLIs are actually installed is
+	// autodiscovered — probed at startup and re-probed every minute, like a
+	// config reloader, so installing or removing an agent CLI is picked up
+	// without a restart. A session that doesn't name an agent gets one chosen
+	// at random from the discovered agents not currently paused on a usage
+	// limit; DEFAULT_AGENT is the fallback, and if it isn't installed another
+	// discovered agent is picked at random.
 	// CLAUDE_MODEL / CODEX_MODEL / GROK_MODEL optionally override each agent's model.
 	defaultAgent := envOr("DEFAULT_AGENT", "claude")
 	agents := agent.NewRegistry(defaultAgent,
@@ -46,7 +50,17 @@ func main() {
 	if _, err := agents.Get(defaultAgent); err != nil {
 		log.Fatalf("DEFAULT_AGENT: %v", err)
 	}
-	log.Printf("agents: %v (default %q)", agents.Names(), agents.Default())
+	log.Printf("agents: %v available of %v (default %q)", agents.Available(), agents.Names(), agents.Default())
+	go func() {
+		prev := agents.Available()
+		for range time.Tick(time.Minute) {
+			cur := agents.Refresh()
+			if !slices.Equal(cur, prev) {
+				log.Printf("agents: available set changed %v -> %v", prev, cur)
+				prev = cur
+			}
+		}
+	}()
 
 	mgr := manager.New(st, registry, agents, buildNotifier(), cfg)
 

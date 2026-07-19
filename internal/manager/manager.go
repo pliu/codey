@@ -142,12 +142,13 @@ func (m *Manager) agentReviewBody(s session.Session, body string) string {
 	return fmt.Sprintf("%s\n\n%s\n_Review by `%s`._", strings.TrimSpace(body), reviewMarker(s), m.agentName(s))
 }
 
-// availableAgents returns registered agent names that are not paused for a
-// usage limit. When exclude is non-empty it is omitted (used when reassigning
-// away from a throttled agent).
+// availableAgents returns the agents that can take work right now: discovered
+// on this host (per the registry's latest probe of installed CLIs) and not
+// paused for a usage limit. When exclude is non-empty it is omitted (used when
+// reassigning away from a throttled agent).
 func (m *Manager) availableAgents(exclude string) []string {
 	var available []string
-	for _, name := range m.agents.Names() {
+	for _, name := range m.agents.Available() {
 		if name == exclude {
 			continue
 		}
@@ -160,20 +161,25 @@ func (m *Manager) availableAgents(exclude string) []string {
 
 // pickAgent resolves the coding agent for a new session. A caller-specified
 // agent is honored verbatim. When none is specified, one is chosen at random
-// from the agents that are currently available — registered and not paused on a
-// usage limit — so sessions spread across the providers that still have budget.
-// If no agent is available (all paused), it falls back to the default. The
-// chosen name is stored on the session and reused for every later turn, so a
-// session never switches agents mid-flight.
+// from the agents that are currently available — discovered on this host and
+// not paused on a usage limit — so sessions spread across the providers that
+// still have budget. When every discovered agent is paused, it falls back to
+// the default; if the default itself isn't discovered on this host, another
+// discovered agent is picked at random instead. The chosen name is stored on
+// the session and reused for every later turn, so a session never switches
+// agents mid-flight.
 func (m *Manager) pickAgent(requested string) string {
 	if requested != "" {
 		return requested
 	}
-	available := m.availableAgents("")
-	if len(available) == 0 {
+	if available := m.availableAgents(""); len(available) > 0 {
+		return available[m.randIntn(len(available))]
+	}
+	discovered := m.agents.Available()
+	if len(discovered) == 0 || m.agents.IsAvailable(m.agents.Default()) {
 		return m.agents.Default()
 	}
-	return available[m.randIntn(len(available))]
+	return discovered[m.randIntn(len(discovered))]
 }
 
 // pauseForLimit holds every session on the agent until its usage limit is
@@ -285,10 +291,12 @@ func (m *Manager) updateUnlessTerminal(id string, fn func(*session.Session)) (bo
 	return updated, err
 }
 
-// AgentNames returns the configured agent names. DefaultAgentName returns the
-// default. Both back the GET /api/agents endpoint.
-func (m *Manager) AgentNames() []string     { return m.agents.Names() }
-func (m *Manager) DefaultAgentName() string { return m.agents.Default() }
+// AgentNames returns all configured agent names; AvailableAgentNames returns
+// the subset discovered on this host; DefaultAgentName returns the default.
+// All back the GET /api/agents endpoint.
+func (m *Manager) AgentNames() []string          { return m.agents.Names() }
+func (m *Manager) AvailableAgentNames() []string { return m.agents.Available() }
+func (m *Manager) DefaultAgentName() string      { return m.agents.Default() }
 
 // emit delivers an event to the global notifier and, if the session has its
 // own webhook, to that too. The same "attention needed only" policy (unless
@@ -346,6 +354,10 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 	if p.Agent != "" {
 		if _, err := m.agents.Get(p.Agent); err != nil {
 			return session.Session{}, err
+		}
+		if !m.agents.IsAvailable(p.Agent) {
+			return session.Session{}, fmt.Errorf("agent %q is not available on this host (available: %v)",
+				p.Agent, m.agents.Available())
 		}
 	}
 	baseBranch := p.BaseBranch

@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -184,20 +185,33 @@ func TestRerunSession(t *testing.T) {
 }
 
 func TestListAgents(t *testing.T) {
+	// The registry probes PATH for agent CLIs when it is built (and the server
+	// re-probes periodically); pin PATH to a dir holding only a fake `claude`
+	// so discovery is deterministic.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
 	h, _ := newTestServer(t)
 	w := do(t, h, "GET", "/api/agents", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET /api/agents = %d", w.Code)
 	}
 	var resp struct {
-		Agents  []string `json:"agents"`
-		Default string   `json:"default"`
+		Agents    []string `json:"agents"`
+		Available []string `json:"available"`
+		Default   string   `json:"default"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
 	if resp.Default != "claude" || len(resp.Agents) != 3 {
 		t.Fatalf("agents response = %+v", resp)
+	}
+	if len(resp.Available) != 1 || resp.Available[0] != "claude" {
+		t.Fatalf("available = %v, want [claude]", resp.Available)
 	}
 }
 
