@@ -1,9 +1,9 @@
 // Package manager orchestrates the session lifecycle. A session is stored
-// state plus a watcher: workspaces are ephemeral, created per work unit
-// (initial implementation, addressing comments, reviewing external commits)
-// and deleted afterwards. The underlying coding-agent conversation persists
-// on disk (keyed to the workspace path) and is resumed by session ID, so
-// context carries across work units and server restarts.
+// state plus a watcher: workspaces are normally ephemeral, created per work
+// unit and deleted afterwards. A workspace is retained when a usage limit
+// interrupts a resumable agent turn, then removed after continuation finishes.
+// The underlying coding-agent conversation persists on disk and is resumed by
+// session ID, so context carries across work units and server restarts.
 //
 // The package is split by concern:
 //   - manager.go: shared state, session creation, the initial implement task,
@@ -199,6 +199,9 @@ func (m *Manager) pauseForLimit(le *agent.LimitError, sessionID, agentName strin
 // A user-pinned agent, or a session that already established a conversation, is
 // left to wait for its agent to refresh.
 func (m *Manager) handleInitialLimit(le *agent.LimitError, s session.Session) {
+	if current, ok, err := m.store.Get(s.ID); err == nil && ok {
+		s = current
+	}
 	current := m.agentName(s)
 	m.pauseForLimit(le, s.ID, current)
 	if !s.AgentAutoSelected || s.AgentSessionID != "" {
@@ -571,19 +574,32 @@ func (m *Manager) runInitialTask(id string) {
 	res, err := m.runAgent(cctx, s, "initial", s.Workspace, prompt, "")
 	if err != nil {
 		if le := agent.AsLimit(err); le != nil {
-			// Leave the session pending (working, no PR); the poll loop retries
-			// the initial task once the agent's pause lifts — on a different
-			// available agent if this one was auto-selected.
+			checkpointed, saveErr := m.checkpointAgentLimit(s, session.PendingAgentRun{
+				Kind: session.PendingAgentInitial, OriginalPrompt: prompt,
+			}, res, "")
+			if saveErr != nil {
+				fail(saveErr)
+				return
+			}
+			// A returned conversation ID pins this partially-completed turn to
+			// the same agent and workspace. Without one, retain the established
+			// fresh-retry/reassignment behavior.
+			if checkpointed {
+				m.pauseForLimit(le, s.ID, m.agentName(s))
+				return
+			}
 			m.handleInitialLimit(le, s)
 			return
 		}
 		fail(err)
 		return
 	}
-	_, _ = m.updateUnlessTerminal(id, func(x *session.Session) {
-		x.AgentSessionID = res.SessionID
-	})
+	if err := m.completeInitialTurn(ctx, prov, s, res); err != nil {
+		fail(err)
+	}
+}
 
+func (m *Manager) completeInitialTurn(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result) error {
 	title := titleFromPrompt(s.Prompt)
 	if s.NewRepo {
 		title = "Design: " + title
@@ -592,32 +608,26 @@ func (m *Manager) runInitialTask(id string) {
 	// they committed anyway; zero commits and zero changes means nothing to PR.
 	ahead, err := commitIfDirty(s.Workspace, title, "origin/"+s.BaseBranch)
 	if err != nil {
-		fail(err)
-		return
+		return err
 	}
 	if ahead == 0 {
-		fail(fmt.Errorf("agent produced no changes; its report: %s", textutil.Truncate(res.Result, 500)))
-		return
+		return fmt.Errorf("agent produced no changes; its report: %s", textutil.Truncate(res.Result, 500))
 	}
 	pushedSHA, err := gitops.HeadSHA(s.Workspace)
 	if err != nil {
-		fail(err)
-		return
+		return err
 	}
 
-	body := m.agentPRBody(s, res.Result, "Opened by codey session `"+id+"`")
+	body := m.agentPRBody(s, res.Result, "Opened by codey session `"+s.ID+"`")
 	pending := session.PendingDelivery{
 		Kind: session.PendingOpenPR, Title: title, Body: body,
 		HeadSHA: pushedSHA, Push: true,
 	}
-	if err := m.savePendingDelivery(id, res.SessionID, pending); err != nil {
-		fail(err)
-		return
+	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
+		return err
 	}
 	s.PendingDelivery = &pending
-	if err := m.deliverPending(ctx, prov, s); err != nil {
-		fail(err)
-	}
+	return m.deliverPending(ctx, prov, s)
 }
 
 // push refreshes the remote URL (in case the provider token rotated) and pushes.
@@ -705,7 +715,11 @@ func isDuplicateClaim(err error) bool {
 
 func (m *Manager) finish(s session.Session, status session.Status) {
 	m.releaseWorkspace(s)
-	_ = m.store.Update(s.ID, func(x *session.Session) { x.Status = status })
+	_ = m.store.Update(s.ID, func(x *session.Session) {
+		x.Status = status
+		x.PendingAgentRun = nil
+		x.PendingDelivery = nil
+	})
 	switch status {
 	case session.StatusMerged:
 		m.emit(context.Background(), s, session.EventMerged,
@@ -784,6 +798,16 @@ func (m *Manager) resume(s session.Session, before func(*session.Session)) (bool
 		})
 	}
 	switch {
+	case s.PendingAgentRun != nil:
+		log.Printf("session %s: resuming interrupted %s agent run", s.ID, s.PendingAgentRun.Kind)
+		updated, err := apply(session.StatusWorking)
+		if err != nil {
+			return false, err
+		}
+		if updated {
+			m.startPendingAgentRun(s.ID)
+		}
+		return updated, nil
 	case s.PendingDelivery != nil:
 		log.Printf("session %s: resuming pending %s delivery", s.ID, s.PendingDelivery.Kind)
 		updated, err := apply(session.StatusWorking)
@@ -865,9 +889,9 @@ func (m *Manager) RecoverOnStartup() error {
 		if s.Status != session.StatusWorking {
 			continue
 		}
-		// Interrupted mid-flight. resume continues a persisted post-agent
-		// delivery, sends completed PR sessions back to watching, or restarts an
-		// initial task that had not yet produced an agent result.
+		// Interrupted mid-flight. resume continues a checkpointed agent turn or
+		// persisted post-agent delivery, sends completed PR sessions back to
+		// watching, or restarts an initial task with no resumable state.
 		log.Printf("session %s: interrupted by shutdown; resuming", s.ID)
 		if _, err := m.resume(s, nil); err != nil {
 			log.Printf("session %s: resume after shutdown failed: %v", s.ID, err)

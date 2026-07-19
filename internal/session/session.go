@@ -16,8 +16,8 @@ const (
 )
 
 const (
-	// StatusWorking: a workspace exists and the coding agent is running
-	// (initial implementation or a follow-up work unit).
+	// StatusWorking: a workspace exists and the coding agent is running, waiting
+	// to resume after a usage limit, or completing downstream delivery.
 	StatusWorking Status = "working"
 	// StatusWatching: no workspace; just stored state plus a poller watching
 	// the PR for new comments, new commits, and merge/close.
@@ -65,9 +65,35 @@ type Session struct {
 	LastHeadSHA            string           `json:"last_head_sha,omitempty"`
 	ConsecutiveErrors      int              `json:"consecutive_errors"`
 	Error                  string           `json:"error,omitempty"`
+	PendingAgentRun        *PendingAgentRun `json:"pending_agent_run,omitempty"`
 	PendingDelivery        *PendingDelivery `json:"pending_delivery,omitempty"`
 	CreatedAt              time.Time        `json:"created_at"`
 	UpdatedAt              time.Time        `json:"updated_at"`
+}
+
+const (
+	PendingAgentInitial  = "initial"
+	PendingAgentIssue    = "issue"
+	PendingAgentFeedback = "feedback"
+	PendingAgentReview   = "review"
+)
+
+// PendingAgentRun checkpoints an agent turn interrupted by a usage limit. The
+// workspace and conversation are preserved so a later attempt can resume the
+// same turn instead of starting it over. Once the resumed agent finishes,
+// CompletedOutput is saved before local finalization so restart recovery does
+// not invoke the agent a second time.
+type PendingAgentRun struct {
+	Kind                   string    `json:"kind"`
+	AgentSessionID         string    `json:"agent_session_id"`
+	PreviousAgentSessionID string    `json:"previous_agent_session_id,omitempty"`
+	OriginalPrompt         string    `json:"original_prompt"`
+	WatchDriven            bool      `json:"watch_driven,omitempty"`
+	LastCheckedAt          time.Time `json:"last_checked_at,omitempty"`
+	HeadSHA                string    `json:"head_sha,omitempty"`
+	Summary                string    `json:"summary,omitempty"`
+	Completed              bool      `json:"completed,omitempty"`
+	CompletedOutput        string    `json:"completed_output,omitempty"`
 }
 
 const (

@@ -81,30 +81,43 @@ func (m *Manager) runReviewTask(id string) {
 	res, err := m.runAgent(cctx, s, "review", s.Workspace, reviewPrompt(s, headSHA), "")
 	if err != nil {
 		if le := agent.AsLimit(err); le != nil {
+			checkpointed, saveErr := m.checkpointAgentLimit(s, session.PendingAgentRun{
+				Kind: session.PendingAgentReview, OriginalPrompt: reviewPrompt(s, headSHA), HeadSHA: headSHA,
+			}, res, "")
+			if saveErr != nil {
+				fail(saveErr)
+				return
+			}
+			if checkpointed {
+				m.pauseForLimit(le, s.ID, m.agentName(s))
+				return
+			}
 			m.handleInitialLimit(le, s)
 			return
 		}
 		fail(err)
 		return
 	}
+	if err := m.completeReviewTurn(ctx, prov, s, res, headSHA, diffLines); err != nil {
+		fail(err)
+	}
+}
+
+func (m *Manager) completeReviewTurn(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result, headSHA string, diffLines map[string]map[int]bool) error {
 	review, err := parseReviewResult(res.Result)
 	if err != nil {
-		fail(err)
-		return
+		return err
 	}
 	review = validateReview(review, diffLines)
 	review.Body = m.agentReviewBody(s, review.Body)
 	pending := session.PendingDelivery{
 		Kind: session.PendingReview, HeadSHA: headSHA, Review: review,
 	}
-	if err := m.savePendingDelivery(id, res.SessionID, pending); err != nil {
-		fail(err)
-		return
+	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
+		return err
 	}
 	s.PendingDelivery = &pending
-	if err := m.deliverPending(ctx, prov, s); err != nil {
-		fail(err)
-	}
+	return m.deliverPending(ctx, prov, s)
 }
 
 func (m *Manager) completeReviewSession(ctx context.Context, s session.Session, headSHA, msg string) {
@@ -114,6 +127,7 @@ func (m *Manager) completeReviewSession(ctx context.Context, s session.Session, 
 		x.LastCheckedAt = time.Now().UTC()
 		x.ConsecutiveErrors = 0
 		x.Error = ""
+		x.PendingAgentRun = nil
 		x.PendingDelivery = nil
 	})
 	if err != nil {

@@ -76,6 +76,10 @@ func (m *Manager) PollOnce() {
 		return
 	}
 	for _, s := range sessions {
+		if s.Status == session.StatusWorking && s.PendingAgentRun != nil {
+			m.startPendingAgentRun(s.ID)
+			continue
+		}
 		if s.Status == session.StatusWorking && s.PendingDelivery != nil {
 			m.startPendingDelivery(s.ID)
 			continue
@@ -318,47 +322,64 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
 	defer cancel()
-	res, err := m.runAgent(cctx, s, "feedback", s.Workspace, workPrompt(promptFeedback, newCommits, s.LastHeadSHA, headSHA), s.AgentSessionID)
+	prompt := workPrompt(promptFeedback, newCommits, s.LastHeadSHA, headSHA)
+	continuation := session.PendingAgentRun{
+		Kind:           session.PendingAgentFeedback,
+		OriginalPrompt: prompt,
+		WatchDriven:    true,
+		LastCheckedAt:  lastCheckedAfterFeedback(s.LastCheckedAt, cursorFeedback),
+		HeadSHA:        headSHA,
+		Summary:        replySummary(promptFeedback, newCommits),
+	}
+	res, err := m.runAgent(cctx, s, "feedback", s.Workspace, prompt, s.AgentSessionID)
 	if err != nil {
+		if agent.AsLimit(err) != nil {
+			checkpointed, saveErr := m.checkpointAgentLimit(s, continuation, res, s.AgentSessionID)
+			if saveErr != nil {
+				revert()
+				return saveErr
+			}
+			if checkpointed {
+				return err
+			}
+		}
 		revert()
 		return err
 	}
-	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
-		x.AgentSessionID = res.SessionID
-	})
+	err = m.completeFeedbackTurn(ctx, prov, s, res, continuation)
+	if err != nil {
+		if cur, ok, _ := m.store.Get(s.ID); !ok || (cur.PendingDelivery == nil && cur.PendingAgentRun == nil) {
+			revert()
+		}
+	}
+	return err
+}
 
-	newLastHead := headSHA
+func (m *Manager) completeFeedbackTurn(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result, continuation session.PendingAgentRun) error {
+	newLastHead := continuation.HeadSHA
 	ahead, err := commitIfDirty(s.Workspace, "Address PR feedback", "origin/"+s.Branch)
 	if err != nil {
-		revert()
 		return err
 	}
 	if ahead > 0 {
 		newLastHead, err = gitops.HeadSHA(s.Workspace)
 		if err != nil {
-			revert()
 			return err
 		}
 	}
 
-	// Advance cursors. Comments: past the newest one in this batch (+1s, the
-	// API's `since` filter is inclusive at the boundary). Head: what we pushed,
-	// or the head we just reviewed.
-	newLastChecked := lastCheckedAfterFeedback(s.LastCheckedAt, cursorFeedback)
 	pending := session.PendingDelivery{
 		Kind: session.PendingComment, Body: m.agentReplyBody(s, res.Result),
-		LastCheckedAt: newLastChecked, LastHeadSHA: newLastHead,
-		Summary: replySummary(promptFeedback, newCommits), Push: ahead > 0,
+		LastCheckedAt: continuation.LastCheckedAt, LastHeadSHA: newLastHead,
+		Summary: continuation.Summary, Push: ahead > 0,
 	}
 	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
-		revert()
 		return err
 	}
 	s.PendingDelivery = &pending
 	if err := m.deliverPending(ctx, prov, s); err != nil {
 		if pending.Push && gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
-			if err := m.handleNonRetryablePushError(ctx, prov, s, cursorFeedback, headSHA, err); err != nil {
-				revert()
+			if err := m.handleNonRetryablePushError(ctx, prov, s, continuation.LastCheckedAt, continuation.HeadSHA, err); err != nil {
 				return err
 			}
 			return nil
@@ -409,7 +430,7 @@ func nextPushBackoff(d time.Duration) time.Duration {
 	return next
 }
 
-func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.Provider, s session.Session, feedback []session.Feedback, headSHA string, pushErr error) error {
+func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.Provider, s session.Session, lastCheckedAt time.Time, headSHA string, pushErr error) error {
 	msg := gitops.RedactToken(pushErr.Error())
 	body := "I couldn't push the changes for this turn because Git rejected the push with a non-retryable error.\n\n" +
 		"Git reported:\n\n```text\n" + textutil.Truncate(msg, 4000) + "\n```\n\n" +
@@ -419,13 +440,13 @@ func (m *Manager) handleNonRetryablePushError(ctx context.Context, prov hosting.
 		return err
 	}
 
-	newLastChecked := lastCheckedAfterFeedback(s.LastCheckedAt, feedback)
 	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
 		x.Status = session.StatusWatching
-		x.LastCheckedAt = newLastChecked
+		x.LastCheckedAt = lastCheckedAt
 		x.LastHeadSHA = headSHA
 		x.ConsecutiveErrors = 0
 		x.Error = msg
+		x.PendingAgentRun = nil
 		x.PendingDelivery = nil
 	})
 	if err != nil {

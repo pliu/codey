@@ -41,6 +41,7 @@ func (m *Manager) runPendingDeliveryTask(id string) {
 func (m *Manager) savePendingDelivery(id, agentSessionID string, pending session.PendingDelivery) error {
 	updated, err := m.updateUnlessTerminal(id, func(s *session.Session) {
 		s.AgentSessionID = agentSessionID
+		s.PendingAgentRun = nil
 		s.PendingDelivery = &pending
 	})
 	if err != nil {

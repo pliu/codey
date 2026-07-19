@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/pliu/codey/internal/agent"
 	"github.com/pliu/codey/internal/gitops"
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/session"
@@ -81,12 +82,23 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	defer cancel()
 	res, err := m.runAgent(cctx, s, "issue", s.Workspace, prompt, s.AgentSessionID)
 	if err != nil {
+		if agent.AsLimit(err) != nil {
+			_, saveErr := m.checkpointAgentLimit(s, session.PendingAgentRun{
+				Kind:           session.PendingAgentIssue,
+				OriginalPrompt: prompt,
+				WatchDriven:    handled != nil,
+				LastCheckedAt:  lastCheckedAfterFeedback(s.LastCheckedAt, handled),
+			}, res, s.AgentSessionID)
+			if saveErr != nil {
+				return saveErr
+			}
+		}
 		return err
 	}
-	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
-		x.AgentSessionID = res.SessionID
-	})
+	return m.completeIssueTurn(ctx, prov, s, res, lastCheckedAfterFeedback(s.LastCheckedAt, handled))
+}
 
+func (m *Manager) completeIssueTurn(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result, lastCheckedAt time.Time) error {
 	ahead, err := commitIfDirty(s.Workspace, titleFromPrompt(s.Prompt), "origin/"+s.BaseBranch)
 	if err != nil {
 		return err
@@ -95,13 +107,9 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	// No changes → the agent is asking for clarification. Post its message on
 	// the issue and keep watching the issue for answers.
 	if ahead == 0 {
-		// Advance only past the comments this turn actually handled (codey's own
-		// reply is filtered by marker), so comments posted while the agent was
-		// running are picked up on the next tick instead of skipped.
-		cursor := lastCheckedAfterFeedback(s.LastCheckedAt, handled)
 		pending := session.PendingDelivery{
 			Kind: session.PendingComment, Body: m.agentReplyBody(s, res.Result),
-			LastCheckedAt: cursor, Summary: "codey asked clarifying questions on the issue.",
+			LastCheckedAt: lastCheckedAt, Summary: "codey asked clarifying questions on the issue.",
 		}
 		if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
 			return err
@@ -198,11 +206,11 @@ func (m *Manager) runIssueTurnTask(ctx context.Context, prov hosting.Provider, s
 	}
 	err = m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers)
 	if err != nil {
-		if cur, ok, _ := m.store.Get(s.ID); !ok || cur.PendingDelivery == nil {
+		if cur, ok, _ := m.store.Get(s.ID); !ok || (cur.PendingDelivery == nil && cur.PendingAgentRun == nil) {
 			// Leave the comment cursor unadvanced and return to watching so the
 			// next tick retries the same answers. (With a pending delivery the
-			// agent already succeeded: leave it working so the next poll retries
-			// only the provider operation.)
+			// agent already succeeded; with a pending agent run it was interrupted:
+			// leave either one working for its dedicated retry path.)
 			m.releaseWorkspace(s)
 			_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
 		}
