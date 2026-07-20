@@ -14,12 +14,16 @@ import (
 
 const continuationInstructions = `Continue the interrupted task from where you left off. Inspect the current workspace and preserve work already completed. Finish the original task, then provide the final response in the format originally requested.`
 
-// continuationPrompt builds the prompt for resuming an interrupted turn. The
-// original request is restated because a usage limit can cut the run off
-// before the agent ever received it (the CLI may fail at startup), leaving the
-// resumed conversation with no record of what this turn was meant to do.
+// continuationPrompt builds the prompt for resuming an interrupted turn.
+// Normally the resumed conversation is the one the interrupted run itself
+// created, so it already holds the original request and restating it would
+// only duplicate context. The exception is a checkpoint that fell back to the
+// conversation from before the turn: a usage limit can cut the run off before
+// the agent ever received the request (the CLI may fail at startup, returning
+// no conversation id), leaving the resumed conversation with no record of what
+// this turn was meant to do. Only then is the request restated.
 func continuationPrompt(pending session.PendingAgentRun) string {
-	if pending.OriginalPrompt == "" {
+	if pending.OriginalPrompt == "" || pending.AgentSessionID != pending.PreviousAgentSessionID {
 		return continuationInstructions
 	}
 	return continuationInstructions + "\n\nFor reference, the original request for the interrupted turn was:\n\n" + pending.OriginalPrompt

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -155,6 +156,39 @@ func TestInitialLimitResumesConversationAndWorkspace(t *testing.T) {
 	}
 	if len(runs) != 2 || runs[1].ResumeAgentSessionID != "initial-resume" || runs[1].Prompt != continuationPrompt(*checkpoint.PendingAgentRun) {
 		t.Fatalf("continuation agent runs = %+v", runs)
+	}
+}
+
+// TestContinuationPromptRestatesRequestOnlyOnFallback: the resumed
+// conversation usually already contains the interrupted turn's request, so the
+// continuation prompt must not repeat it. It is repeated only when the
+// checkpoint fell back to the conversation from before the turn, which never
+// saw the request.
+func TestContinuationPromptRestatesRequestOnlyOnFallback(t *testing.T) {
+	turnConversation := continuationPrompt(session.PendingAgentRun{
+		AgentSessionID:         "turn-session",
+		PreviousAgentSessionID: "earlier-session",
+		OriginalPrompt:         "implement the feature",
+	})
+	if turnConversation != continuationInstructions {
+		t.Fatalf("resuming the turn's own conversation should not restate the request: %q", turnConversation)
+	}
+
+	fresh := continuationPrompt(session.PendingAgentRun{
+		AgentSessionID: "turn-session",
+		OriginalPrompt: "implement the feature",
+	})
+	if fresh != continuationInstructions {
+		t.Fatalf("a turn that started a new conversation should not restate the request: %q", fresh)
+	}
+
+	fallback := continuationPrompt(session.PendingAgentRun{
+		AgentSessionID:         "earlier-session",
+		PreviousAgentSessionID: "earlier-session",
+		OriginalPrompt:         "implement the feature",
+	})
+	if !strings.Contains(fallback, "implement the feature") {
+		t.Fatalf("falling back to the pre-turn conversation should restate the request: %q", fallback)
 	}
 }
 
