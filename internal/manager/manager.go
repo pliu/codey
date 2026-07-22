@@ -50,12 +50,12 @@ type Config struct {
 	PollInterval         time.Duration
 	AgentTimeout         time.Duration
 	MaxConsecutiveErrors int
-	IssueLabel           string        // watch issues with this label ("" disables)
-	PRReviewTrigger      string        // top-level PR comment trigger ("" disables)
-	PRCommentUsers       []string      // watched-PR feedback authors; nil allows all, empty allows none
-	MaxConcurrency       int           // max sessions per agent running at once; 0 = unlimited
-	LimitCooldown        time.Duration // pause length when an agent's limit reset time is unknown
-	NotifyAllEvents      bool          // deliver all events, not just attention-needed events
+	IssueLabel           string           // watch issues with this label ("" disables)
+	PRReviewTrigger      string           // top-level PR comment trigger ("" disables)
+	PRCommentUsers       *set.Set[string] // watched-PR feedback authors; nil allows all, empty allows none
+	MaxConcurrency       int              // max sessions per agent running at once; 0 = unlimited
+	LimitCooldown        time.Duration    // pause length when an agent's limit reset time is unknown
+	NotifyAllEvents      bool             // deliver all events, not just attention-needed events
 }
 
 type Manager struct {
@@ -64,7 +64,7 @@ type Manager struct {
 	agents   *agent.Registry
 	notifier notify.Notifier
 	cfg      Config
-	// prCommentUsers is normalized once from cfg.PRCommentUsers. A nil set
+	// prCommentUsers is the watched-PR feedback author allowlist. A nil set
 	// allows all users; a non-nil empty set allows none.
 	prCommentUsers *set.Set[string]
 	polling        atomic.Bool
@@ -94,7 +94,7 @@ func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, not
 		agents:         agents,
 		notifier:       notifier,
 		cfg:            cfg,
-		prCommentUsers: newUserSet(cfg.PRCommentUsers),
+		prCommentUsers: cfg.PRCommentUsers,
 		gates:          make(map[string]*gate),
 		inflight:       make(map[string]bool),
 		randIntn:       mrand.IntN,
@@ -743,23 +743,6 @@ func feedbackFromAllowedUsers(all []session.Feedback, allowedUsers *set.Set[stri
 		}
 	}
 	return allowed, ignored
-}
-
-// newUserSet normalizes a configured GitHub user allowlist once for reuse by
-// every poll. It preserves nil to distinguish an unset allowlist (allow all)
-// from an explicitly empty one (allow none).
-func newUserSet(users []string) *set.Set[string] {
-	if users == nil {
-		return nil
-	}
-	out := set.NewSet[string]()
-	for _, user := range users {
-		user = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(user), "@"))
-		if user != "" {
-			out.Add(strings.ToLower(user))
-		}
-	}
-	return out
 }
 
 // releaseWorkspace deletes the clone; it is recreated on demand for the next

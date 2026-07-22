@@ -452,7 +452,7 @@ func TestCommentsFilteredByMarkerNotAuthor(t *testing.T) {
 func TestPRCommentUsersFilterWatchedFeedback(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st := newTestManager(t, fake)
-	m.prCommentUsers = newUserSet([]string{"alice"})
+	m.prCommentUsers = stringSet("alice")
 	s := startSession(t, m, st)
 
 	fake.state = hosting.PROpen

@@ -21,6 +21,7 @@ import (
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/session"
 	"github.com/pliu/codey/internal/store"
+	"github.com/pliu/go-utils/set"
 )
 
 // --- fakes & helpers -------------------------------------------------------
@@ -871,23 +872,22 @@ func TestWithoutCodeyComments(t *testing.T) {
 	}
 }
 
-func TestNewStoresNormalizedPRCommentUsers(t *testing.T) {
-	cfg := Config{PRCommentUsers: []string{" @Alice ", "ALICE", "bob"}}
+func TestNewStoresPRCommentUsers(t *testing.T) {
+	users := stringSet("alice", "bob")
+	cfg := Config{PRCommentUsers: users}
 	m := New(nil, nil, nil, nil, cfg)
 
-	if m.prCommentUsers == nil || m.prCommentUsers.Len() != 2 {
-		t.Fatalf("prCommentUsers = %#v, want two users", m.prCommentUsers)
+	if m.prCommentUsers != users {
+		t.Fatal("manager did not retain the configured PR comment user set")
 	}
-	if !m.prCommentUsers.Contains("alice") || !m.prCommentUsers.Contains("bob") {
-		t.Fatalf("prCommentUsers = %v, want alice and bob", m.prCommentUsers.Items())
-	}
+}
 
-	// The manager owns the normalized set rather than rebuilding it from the
-	// config slice during each poll.
-	cfg.PRCommentUsers[0] = "carol"
-	if m.prCommentUsers.Contains("carol") || !m.prCommentUsers.Contains("alice") {
-		t.Fatalf("prCommentUsers changed with source config: %v", m.prCommentUsers.Items())
+func stringSet(items ...string) *set.Set[string] {
+	out := set.NewSet[string]()
+	for _, item := range items {
+		out.Add(item)
 	}
+	return out
 }
 
 func TestFeedbackFromAllowedUsers(t *testing.T) {
@@ -905,7 +905,7 @@ func TestFeedbackFromAllowedUsers(t *testing.T) {
 	})
 
 	t.Run("configured list filters every feedback kind case-insensitively", func(t *testing.T) {
-		allowed, ignored := feedbackFromAllowedUsers(in, newUserSet([]string{"@ALICE", " bob "}))
+		allowed, ignored := feedbackFromAllowedUsers(in, stringSet("alice", "bob"))
 		if len(allowed) != 2 || allowed[0].Author != "alice" || allowed[1].Author != "Bob" {
 			t.Fatalf("allowed = %+v", allowed)
 		}
@@ -915,7 +915,7 @@ func TestFeedbackFromAllowedUsers(t *testing.T) {
 	})
 
 	t.Run("empty allows none", func(t *testing.T) {
-		allowed, ignored := feedbackFromAllowedUsers(in, newUserSet([]string{}))
+		allowed, ignored := feedbackFromAllowedUsers(in, stringSet())
 		if len(allowed) != 0 || len(ignored) != 3 {
 			t.Fatalf("allowed=%+v ignored=%+v", allowed, ignored)
 		}
