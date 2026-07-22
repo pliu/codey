@@ -206,4 +206,4 @@ internal/server/    HTTP API + embedded web UI (internal/server/web/)
 ## Security notes
 
 - Agents run unattended (Claude with `--dangerously-skip-permissions`, Codex with `--dangerously-bypass-approvals-and-sandbox`, Grok with `--yolo`) and will execute code from the cloned repository (builds, tests). Only point codey at repositories you trust, and prefer running it in a container or VM.
-- The GitHub token is embedded in the git remote URL inside each workspace; workspaces live under `DATA_DIR`. The token is redacted from logs and error messages.
+- Workspaces live under `DATA_DIR`. Clone and push use a credential-embedded remote URL, but before each agent turn codey rewrites `origin` to a credential-free URL so the token is not present in `.git/config` while the unsandboxed agent runs (and could be read via prompt injection). The token is re-embedded only when the server pushes, then the workspace is usually deleted. The token is also redacted from logs and error messages.
