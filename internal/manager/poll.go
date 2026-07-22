@@ -164,7 +164,7 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		return err
 	}
 	feedback := withoutCodeyComments(all)
-	feedback, ignoredFeedback := feedbackFromAllowedUsers(feedback, m.cfg.PRCommentUsers)
+	feedback, ignoredFeedback := feedbackFromAllowedUsers(feedback, m.prCommentUsers)
 	if len(ignoredFeedback) > 0 {
 		log.Printf("session %s: PR %s/%s#%d ignoring %d feedback item(s) from user(s) outside PR_COMMENT_USERS: %s",
 			s.ID, s.Owner, s.Repo, s.PRNumber, len(ignoredFeedback), strings.Join(feedbackAuthors(ignoredFeedback), ", "))

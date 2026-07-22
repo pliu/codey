@@ -871,6 +871,25 @@ func TestWithoutCodeyComments(t *testing.T) {
 	}
 }
 
+func TestNewStoresNormalizedPRCommentUsers(t *testing.T) {
+	cfg := Config{PRCommentUsers: []string{" @Alice ", "ALICE", "bob"}}
+	m := New(nil, nil, nil, nil, cfg)
+
+	if m.prCommentUsers == nil || m.prCommentUsers.Len() != 2 {
+		t.Fatalf("prCommentUsers = %#v, want two users", m.prCommentUsers)
+	}
+	if !m.prCommentUsers.Contains("alice") || !m.prCommentUsers.Contains("bob") {
+		t.Fatalf("prCommentUsers = %v, want alice and bob", m.prCommentUsers.Items())
+	}
+
+	// The manager owns the normalized set rather than rebuilding it from the
+	// config slice during each poll.
+	cfg.PRCommentUsers[0] = "carol"
+	if m.prCommentUsers.Contains("carol") || !m.prCommentUsers.Contains("alice") {
+		t.Fatalf("prCommentUsers changed with source config: %v", m.prCommentUsers.Items())
+	}
+}
+
 func TestFeedbackFromAllowedUsers(t *testing.T) {
 	in := []session.Feedback{
 		{Kind: session.KindComment, Author: "alice", Body: "conversation"},
@@ -886,7 +905,7 @@ func TestFeedbackFromAllowedUsers(t *testing.T) {
 	})
 
 	t.Run("configured list filters every feedback kind case-insensitively", func(t *testing.T) {
-		allowed, ignored := feedbackFromAllowedUsers(in, []string{"@ALICE", " bob "})
+		allowed, ignored := feedbackFromAllowedUsers(in, newUserSet([]string{"@ALICE", " bob "}))
 		if len(allowed) != 2 || allowed[0].Author != "alice" || allowed[1].Author != "Bob" {
 			t.Fatalf("allowed = %+v", allowed)
 		}
@@ -896,7 +915,7 @@ func TestFeedbackFromAllowedUsers(t *testing.T) {
 	})
 
 	t.Run("empty allows none", func(t *testing.T) {
-		allowed, ignored := feedbackFromAllowedUsers(in, []string{})
+		allowed, ignored := feedbackFromAllowedUsers(in, newUserSet([]string{}))
 		if len(allowed) != 0 || len(ignored) != 3 {
 			t.Fatalf("allowed=%+v ignored=%+v", allowed, ignored)
 		}

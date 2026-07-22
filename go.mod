@@ -4,6 +4,7 @@ go 1.25.4
 
 require (
 	github.com/google/go-github/v68 v68.0.0
+	github.com/pliu/go-utils v1.0.3
 	modernc.org/sqlite v1.52.0
 )
 

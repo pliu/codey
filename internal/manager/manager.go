@@ -36,6 +36,7 @@ import (
 	"github.com/pliu/codey/internal/session"
 	"github.com/pliu/codey/internal/store"
 	"github.com/pliu/codey/internal/textutil"
+	"github.com/pliu/go-utils/set"
 )
 
 // commentMarker tags every comment/PR body codey posts, so the poller can
@@ -63,7 +64,10 @@ type Manager struct {
 	agents   *agent.Registry
 	notifier notify.Notifier
 	cfg      Config
-	polling  atomic.Bool
+	// prCommentUsers is normalized once from cfg.PRCommentUsers. A nil set
+	// allows all users; a non-nil empty set allows none.
+	prCommentUsers *set.Set[string]
+	polling        atomic.Bool
 	// gates holds one gate per agent (concurrency cap + usage-limit pause), so
 	// each agent's independent token budget is governed on its own.
 	gatesMu sync.Mutex
@@ -85,14 +89,15 @@ func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, not
 		notifier = notify.Nop{}
 	}
 	return &Manager{
-		store:    st,
-		registry: registry,
-		agents:   agents,
-		notifier: notifier,
-		cfg:      cfg,
-		gates:    make(map[string]*gate),
-		inflight: make(map[string]bool),
-		randIntn: mrand.IntN,
+		store:          st,
+		registry:       registry,
+		agents:         agents,
+		notifier:       notifier,
+		cfg:            cfg,
+		prCommentUsers: newUserSet(cfg.PRCommentUsers),
+		gates:          make(map[string]*gate),
+		inflight:       make(map[string]bool),
+		randIntn:       mrand.IntN,
 	}
 }
 
@@ -726,25 +731,35 @@ func withoutCodeyComments(all []session.Feedback) []session.Feedback {
 // GitHub logins are case-insensitive. A nil allowlist preserves the historical
 // behavior of accepting every user; a configured but empty allowlist accepts
 // no feedback.
-func feedbackFromAllowedUsers(all []session.Feedback, allowedUsers []string) (allowed, ignored []session.Feedback) {
+func feedbackFromAllowedUsers(all []session.Feedback, allowedUsers *set.Set[string]) (allowed, ignored []session.Feedback) {
 	if allowedUsers == nil {
 		return all, nil
 	}
-	users := make(map[string]struct{}, len(allowedUsers))
-	for _, user := range allowedUsers {
-		user = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(user), "@"))
-		if user != "" {
-			users[strings.ToLower(user)] = struct{}{}
-		}
-	}
 	for _, f := range all {
-		if _, ok := users[strings.ToLower(f.Author)]; ok {
+		if allowedUsers.Contains(strings.ToLower(f.Author)) {
 			allowed = append(allowed, f)
 		} else {
 			ignored = append(ignored, f)
 		}
 	}
 	return allowed, ignored
+}
+
+// newUserSet normalizes a configured GitHub user allowlist once for reuse by
+// every poll. It preserves nil to distinguish an unset allowlist (allow all)
+// from an explicitly empty one (allow none).
+func newUserSet(users []string) *set.Set[string] {
+	if users == nil {
+		return nil
+	}
+	out := set.NewSet[string]()
+	for _, user := range users {
+		user = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(user), "@"))
+		if user != "" {
+			out.Add(strings.ToLower(user))
+		}
+	}
+	return out
 }
 
 // releaseWorkspace deletes the clone; it is recreated on demand for the next
