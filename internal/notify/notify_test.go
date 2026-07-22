@@ -32,24 +32,6 @@ func TestMultiFansOut(t *testing.T) {
 	}
 }
 
-func TestOnlyNeedsAttention(t *testing.T) {
-	r := &recorder{}
-	n := OnlyNeedsAttention(r)
-	for _, ty := range []session.EventType{
-		session.EventPROpened, session.EventReplied, session.EventMerged, session.EventClosed, session.EventError,
-	} {
-		n.Notify(context.Background(), session.Event{Type: ty})
-	}
-	if len(r.events) != 3 {
-		t.Fatalf("delivered %d, want 3 (pr_opened + replied + error)", len(r.events))
-	}
-	for _, e := range r.events {
-		if !e.Type.NeedsAttention() {
-			t.Fatalf("delivered a non-attention event: %s", e.Type)
-		}
-	}
-}
-
 // captureServer records the JSON bodies POSTed to it.
 func captureServer(t *testing.T) (*httptest.Server, *[]map[string]any, *[]http.Header) {
 	t.Helper()
@@ -70,6 +52,38 @@ func captureServer(t *testing.T) (*httptest.Server, *[]map[string]any, *[]http.H
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &bodies, &headers
+}
+
+func TestBroadcasterAppliesPolicyToAllDestinations(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		allEvents bool
+		want      int
+	}{
+		{name: "attention needed", want: 3},
+		{name: "all events", allEvents: true, want: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			global := &recorder{}
+			srv, bodies, _ := captureServer(t)
+			b := NewBroadcaster(global, tc.allEvents)
+			for _, ty := range []session.EventType{
+				session.EventPROpened, session.EventReplied, session.EventMerged, session.EventClosed, session.EventError,
+			} {
+				b.Notify(context.Background(), session.Event{Type: ty}, srv.URL)
+			}
+			if len(global.events) != tc.want || len(*bodies) != tc.want {
+				t.Fatalf("delivered global=%d webhook=%d, want %d each", len(global.events), len(*bodies), tc.want)
+			}
+			if !tc.allEvents {
+				for _, e := range global.events {
+					if !e.Type.NeedsAttention() {
+						t.Fatalf("delivered a non-attention event: %s", e.Type)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestDiscordPostsContent(t *testing.T) {

@@ -19,6 +19,7 @@ import (
 
 	"github.com/pliu/codey/internal/agent"
 	"github.com/pliu/codey/internal/hosting"
+	"github.com/pliu/codey/internal/notify"
 	"github.com/pliu/codey/internal/session"
 	"github.com/pliu/codey/internal/store"
 	"github.com/pliu/go-utils/set"
@@ -326,7 +327,7 @@ func newTestManagerN(t *testing.T, fake *fakeProvider) (*Manager, store.Store, *
 	// Register stub agents so CreateSession validation passes; lifecycle tests
 	// drive behavior via runAgentOverride, the dispatch test via these fns.
 	agents := agent.NewRegistry("claude", &stubAgent{name: "claude"}, &stubAgent{name: "codex"})
-	m := New(st, hosting.NewRegistry(fake), agents, rec, cfg)
+	m := New(st, hosting.NewRegistry(fake), agents, notify.NewBroadcaster(rec, true), cfg)
 	// Make random agent selection deterministic: always pick the first available
 	// agent (claude, since Names() is sorted), so lifecycle tests that create a
 	// session without naming an agent run on claude.

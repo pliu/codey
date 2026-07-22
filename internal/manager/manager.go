@@ -44,10 +44,7 @@ import (
 const commentMarker = "<!-- codey -->"
 
 type Config struct {
-	Port                 string
-	GitHubToken          string
 	DataDir              string
-	PollInterval         time.Duration
 	AgentTimeout         time.Duration
 	MaxConsecutiveErrors int
 	IssueLabel           string           // watch issues with this label ("" disables)
@@ -55,14 +52,13 @@ type Config struct {
 	PRCommentUsers       *set.Set[string] // watched-PR feedback authors; nil allows all, empty allows none
 	MaxConcurrency       int              // max sessions per agent running at once; 0 = unlimited
 	LimitCooldown        time.Duration    // pause length when an agent's limit reset time is unknown
-	NotifyAllEvents      bool             // deliver all events, not just attention-needed events
 }
 
 type Manager struct {
 	store    store.Store
 	registry *hosting.Registry
 	agents   *agent.Registry
-	notifier notify.Notifier
+	notifier notify.Broadcaster
 	cfg      Config
 	polling  atomic.Bool
 	// gates holds one gate per agent (concurrency cap + usage-limit pause), so
@@ -81,9 +77,9 @@ type Manager struct {
 	randIntn func(n int) int
 }
 
-func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, notifier notify.Notifier, cfg Config) *Manager {
+func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, notifier notify.Broadcaster, cfg Config) *Manager {
 	if notifier == nil {
-		notifier = notify.Nop{}
+		notifier = notify.NewBroadcaster(nil, false)
 	}
 	return &Manager{
 		store:    st,
@@ -309,9 +305,7 @@ func (m *Manager) updateUnlessTerminal(id string, fn func(*session.Session)) (bo
 func (m *Manager) AvailableAgentNames() []string { return m.agents.Available() }
 func (m *Manager) DefaultAgentName() string      { return m.agents.Default() }
 
-// emit delivers an event to the global notifier and, if the session has its
-// own webhook, to that too. The same "attention needed only" policy (unless
-// NotifyAllEvents) applies to both.
+// emit builds an event and hands it to the notifier for policy and delivery.
 func (m *Manager) emit(ctx context.Context, s session.Session, typ session.EventType, title, message string) {
 	e := session.Event{
 		ID:        "ev_" + newID(),
@@ -323,10 +317,7 @@ func (m *Manager) emit(ctx context.Context, s session.Session, typ session.Event
 		IssueURL:  s.IssueURL,
 		CreatedAt: time.Now().UTC(),
 	}
-	m.notifier.Notify(ctx, e)
-	if s.WebhookURL != "" && (m.cfg.NotifyAllEvents || typ.NeedsAttention()) {
-		notify.NewWebhook(s.WebhookURL).Notify(ctx, e)
-	}
+	m.notifier.Notify(ctx, e, s.WebhookURL)
 }
 
 // provider returns the hosting provider a session was created on.

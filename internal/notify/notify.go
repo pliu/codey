@@ -1,6 +1,6 @@
-// Package notify delivers session events to chat apps (Discord).
-// Implementations satisfy Notifier; Multi fans an event out to several, and
-// OnlyNeedsAttention filters down to events that require user attention.
+// Package notify delivers session events to chat apps (Discord) and
+// per-session webhooks. Implementations satisfy Notifier, while Broadcaster
+// applies the delivery policy and fans events out to the configured targets.
 package notify
 
 import (
@@ -36,17 +36,32 @@ func (m *Multi) Notify(ctx context.Context, e session.Event) {
 	}
 }
 
-// OnlyNeedsAttention wraps a notifier so it only forwards events that mean codey
-// is waiting on the user (PR opened / replied / error) — the rest
-// (merged/closed) are dropped.
-func OnlyNeedsAttention(n Notifier) Notifier {
-	return needsAttentionFilter{inner: n}
+// Broadcaster applies notification policy and delivers events to the global
+// notifier and the session's optional webhook.
+type Broadcaster interface {
+	Notify(ctx context.Context, e session.Event, webhookURL string)
 }
 
-type needsAttentionFilter struct{ inner Notifier }
+type broadcaster struct {
+	global    Notifier
+	allEvents bool
+}
 
-func (f needsAttentionFilter) Notify(ctx context.Context, e session.Event) {
-	if e.Type.NeedsAttention() {
-		f.inner.Notify(ctx, e)
+// NewBroadcaster returns a broadcaster that, unless allEvents is true, drops
+// lifecycle events that do not require user attention for both destinations.
+func NewBroadcaster(global Notifier, allEvents bool) Broadcaster {
+	if global == nil {
+		global = Nop{}
+	}
+	return &broadcaster{global: global, allEvents: allEvents}
+}
+
+func (b *broadcaster) Notify(ctx context.Context, e session.Event, webhookURL string) {
+	if !b.allEvents && !e.Type.NeedsAttention() {
+		return
+	}
+	b.global.Notify(ctx, e)
+	if webhookURL != "" {
+		NewWebhook(webhookURL).Notify(ctx, e)
 	}
 }

@@ -23,7 +23,7 @@ import (
 func main() {
 	cfg := loadConfig()
 
-	st, err := store.NewSQLite(filepath.Join(cfg.DataDir, "sessions.db"))
+	st, err := store.NewSQLite(filepath.Join(cfg.Manager.DataDir, "sessions.db"))
 	if err != nil {
 		log.Fatalf("open session store: %v", err)
 	}
@@ -54,7 +54,7 @@ func main() {
 	log.Printf("agents: %v available of %v (default %q)", agents.Available(), agents.Names(), agents.Default())
 	agents.AutoRefresh(time.Minute)
 
-	mgr := manager.New(st, registry, agents, buildNotifier(), cfg)
+	mgr := manager.New(st, registry, agents, buildNotifier(), cfg.Manager)
 
 	if err := mgr.RecoverOnStartup(); err != nil {
 		log.Fatalf("recover sessions: %v", err)
@@ -72,7 +72,7 @@ func main() {
 	}()
 
 	log.Printf("codey listening on :%s (poll interval %s, data dir %s)",
-		cfg.Port, cfg.PollInterval, cfg.DataDir)
+		cfg.Port, cfg.PollInterval, cfg.Manager.DataDir)
 	if err := http.ListenAndServe(":"+cfg.Port, server.New(mgr, st)); err != nil {
 		log.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func main() {
 // buildNotifier assembles the chat-app notifiers from the environment. By
 // default only attention-needed events (PR opened / replied / error) are
 // delivered; set NOTIFY_ALL_EVENTS to also receive merged/closed.
-func buildNotifier() notify.Notifier {
+func buildNotifier() notify.Broadcaster {
 	var chans []notify.Notifier
 
 	if url := os.Getenv("DISCORD_WEBHOOK_URL"); url != "" {
@@ -91,34 +91,37 @@ func buildNotifier() notify.Notifier {
 
 	if len(chans) == 0 {
 		log.Printf("notifications: no chat channels configured (set DISCORD_WEBHOOK_URL)")
-		return notify.Nop{}
 	}
 
-	var n notify.Notifier = notify.NewMulti(chans...)
-	if os.Getenv("NOTIFY_ALL_EVENTS") == "" {
-		n = notify.OnlyNeedsAttention(n)
-	}
-	return n
+	return notify.NewBroadcaster(notify.NewMulti(chans...), os.Getenv("NOTIFY_ALL_EVENTS") != "")
 }
 
-func loadConfig() manager.Config {
+type config struct {
+	Port         string
+	GitHubToken  string
+	PollInterval time.Duration
+	Manager      manager.Config
+}
+
+func loadConfig() config {
 	token := os.Getenv("GITHUB_TOKEN")
 	if token == "" {
 		log.Fatal("GITHUB_TOKEN is required (a token with repo contents read/write and pull request access)")
 	}
-	return manager.Config{
-		Port:                 envOr("PORT", "8080"),
-		GitHubToken:          token,
-		DataDir:              envOr("DATA_DIR", "data"),
-		PollInterval:         envDuration("POLL_INTERVAL", time.Minute),
-		AgentTimeout:         envDuration("AGENT_TIMEOUT", 30*time.Minute),
-		MaxConsecutiveErrors: envInt("MAX_CONSECUTIVE_ERRORS", 1),
-		MaxConcurrency:       envInt("MAX_CONCURRENCY", 1),
-		LimitCooldown:        envDuration("LIMIT_COOLDOWN", time.Hour),
-		NotifyAllEvents:      os.Getenv("NOTIFY_ALL_EVENTS") != "",
-		IssueLabel:           issueLabel(),
-		PRReviewTrigger:      prReviewTrigger(),
-		PRCommentUsers:       prCommentUsers(),
+	return config{
+		Port:         envOr("PORT", "8080"),
+		GitHubToken:  token,
+		PollInterval: envDuration("POLL_INTERVAL", time.Minute),
+		Manager: manager.Config{
+			DataDir:              envOr("DATA_DIR", "data"),
+			AgentTimeout:         envDuration("AGENT_TIMEOUT", 30*time.Minute),
+			MaxConsecutiveErrors: envInt("MAX_CONSECUTIVE_ERRORS", 1),
+			MaxConcurrency:       envInt("MAX_CONCURRENCY", 1),
+			LimitCooldown:        envDuration("LIMIT_COOLDOWN", time.Hour),
+			IssueLabel:           issueLabel(),
+			PRReviewTrigger:      prReviewTrigger(),
+			PRCommentUsers:       prCommentUsers(),
+		},
 	}
 }
 
