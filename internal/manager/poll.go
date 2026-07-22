@@ -338,7 +338,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		HeadSHA:        headSHA,
 		Summary:        replySummary(promptFeedback, newCommits),
 	}
-	res, checkpointed, err := m.runCheckpointableAgentTurn(ctx, prov, s, "feedback", prompt, s.AgentSessionID, continuation)
+	res, checkpointed, _, err := m.runCheckpointableAgentTurn(ctx, prov, s, "feedback", prompt, s.AgentSessionID, continuation)
 	if err != nil {
 		if agent.AsLimit(err) != nil && checkpointed {
 			return err

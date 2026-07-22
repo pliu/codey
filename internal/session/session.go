@@ -40,9 +40,9 @@ type Session struct {
 	Provider string `json:"provider"` // hosting provider name, e.g. "github"
 	Agent    string `json:"agent"`    // coding agent name, e.g. "claude", "codex", or "grok"
 	// AgentAutoSelected is true when Agent was chosen at random because the user
-	// didn't pin one. Such a session may be switched to a different available
-	// agent if its agent is throttled before the first turn establishes a
-	// conversation; a pinned agent is never switched.
+	// didn't pin one. Such a session may be restarted fresh on a different
+	// available agent if its first agent run immediately hits a usage limit; a
+	// pinned agent is never switched.
 	AgentAutoSelected bool   `json:"agent_auto_selected,omitempty"`
 	Owner             string `json:"owner"`
 	Repo              string `json:"repo"`

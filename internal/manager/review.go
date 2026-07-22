@@ -72,7 +72,7 @@ func (m *Manager) runReviewTask(id string) {
 		return
 	}
 	prompt := reviewPrompt(s, headSHA)
-	res, checkpointed, err := m.runCheckpointableAgentTurn(ctx, prov, s, "review", prompt, "", session.PendingAgentRun{
+	res, checkpointed, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "review", prompt, "", session.PendingAgentRun{
 		Kind: session.PendingAgentReview, OriginalPrompt: prompt, HeadSHA: headSHA,
 	})
 	if err != nil {
@@ -81,7 +81,11 @@ func (m *Manager) runReviewTask(id string) {
 				m.pauseForLimit(le, s.ID, m.agentName(s))
 				return
 			}
-			m.handleInitialLimit(le, s)
+			if startupLimit {
+				m.restartAfterStartupLimit(le, s)
+			} else {
+				m.pauseForLimit(le, s.ID, m.agentName(s))
+			}
 			return
 		}
 		fail(err)

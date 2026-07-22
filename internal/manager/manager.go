@@ -69,27 +69,39 @@ type Manager struct {
 	// CreateSession and a poll tick could start the same session twice.
 	inflightMu sync.Mutex
 	inflight   map[string]bool
+	// relaunchFresh marks an in-flight initial task that switched agents after
+	// an immediate startup limit. The launch wrapper consumes the mark after it
+	// releases the old agent's slot, then starts the replacement immediately.
+	relaunchFresh map[string]bool
 	// runAgentOverride, when non-nil, replaces real agent dispatch — a test
 	// seam so tests can stub the coding agent without spawning a CLI.
 	runAgentOverride func(ctx context.Context, workdir, prompt, resumeID string) (*agent.Result, error)
 	// randIntn returns a random index in [0,n); it backs random agent selection
 	// (pickAgent) and is a seam so tests can make the choice deterministic.
 	randIntn func(n int) int
+	// startupLimitWindow is the maximum agent-run duration that identifies a
+	// limit as an agent startup failure rather than an interrupted work turn.
+	// It is fixed to five seconds in production and mutable only as a test seam.
+	startupLimitWindow time.Duration
 }
+
+const defaultStartupLimitWindow = 5 * time.Second
 
 func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, notifier notify.Notifier, cfg Config) *Manager {
 	if notifier == nil {
 		notifier = notify.Nop{}
 	}
 	return &Manager{
-		store:    st,
-		registry: registry,
-		agents:   agents,
-		notifier: notifier,
-		cfg:      cfg,
-		gates:    make(map[string]*gate),
-		inflight: make(map[string]bool),
-		randIntn: mrand.IntN,
+		store:              st,
+		registry:           registry,
+		agents:             agents,
+		notifier:           notifier,
+		cfg:                cfg,
+		gates:              make(map[string]*gate),
+		inflight:           make(map[string]bool),
+		relaunchFresh:      make(map[string]bool),
+		randIntn:           mrand.IntN,
+		startupLimitWindow: defaultStartupLimitWindow,
 	}
 }
 
@@ -195,29 +207,43 @@ func (m *Manager) pauseForLimit(le *agent.LimitError, sessionID, agentName strin
 		sessionID, agentName, until.UTC().Format(time.RFC3339))
 }
 
-// handleInitialLimit reacts to a usage limit hit on a session's first run. It
-// pauses the throttled agent (like pauseForLimit), then — when the agent was
-// auto-selected and no conversation has been established yet — reassigns the
-// session to another currently-available agent so the poll loop relaunches it
-// there immediately, instead of waiting out the throttle on the chosen agent.
-// A user-pinned agent, or a session that already established a conversation, is
-// left to wait for its agent to refresh.
-func (m *Manager) handleInitialLimit(le *agent.LimitError, s session.Session) {
+// restartAfterStartupLimit reacts to a limit that rejected an auto-selected
+// agent within the startup window. It pauses that agent, discards any provider
+// conversation/resume state the failed startup happened to return, clears the
+// workspace, and immediately relaunches the session on another available
+// agent. If every other agent is unavailable, the session remains pending and
+// retries fresh after the failed agent's pause lifts.
+func (m *Manager) restartAfterStartupLimit(le *agent.LimitError, s session.Session) {
 	if current, ok, err := m.store.Get(s.ID); err == nil && ok {
 		s = current
 	}
 	current := m.agentName(s)
 	m.pauseForLimit(le, s.ID, current)
-	if !s.AgentAutoSelected || s.AgentSessionID != "" {
-		return
-	}
 	available := m.availableAgents(current)
 	if len(available) == 0 {
 		return // nothing else free; wait out current's throttle
 	}
 	next := available[m.randIntn(len(available))]
-	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) { x.Agent = next })
-	log.Printf("session %s: agent %q throttled on first run; reassigned to available agent %q",
+	updated, err := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
+		x.Agent = next
+		x.AgentSessionID = ""
+		x.AgentResumeState = ""
+		x.PendingAgentRun = nil
+		x.PendingDelivery = nil
+		x.ConsecutiveErrors = 0
+		x.Error = ""
+	})
+	if err != nil || !updated {
+		if err != nil {
+			log.Printf("session %s: reset after agent %q startup limit: %v", s.ID, current, err)
+		}
+		return
+	}
+	m.releaseWorkspace(s)
+	m.inflightMu.Lock()
+	m.relaunchFresh[s.ID] = true
+	m.inflightMu.Unlock()
+	log.Printf("session %s: agent %q hit a startup limit; restarting fresh on available agent %q",
 		s.ID, current, next)
 }
 
@@ -437,10 +463,30 @@ func (m *Manager) launch(id string, gated bool, ready func(session.Session) bool
 			}
 			m.inflightMu.Lock()
 			delete(m.inflight, id)
+			relaunchFresh := m.relaunchFresh[id]
+			delete(m.relaunchFresh, id)
 			m.inflightMu.Unlock()
+			if relaunchFresh {
+				m.startFreshSession(id)
+			}
 		}()
 		task(id)
 	}()
+}
+
+// startFreshSession starts the initial action for a just-reassigned session.
+// It is called only after the previous launch released its inflight marker and
+// old agent gate, so the replacement agent can acquire its own slot at once.
+func (m *Manager) startFreshSession(id string) {
+	s, ok, err := m.store.Get(id)
+	if err != nil || !ok || s.Status != session.StatusWorking {
+		return
+	}
+	if s.Mode == session.ModeReview {
+		m.startReview(id)
+		return
+	}
+	m.startInitial(id)
 }
 
 // startInitial launches the initial implement-and-open-PR task for a pending
@@ -505,12 +551,14 @@ func (m *Manager) runInitialTask(id string) {
 	// they have their own turn handler.
 	if s.IssueNumber != 0 {
 		log.Printf("session %s: picking up issue %s/%s#%d on agent %q", id, s.Owner, s.Repo, s.IssueNumber, m.agentName(s))
-		if err := m.handleIssueTurn(ctx, prov, s, issuePrompt(s), nil); err != nil {
+		startupLimit, err := m.handleIssueTurn(ctx, prov, s, issuePrompt(s), nil)
+		if err != nil {
 			if le := agent.AsLimit(err); le != nil {
-				// Leave the session pending (working, no PR); the poll loop
-				// retries the initial turn once the agent's pause lifts — on a
-				// different available agent if this one was auto-selected.
-				m.handleInitialLimit(le, s)
+				if startupLimit {
+					m.restartAfterStartupLimit(le, s)
+				} else {
+					m.pauseForLimit(le, s.ID, m.agentName(s))
+				}
 				return
 			}
 			fail(err)
@@ -582,7 +630,7 @@ func (m *Manager) runInitialTask(id string) {
 	if s.NewRepo {
 		prompt = designPrompt(s.Prompt, s.Owner+"/"+s.Repo, s.Branch)
 	}
-	res, checkpointed, err := m.runCheckpointableAgentTurn(ctx, prov, s, "initial", prompt, "", session.PendingAgentRun{
+	res, checkpointed, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "initial", prompt, "", session.PendingAgentRun{
 		Kind: session.PendingAgentInitial, OriginalPrompt: prompt,
 	})
 	if err != nil {
@@ -594,7 +642,11 @@ func (m *Manager) runInitialTask(id string) {
 				m.pauseForLimit(le, s.ID, m.agentName(s))
 				return
 			}
-			m.handleInitialLimit(le, s)
+			if startupLimit {
+				m.restartAfterStartupLimit(le, s)
+			} else {
+				m.pauseForLimit(le, s.ID, m.agentName(s))
+			}
 			return
 		}
 		fail(err)

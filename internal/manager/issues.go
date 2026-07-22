@@ -78,32 +78,32 @@ func (m *Manager) issueAgentDirective(body string) (agentName, remaining string)
 // code changes) or open a PR that closes the issue (code changes). handled is
 // the issue comments this turn is responding to (nil on the initial pickup),
 // used to advance the comment cursor.
-func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s session.Session, prompt string, handled []session.Feedback) error {
+func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s session.Session, prompt string, handled []session.Feedback) (bool, error) {
 	if err := freshWorkspace(prov, s, s.BaseBranch); err != nil {
-		return err
+		return false, err
 	}
 	if s.BaseBranch == "" {
 		base, err := gitops.CurrentBranch(s.Workspace)
 		if err != nil {
-			return err
+			return false, err
 		}
 		s.BaseBranch = base
 		_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) { x.BaseBranch = base })
 	}
 	if err := gitops.CreateBranch(s.Workspace, s.Branch); err != nil {
-		return err
+		return false, err
 	}
 	lastCheckedAt := lastCheckedAfterFeedback(s.LastCheckedAt, handled)
-	res, _, err := m.runCheckpointableAgentTurn(ctx, prov, s, "issue", prompt, s.AgentSessionID, session.PendingAgentRun{
+	res, _, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "issue", prompt, s.AgentSessionID, session.PendingAgentRun{
 		Kind:           session.PendingAgentIssue,
 		OriginalPrompt: prompt,
 		WatchDriven:    handled != nil,
 		LastCheckedAt:  lastCheckedAt,
 	})
 	if err != nil {
-		return err
+		return startupLimit, err
 	}
-	return m.completeIssueTurn(ctx, prov, s, res, lastCheckedAt)
+	return false, m.completeIssueTurn(ctx, prov, s, res, lastCheckedAt)
 }
 
 func (m *Manager) completeIssueTurn(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result, lastCheckedAt time.Time) error {
@@ -220,7 +220,7 @@ func (m *Manager) runIssueTurnTask(ctx context.Context, prov hosting.Provider, s
 		m.finishWatchTask(s, "issue turn", err)
 		return
 	}
-	err = m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers)
+	_, err = m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers)
 	if err != nil {
 		if cur, ok, _ := m.store.Get(s.ID); !ok || (cur.PendingDelivery == nil && cur.PendingAgentRun == nil) {
 			// Leave the comment cursor unadvanced and return to watching so the

@@ -393,7 +393,7 @@ func TestIssueLimitResumesConversationAndWorkspace(t *testing.T) {
 	m.cfg.IssueLabel = "codey"
 	m.cfg.LimitCooldown = 40 * time.Millisecond
 	fake.searchIssues = []session.Issue{{
-		Owner: "owner", Repo: "repo", Number: 12, Title: "Fix it", Body: "Fix the reported problem.", HTMLURL: "http://issue/12",
+		Owner: "owner", Repo: "repo", Number: 12, Title: "Fix it", Body: "claude Fix the reported problem.", HTMLURL: "http://issue/12",
 	}}
 
 	var calls atomic.Int32
@@ -545,10 +545,10 @@ func waitForReviewTriggerPendingAgent(t *testing.T, st store.Store, triggerID in
 	return session.Session{}
 }
 
-// TestFirstRunLimitSwitchesAgent: an auto-selected session whose chosen agent is
-// throttled on its first run is reassigned to another available agent and opens
-// a PR there, instead of waiting out the throttle on the original agent.
-func TestFirstRunLimitSwitchesAgent(t *testing.T) {
+// TestStartupLimitRestartsFreshOnAnotherAgent: an auto-selected session whose
+// chosen agent is immediately unavailable is restarted from scratch on another
+// agent, even if the rejected startup returned provider conversation state.
+func TestStartupLimitRestartsFreshOnAnotherAgent(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st := newTestManager(t, fake)
 	// A long cooldown means the only way to make progress is to switch agents:
@@ -558,7 +558,20 @@ func TestFirstRunLimitSwitchesAgent(t *testing.T) {
 	var calls int32
 	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
 		if atomic.AddInt32(&calls, 1) == 1 {
-			return nil, &agent.LimitError{Agent: "claude"}
+			if err := os.WriteFile(filepath.Join(wd, "partial.txt"), []byte("discard me\n"), 0o644); err != nil {
+				return nil, err
+			}
+			return &agent.Result{
+				SessionID:   "rejected-conversation",
+				Result:      "partial",
+				ResumeState: `{"thread_id":"rejected-conversation"}`,
+			}, &agent.LimitError{Agent: "claude"}
+		}
+		if resume != "" {
+			t.Fatalf("replacement agent resumed rejected conversation %q", resume)
+		}
+		if _, err := os.Stat(filepath.Join(wd, "partial.txt")); !os.IsNotExist(err) {
+			t.Fatalf("replacement workspace retained partial file; stat error = %v", err)
 		}
 		if err := os.WriteFile(filepath.Join(wd, "f.txt"), []byte("v1\n"), 0o644); err != nil {
 			return nil, err
@@ -578,7 +591,6 @@ func TestFirstRunLimitSwitchesAgent(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		m.PollOnce()
 		if cur, ok, _ := st.Get(s.ID); ok && cur.Status == session.StatusWatching {
 			if cur.Agent != "codex" {
 				t.Fatalf("session should have switched to codex, got agent=%q", cur.Agent)
@@ -589,9 +601,49 @@ func TestFirstRunLimitSwitchesAgent(t *testing.T) {
 			if _, paused := m.gateFor("claude").paused(); !paused {
 				t.Fatal("the throttled claude agent should still be paused")
 			}
+			if cur.AgentSessionID != "cs-1" || cur.AgentResumeState != "" || cur.PendingAgentRun != nil {
+				t.Fatalf("replacement session retained rejected provider state: %+v", cur)
+			}
+			runs, err := st.ListAgentRuns(s.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(runs) != 2 || runs[0].Agent != "claude" || runs[1].Agent != "codex" {
+				t.Fatalf("agent runs = %+v, want claude then codex", runs)
+			}
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatal("session never opened a PR after first-run reassignment")
+}
+
+func TestLimitAfterStartupWindowStaysWithOriginalAgent(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	m.cfg.LimitCooldown = time.Hour
+	m.startupLimitWindow = 20 * time.Millisecond
+
+	var calls atomic.Int32
+	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
+		calls.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		return &agent.Result{SessionID: "partial-conversation", Result: "partial"}, &agent.LimitError{Agent: "claude"}
+	}
+
+	s, err := m.CreateSession(CreateParams{RepoURL: "owner/repo", Prompt: "add a feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := waitPendingAgentRun(t, st, s.ID)
+	waitInitialIdle(t, m, s.ID)
+	if cur.Agent != "claude" || cur.PendingAgentRun.AgentSessionID != "partial-conversation" {
+		t.Fatalf("slower interrupted session should remain checkpointed on claude: %+v", cur)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("agent calls = %d, want 1 while claude is paused", calls.Load())
+	}
+	if _, paused := m.gateFor("claude").paused(); !paused {
+		t.Fatal("claude should be paused after the limit")
+	}
 }
