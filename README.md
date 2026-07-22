@@ -52,6 +52,8 @@ Notes:
 
 Every poll tick codey scans the authenticated GitHub user's activity feed for a matching **top-level PR conversation comment** they authored (the feed reflects comments within seconds, unlike the search index, but only retains ~300 events over 90 days). Only the authenticated user's own comments can trigger a review. The default trigger is `/codey review`; use `/codey review <agent>` to select a configured agent for that review. The bare trigger randomly selects a non-throttled agent, and an unknown agent name falls back to the same automatic selection. Each matching comment creates a one-shot review session: codey clones the PR head, asks the selected agent for a structured review, validates inline comment locations against the PR diff, and submits one GitHub PR review. Review sessions end after posting and do not watch the PR afterward. Set `PR_REVIEW_TRIGGER` to a different command to override the default, or explicitly set it to empty to disable review triggers.
 
+**Token type matters for private repos:** GitHub's activity feed omits private-repo events when the credential is a fine-grained PAT (`github_pat_…`), regardless of the token's repo access — so review triggers on **private** repos are only discovered with a **classic PAT** (`ghp_…`, `repo` scope). Public-repo triggers work with either token type.
+
 Discovery keeps no cursor: every poll scans the whole feed and skips comments already claimed by a review session. The trigger comment ID is stored on the review session under a unique index, so the same comment cannot trigger duplicate review sessions — even across restarts — and a comment whose feed event arrives late is simply picked up on a later scan. The first poll therefore claims every matching trigger comment still in the feed's retention window. The submitted review body carries a hidden session marker; if codey restarts after posting the review but before marking the session complete, startup recovery detects the marker and finishes the session without posting again.
 
 ## Requirements
@@ -63,7 +65,7 @@ Discovery keeps no cursor: every poll scans the whole feed and skips comments al
   - [OpenAI Codex](https://developers.openai.com/codex) — `codex` (`codex login` or `OPENAI_API_KEY`)
   - Grok Build — `grok` (`grok login` or `XAI_API_KEY`)
   - Only the agents you actually use need to be installed: codey autodiscovers which agent CLIs are on PATH at startup and re-checks every minute (like a config reloader), so installing or removing a CLI is picked up without a restart. Auto-selection only considers discovered agents, and if `DEFAULT_AGENT` is needed but not installed, another discovered agent is picked at random.
-- `GITHUB_TOKEN` — a GitHub token with **Contents: read & write** and **Pull requests: read & write** on the target repos (plus **Administration: write** / repo-creation permission if you use `new_repo`)
+- `GITHUB_TOKEN` — a GitHub token with **Contents: read & write** and **Pull requests: read & write** on the target repos (plus **Administration: write** / repo-creation permission if you use `new_repo`). A fine-grained PAT works for everything except [PR review triggers](#pr-review-triggers) on **private** repos — those need a classic PAT with `repo` scope, because the activity feed omits private-repo events for fine-grained tokens.
 
 ## Run
 
@@ -206,4 +208,4 @@ internal/server/    HTTP API + embedded web UI (internal/server/web/)
 ## Security notes
 
 - Agents run unattended (Claude with `--dangerously-skip-permissions`, Codex with `--dangerously-bypass-approvals-and-sandbox`, Grok with `--yolo`) and will execute code from the cloned repository (builds, tests). Only point codey at repositories you trust, and prefer running it in a container or VM.
-- The GitHub token is embedded in the git remote URL inside each workspace; workspaces live under `DATA_DIR`. The token is redacted from logs and error messages.
+- Workspaces live under `DATA_DIR`. Clone and push use a credential-embedded remote URL, but before each agent turn codey rewrites `origin` to a credential-free URL so the token is not present in `.git/config` while the unsandboxed agent runs (and could be read via prompt injection). The token is re-embedded only when the server pushes, then the workspace is usually deleted. The token is also redacted from logs and error messages.
