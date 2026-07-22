@@ -32,24 +32,6 @@ func TestMultiFansOut(t *testing.T) {
 	}
 }
 
-func TestOnlyNeedsAttention(t *testing.T) {
-	r := &recorder{}
-	n := OnlyNeedsAttention(r)
-	for _, ty := range []session.EventType{
-		session.EventPROpened, session.EventReplied, session.EventMerged, session.EventClosed, session.EventError,
-	} {
-		n.Notify(context.Background(), session.Event{Type: ty})
-	}
-	if len(r.events) != 3 {
-		t.Fatalf("delivered %d, want 3 (pr_opened + replied + error)", len(r.events))
-	}
-	for _, e := range r.events {
-		if !e.Type.NeedsAttention() {
-			t.Fatalf("delivered a non-attention event: %s", e.Type)
-		}
-	}
-}
-
 // captureServer records the JSON bodies POSTed to it.
 func captureServer(t *testing.T) (*httptest.Server, *[]map[string]any, *[]http.Header) {
 	t.Helper()

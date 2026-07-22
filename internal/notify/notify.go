@@ -1,6 +1,5 @@
 // Package notify delivers session events to chat apps (Discord).
-// Implementations satisfy Notifier; Multi fans an event out to several, and
-// OnlyNeedsAttention filters down to events that require user attention.
+// Implementations satisfy Notifier; Multi fans an event out to several.
 package notify
 
 import (
@@ -33,20 +32,5 @@ func NewMulti(notifiers ...Notifier) *Multi {
 func (m *Multi) Notify(ctx context.Context, e session.Event) {
 	for _, n := range m.notifiers {
 		n.Notify(ctx, e)
-	}
-}
-
-// OnlyNeedsAttention wraps a notifier so it only forwards events that mean codey
-// is waiting on the user (PR opened / replied / error) — the rest
-// (merged/closed) are dropped.
-func OnlyNeedsAttention(n Notifier) Notifier {
-	return needsAttentionFilter{inner: n}
-}
-
-type needsAttentionFilter struct{ inner Notifier }
-
-func (f needsAttentionFilter) Notify(ctx context.Context, e session.Event) {
-	if e.Type.NeedsAttention() {
-		f.inner.Notify(ctx, e)
 	}
 }

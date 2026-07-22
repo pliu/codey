@@ -17,11 +17,11 @@ Open `http://localhost:8080/` in a browser to view sessions and create new ones.
 
 ## Notifications (chat apps)
 
-Whenever a session reaches a point worth a look — a pull request opened, a reply/review posted on an existing PR, or an error that needs user attention — codey sends a notification to your configured chat apps. Delivery is fire-and-forget (failures are logged, not retried or stored). Notification channels implement the `notify.Notifier` interface; one is built in:
+Whenever a session emits a lifecycle event — a pull request opened, a reply/review posted, a PR merged or closed, or an error — codey sends a notification to your configured chat apps. Delivery is fire-and-forget (failures are logged, not retried or stored). Notification channels implement the `notify.Notifier` interface; one is built in:
 
 - **Discord** — set `DISCORD_WEBHOOK_URL` to a channel's incoming webhook URL (Server Settings → Integrations → Webhooks → New Webhook → Copy Webhook URL). No tokens, windows, or approvals — codey just POSTs each notification to the URL.
 
-By default only attention-needed events (PR opened / replied / error) are delivered; set `NOTIFY_ALL_EVENTS=1` to also receive merged/closed. Adding another channel (Slack, Telegram, email, …) is a new `notify.Notifier` implementation registered in `cmd/codey/main.go`.
+All events are delivered. Adding another channel (Slack, Telegram, email, …) is a new `notify.Notifier` implementation registered in `cmd/codey/main.go`.
 
 ## Rerunning a failed session
 
@@ -95,7 +95,6 @@ Configuration (env vars):
 | `MAX_CONCURRENCY` | `1` | Max sessions per agent running at once (`0` = unlimited) |
 | `LIMIT_COOLDOWN` | `1h` | How long to pause an agent after a usage limit when no reset time is reported |
 | `DISCORD_WEBHOOK_URL` | *(none)* | Discord channel incoming-webhook URL for notifications |
-| `NOTIFY_ALL_EVENTS` | *(unset)* | If set, deliver all events to globally configured chat apps, not just attention-needed events |
 
 ## API
 
@@ -131,7 +130,7 @@ curl -X POST localhost:8080/api/sessions \
   }'
 ```
 
-The raw event JSON (the `session.Event` shape — `id`, `session_id`, `type`, `title`, `message`, `pr_url`, `created_at`) is POSTed to the URL as-is, with no per-provider formatting. Per-session webhooks receive attention-needed events (PR opened / replied / error). Must be an `http(s)` URL or the request is rejected.
+The raw event JSON (the `session.Event` shape — `id`, `session_id`, `type`, `title`, `message`, `pr_url`, `created_at`) is POSTed to the URL as-is, with no per-provider formatting. Per-session webhooks receive every event. Must be an `http(s)` URL or the request is rejected.
 
 Hosting is abstracted behind a `hosting.Provider` interface with a registry that resolves each repo URL to the provider that handles it, so sessions on different hosts can run side by side. GitHub is the first implementation; GitLab/Bitbucket are added by implementing the interface and registering them in `cmd/codey/main.go`. Bare `owner/repo` (no host) resolves to the first registered provider (GitHub). Each session records its provider, so routing survives restarts.
 

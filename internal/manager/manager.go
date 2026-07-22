@@ -306,8 +306,7 @@ func (m *Manager) AvailableAgentNames() []string { return m.agents.Available() }
 func (m *Manager) DefaultAgentName() string      { return m.agents.Default() }
 
 // emit delivers an event to the global notifier and, if the session has its
-// own webhook, to that too. Per-session webhooks only deliver events that need
-// attention; global channels apply their filter when they are constructed.
+// own webhook, to that too.
 func (m *Manager) emit(ctx context.Context, s session.Session, typ session.EventType, title, message string) {
 	e := session.Event{
 		ID:        "ev_" + newID(),
@@ -320,7 +319,7 @@ func (m *Manager) emit(ctx context.Context, s session.Session, typ session.Event
 		CreatedAt: time.Now().UTC(),
 	}
 	m.notifier.Notify(ctx, e)
-	if s.WebhookURL != "" && typ.NeedsAttention() {
+	if s.WebhookURL != "" {
 		notify.NewWebhook(s.WebhookURL).Notify(ctx, e)
 	}
 }

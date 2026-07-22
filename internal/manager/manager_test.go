@@ -957,7 +957,7 @@ func TestEmitsLifecycleEvents(t *testing.T) {
 	}
 }
 
-func TestPerSessionWebhookReceivesEvents(t *testing.T) {
+func TestPerSessionWebhookReceivesAllEvents(t *testing.T) {
 	var mu sync.Mutex
 	var got []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -979,27 +979,40 @@ func TestPerSessionWebhookReceivesEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitStatus(t, st, s.ID, session.StatusWatching)
-
-	// The webhook POST happens synchronously in emit, but after the status is
-	// set to watching — poll for the delivery.
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(got)
-		mu.Unlock()
-		if n > 0 {
-			break
+	s = waitStatus(t, st, s.ID, session.StatusWatching)
+	waitForEvents := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(got)
+			mu.Unlock()
+			if n >= want {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
+	// Status changes immediately before emit, so wait for the opened delivery
+	// before advancing the fake PR to its terminal state.
+	waitForEvents(1)
+
+	// Terminal events are delivered too; there is no attention-only filter.
+	fake.state = hosting.PRMerged
+	fake.headSHA = s.LastHeadSHA
+	m.PollOnce()
+	waitStatus(t, st, s.ID, session.StatusMerged)
+	waitForEvents(2)
 	mu.Lock()
 	defer mu.Unlock()
-	if len(got) != 1 {
-		t.Fatalf("per-session webhook received %d events, want 1", len(got))
+	if len(got) != 2 {
+		t.Fatalf("per-session webhook received %d events, want 2", len(got))
 	}
 	if got[0]["type"] != "pr_opened" || got[0]["session_id"] != s.ID {
 		t.Fatalf("webhook payload = %v", got[0])
+	}
+	if got[1]["type"] != "merged" || got[1]["session_id"] != s.ID {
+		t.Fatalf("terminal webhook payload = %v", got[1])
 	}
 }
 

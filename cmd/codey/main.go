@@ -94,11 +94,7 @@ func buildNotifier() notify.Notifier {
 		return notify.Nop{}
 	}
 
-	var n notify.Notifier = notify.NewMulti(chans...)
-	if os.Getenv("NOTIFY_ALL_EVENTS") == "" {
-		n = notify.OnlyNeedsAttention(n)
-	}
-	return n
+	return notify.NewMulti(chans...)
 }
 
 type appConfig struct {
