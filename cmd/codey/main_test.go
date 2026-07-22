@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -51,6 +52,40 @@ func TestPRReviewTrigger(t *testing.T) {
 		t.Setenv("PR_REVIEW_TRIGGER", "")
 		if got := prReviewTrigger(); got != "" {
 			t.Fatalf("prReviewTrigger() = %q, want empty", got)
+		}
+	})
+}
+
+func TestPRCommentUsers(t *testing.T) {
+	t.Run("unset allows all users", func(t *testing.T) {
+		old, wasSet := os.LookupEnv("PR_COMMENT_USERS")
+		if err := os.Unsetenv("PR_COMMENT_USERS"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if wasSet {
+				_ = os.Setenv("PR_COMMENT_USERS", old)
+			} else {
+				_ = os.Unsetenv("PR_COMMENT_USERS")
+			}
+		})
+
+		if got := prCommentUsers(); got != nil {
+			t.Fatalf("prCommentUsers() = %v, want nil", got)
+		}
+	})
+
+	t.Run("parses comma-separated users", func(t *testing.T) {
+		t.Setenv("PR_COMMENT_USERS", " alice, bob ,,carol ")
+		if got, want := prCommentUsers(), []string{"alice", "bob", "carol"}; !slices.Equal(got, want) {
+			t.Fatalf("prCommentUsers() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("explicit empty allows no users", func(t *testing.T) {
+		t.Setenv("PR_COMMENT_USERS", "")
+		if got := prCommentUsers(); got == nil || len(got) != 0 {
+			t.Fatalf("prCommentUsers() = %#v, want non-nil empty slice", got)
 		}
 	})
 }

@@ -871,6 +871,38 @@ func TestWithoutCodeyComments(t *testing.T) {
 	}
 }
 
+func TestFeedbackFromAllowedUsers(t *testing.T) {
+	in := []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "conversation"},
+		{Kind: session.KindReviewComment, Author: "Bob", Body: "inline"},
+		{Kind: session.KindReview, Author: "carol", Body: "review summary"},
+	}
+
+	t.Run("nil allows all", func(t *testing.T) {
+		allowed, ignored := feedbackFromAllowedUsers(in, nil)
+		if len(allowed) != 3 || len(ignored) != 0 {
+			t.Fatalf("allowed=%+v ignored=%+v", allowed, ignored)
+		}
+	})
+
+	t.Run("configured list filters every feedback kind case-insensitively", func(t *testing.T) {
+		allowed, ignored := feedbackFromAllowedUsers(in, []string{"@ALICE", " bob "})
+		if len(allowed) != 2 || allowed[0].Author != "alice" || allowed[1].Author != "Bob" {
+			t.Fatalf("allowed = %+v", allowed)
+		}
+		if len(ignored) != 1 || ignored[0].Author != "carol" {
+			t.Fatalf("ignored = %+v", ignored)
+		}
+	})
+
+	t.Run("empty allows none", func(t *testing.T) {
+		allowed, ignored := feedbackFromAllowedUsers(in, []string{})
+		if len(allowed) != 0 || len(ignored) != 3 {
+			t.Fatalf("allowed=%+v ignored=%+v", allowed, ignored)
+		}
+	})
+}
+
 func TestEmitsLifecycleEvents(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st, rec := newTestManagerN(t, fake)
