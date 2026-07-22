@@ -449,6 +449,54 @@ func TestCommentsFilteredByMarkerNotAuthor(t *testing.T) {
 	}
 }
 
+func TestPRCommentUsersFilterWatchedFeedback(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	m.cfg.PRCommentUsers = []string{"alice"}
+	s := startSession(t, m, st)
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	at := time.Now().UTC().Add(time.Second)
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindComment, Author: "bob", Body: "please change this", CreatedAt: at},
+		{Kind: session.KindReviewComment, Author: "carol", Body: "recent inline comment", CreatedAt: at.Add(time.Second)},
+	}
+	called := false
+	m.runAgentOverride = func(context.Context, string, string, string) (*agent.Result, error) {
+		called = true
+		return &agent.Result{SessionID: "cs-1", Result: "should not run"}, nil
+	}
+
+	pollAndWait(t, m)
+	cur := waitStatus(t, st, s.ID, session.StatusWatching)
+	if called {
+		t.Fatal("feedback from users outside PR_COMMENT_USERS started a work unit")
+	}
+	if !cur.LastCheckedAt.After(at.Add(time.Second)) {
+		t.Fatalf("cursor did not consume ignored feedback: got %v", cur.LastCheckedAt)
+	}
+
+	allowedAt := cur.LastCheckedAt.Add(time.Second)
+	fake.feedback = append(fake.feedback, session.Feedback{
+		Kind: session.KindComment, Author: "Alice", Body: "allowed request", CreatedAt: allowedAt,
+	})
+	var gotPrompt string
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		gotPrompt = prompt
+		return &agent.Result{SessionID: "cs-1", Result: "Handled."}, nil
+	}
+
+	pollAndWait(t, m)
+	waitStatus(t, st, s.ID, session.StatusWatching)
+	if !strings.Contains(gotPrompt, "allowed request") {
+		t.Fatalf("allowed user's comment did not start a work unit:\n%s", gotPrompt)
+	}
+	if strings.Contains(gotPrompt, "please change this") || strings.Contains(gotPrompt, "recent inline comment") {
+		t.Fatalf("disallowed feedback leaked into prompt:\n%s", gotPrompt)
+	}
+}
+
 func TestReviewTriggerOnlyCommentDoesNotStartImplementWork(t *testing.T) {
 	dir := t.TempDir()
 	bare := seedOrigin(t, dir)
