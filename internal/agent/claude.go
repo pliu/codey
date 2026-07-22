@@ -34,8 +34,9 @@ type claudeResult struct {
 
 // Run executes one Claude Code turn. Claude Code persists sessions on disk
 // itself, so --resume works across server restarts. Permission checks are
-// bypassed because this runs unattended.
-func (c ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID string) (*Result, error) {
+// bypassed because this runs unattended. Resume state is unused: the CLI
+// reports each run's own cost directly.
+func (c ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID, _ string) (*Result, error) {
 	args := []string{"-p", "--output-format", "json", "--dangerously-skip-permissions"}
 	if resumeID != "" {
 		args = append(args, "--resume", resumeID)

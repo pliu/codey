@@ -46,12 +46,37 @@ type codexItem struct {
 }
 
 // codexUsage holds token counts from a usage event. Codex reports these as
-// cumulative totals for the run, not per-event increments.
+// cumulative totals for the whole thread — including turns from earlier
+// invocations when resuming — not per-event increments.
 type codexUsage struct {
 	InputTokens           int64 `json:"input_tokens"`
 	CachedInputTokens     int64 `json:"cached_input_tokens"`
 	OutputTokens          int64 `json:"output_tokens"`
 	ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
+}
+
+// codexResumeState is the opaque state carried between runs of one codex
+// thread (via Result.ResumeState): the last cumulative usage snapshot, tagged
+// with the thread it belongs to so state from another conversation is never
+// applied.
+type codexResumeState struct {
+	ThreadID string     `json:"thread_id"`
+	Usage    codexUsage `json:"usage"`
+}
+
+// codexPrevUsage decodes the usage baseline for a resumed thread. State that
+// is absent, malformed, or recorded for a different thread yields a zero
+// baseline, which prices the thread's full reported usage (the pre-baseline
+// behavior).
+func codexPrevUsage(resumeID, resumeState string) codexUsage {
+	if resumeID == "" || resumeState == "" {
+		return codexUsage{}
+	}
+	var st codexResumeState
+	if json.Unmarshal([]byte(resumeState), &st) != nil || st.ThreadID != resumeID {
+		return codexUsage{}
+	}
+	return st.Usage
 }
 
 type codexTokenPrice struct {
@@ -91,7 +116,7 @@ var codexTokenPrices = map[string]codexTokenPrice{
 // Run executes one Codex turn. Codex persists sessions itself, so resume by
 // thread id works across restarts. The sandbox/approval bypass makes it fully
 // unattended (this process already runs in an isolated workspace).
-func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID string) (*Result, error) {
+func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID, resumeState string) (*Result, error) {
 	args := []string{"exec"}
 	if resumeID != "" {
 		args = append(args, "resume", resumeID)
@@ -110,12 +135,20 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID string) (*Resu
 
 	runErr := cmd.Run()
 
-	sessionID, message, costUSD, codexErr := parseCodexOutput(stdout.Bytes(), c.Model)
+	sessionID, message, costUSD, lastUsage, codexErr := parseCodexOutput(stdout.Bytes(), c.Model, codexPrevUsage(resumeID, resumeState))
 	if resumeID != "" {
 		// Resuming keeps the original thread id; prefer it for stability.
 		sessionID = resumeID
 	}
 	result := &Result{SessionID: sessionID, Result: message, CostUSD: costUSD}
+	if sessionID != "" {
+		// Hand the thread's latest cumulative usage back to the caller (even on
+		// error paths: any partial usage was billed above, so the next resume
+		// must start from this baseline rather than re-price it).
+		if b, err := json.Marshal(codexResumeState{ThreadID: sessionID, Usage: lastUsage}); err == nil {
+			result.ResumeState = string(b)
+		}
+	}
 	if runErr != nil {
 		detail := codexErr
 		if detail == "" {
@@ -140,15 +173,17 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID string) (*Resu
 
 // parseCodexOutput scans the JSONL stream for the thread id, the last agent
 // message, token usage, and any error. Lines that don't parse as JSON are skipped.
-// Codex reports usage as cumulative totals for the run, so each event is priced
-// on its increment over the previous one (at the model in effect at that point);
-// the increments sum to the run's true total.
-func parseCodexOutput(out []byte, configuredModel string) (sessionID, message string, costUSD float64, errMsg string) {
+// Codex reports usage as cumulative totals for the whole thread, so each event
+// is priced on its increment over the previous snapshot (at the model in effect
+// at that point). prevUsage is the baseline from the last run of a resumed
+// thread — without it a resumed run would re-price every earlier turn — and
+// lastUsage is the final snapshot to persist as the next run's baseline
+// (prevUsage unchanged when the stream carried no usage events).
+func parseCodexOutput(out []byte, configuredModel string, prevUsage codexUsage) (sessionID, message string, costUSD float64, lastUsage codexUsage, errMsg string) {
 	model := configuredModel
 	if model == "" {
 		model = codexDefaultModel
 	}
-	var prevUsage codexUsage
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024) // allow long lines
 	for sc.Scan() {
@@ -184,7 +219,7 @@ func parseCodexOutput(out []byte, configuredModel string) (sessionID, message st
 			}
 		}
 	}
-	return sessionID, message, costUSD, errMsg
+	return sessionID, message, costUSD, prevUsage, errMsg
 }
 
 // codexUsageDelta returns the increment between two cumulative usage

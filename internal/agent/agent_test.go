@@ -96,7 +96,7 @@ func TestAutoRefresh(t *testing.T) {
 
 func TestClaudeRun(t *testing.T) {
 	stubBin(t, "claude", `printf '{"type":"result","subtype":"success","session_id":"sess-1","result":"args: %s","total_cost_usd":0.25}' "$*"`)
-	res, err := ClaudeCode{Model: "sonnet"}.Run(context.Background(), t.TempDir(), "do it", "prev")
+	res, err := ClaudeCode{Model: "sonnet"}.Run(context.Background(), t.TempDir(), "do it", "prev", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestClaudeRun(t *testing.T) {
 
 func TestClaudeFailedRunReturnsReportedOutputAndCost(t *testing.T) {
 	stubBin(t, "claude", `printf '{"type":"result","subtype":"error","is_error":true,"session_id":"sess-fail","result":"partial output","total_cost_usd":0.4}'`)
-	res, err := (ClaudeCode{}).Run(context.Background(), t.TempDir(), "do it", "")
+	res, err := (ClaudeCode{}).Run(context.Background(), t.TempDir(), "do it", "", "")
 	if err == nil {
 		t.Fatal("failed Claude result should surface as an error")
 	}
@@ -129,7 +129,7 @@ printf '{"type":"turn.started","model":"gpt-5.4-mini"}\n'
 printf '{"type":"item.completed","item":{"type":"agent_message","text":"args: %s"}}\n' "$*"
 printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50}}\n'
 printf '{"type":"turn.completed"}\n'`)
-	res, err := Codex{}.Run(context.Background(), t.TempDir(), "build it", "")
+	res, err := Codex{}.Run(context.Background(), t.TempDir(), "build it", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestCodexResumeUsesResumeSubcommandAndKeepsID(t *testing.T) {
 printf '{"type":"thread.started","thread_id":"ignored-new-id"}\n'
 printf '{"type":"agent_message","text":"args: %s"}\n' "$*"
 printf '{"type":"turn.completed","usage":{"input_tokens":2000,"cached_input_tokens":500,"output_tokens":100}}\n'`)
-	res, err := Codex{Model: "o4-mini"}.Run(context.Background(), t.TempDir(), "fix it", "th-99")
+	res, err := Codex{Model: "o4-mini"}.Run(context.Background(), t.TempDir(), "fix it", "th-99", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ printf '{"type":"thread.started","thread_id":"th-fail"}\n'
 printf '{"type":"agent_message","text":"partial output"}\n'
 printf '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}\n'
 printf '{"type":"error","message":"boom"}\n'`)
-	res, err := (Codex{}).Run(context.Background(), t.TempDir(), "x", "")
+	res, err := (Codex{}).Run(context.Background(), t.TempDir(), "x", "", "")
 	if err == nil {
 		t.Fatal("codex error event should surface as an error")
 	} else if !strings.Contains(err.Error(), "boom") {
@@ -188,14 +188,14 @@ printf '{"type":"error","message":"boom"}\n'`)
 
 func TestCodexMissingThreadID(t *testing.T) {
 	stubBin(t, "codex", `printf '{"type":"agent_message","text":"hi"}\n'`)
-	if _, err := (Codex{}).Run(context.Background(), t.TempDir(), "x", ""); err == nil {
+	if _, err := (Codex{}).Run(context.Background(), t.TempDir(), "x", "", ""); err == nil {
 		t.Fatal("missing thread id should error")
 	}
 }
 
 func TestCodexNonZeroExit(t *testing.T) {
 	stubBin(t, "codex", `echo "fatal: nope" >&2; exit 1`)
-	if _, err := (Codex{}).Run(context.Background(), t.TempDir(), "x", ""); err == nil {
+	if _, err := (Codex{}).Run(context.Background(), t.TempDir(), "x", "", ""); err == nil {
 		t.Fatal("non-zero exit should error")
 	} else if !strings.Contains(err.Error(), "nope") {
 		t.Fatalf("error should include stderr: %v", err)
@@ -205,12 +205,12 @@ func TestCodexNonZeroExit(t *testing.T) {
 func TestCodexCumulativeUsagePricedIncrementally(t *testing.T) {
 	// Codex reports usage as cumulative totals, so two snapshots must cost the
 	// same as the final one priced once, not the sum of both.
-	_, _, cost, errMsg := parseCodexOutput([]byte(`
+	_, _, cost, _, errMsg := parseCodexOutput([]byte(`
 {"type":"thread.started","thread_id":"th-1"}
 {"type":"turn.started","model":"gpt-5.4-mini"}
 {"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50}}
 {"type":"turn.completed","usage":{"input_tokens":3000,"cached_input_tokens":1400,"output_tokens":600,"reasoning_output_tokens":150}}
-`), "")
+`), "", codexUsage{})
 	if errMsg != "" {
 		t.Fatalf("unexpected error: %s", errMsg)
 	}
@@ -222,13 +222,13 @@ func TestCodexCumulativeUsagePricedIncrementally(t *testing.T) {
 }
 
 func TestCodexCumulativeUsagePricesEachIncrementAtCurrentModel(t *testing.T) {
-	_, _, cost, errMsg := parseCodexOutput([]byte(`
+	_, _, cost, _, errMsg := parseCodexOutput([]byte(`
 {"type":"thread.started","thread_id":"th-1"}
 {"type":"turn.started","model":"gpt-5.4-mini"}
 {"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50}}
 {"type":"turn.started","model":"o4-mini"}
 {"type":"turn.completed","usage":{"input_tokens":3000,"cached_input_tokens":900,"output_tokens":300,"reasoning_output_tokens":150}}
-`), "")
+`), "", codexUsage{})
 	if errMsg != "" {
 		t.Fatalf("unexpected error: %s", errMsg)
 	}
@@ -236,6 +236,81 @@ func TestCodexCumulativeUsagePricesEachIncrementAtCurrentModel(t *testing.T) {
 	// Increment at o4-mini: (1500*1.1 + 500*0.275 + 100*4.4) / 1M = 0.0022275.
 	if !closeEnough(cost, 0.0036075) {
 		t.Fatalf("cost = %.8f, want %.8f", cost, 0.0036075)
+	}
+}
+
+func TestCodexResumePricesOnlyTheIncrementOverStoredState(t *testing.T) {
+	// First run establishes the thread and its cumulative usage baseline.
+	stubBin(t, "codex", `
+printf '{"type":"thread.started","thread_id":"th-7"}\n'
+printf '{"type":"turn.started","model":"gpt-5.4-mini"}\n'
+printf '{"type":"agent_message","text":"first"}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50}}\n'`)
+	first, err := (Codex{}).Run(context.Background(), t.TempDir(), "build it", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ResumeState == "" {
+		t.Fatal("first run should report resume state")
+	}
+	if !closeEnough(first.CostUSD, 0.00138) {
+		t.Fatalf("first cost = %.8f, want %.8f", first.CostUSD, 0.00138)
+	}
+
+	// The resumed run reports thread-cumulative totals; seeded with the first
+	// run's state, only the increment is priced — not the whole history again.
+	stubBin(t, "codex", `
+printf '{"type":"thread.started","thread_id":"th-7"}\n'
+printf '{"type":"turn.started","model":"gpt-5.4-mini"}\n'
+printf '{"type":"agent_message","text":"second"}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":3000,"cached_input_tokens":1400,"output_tokens":600,"reasoning_output_tokens":150}}\n'`)
+	second, err := (Codex{}).Run(context.Background(), t.TempDir(), "keep going", "th-7", first.ResumeState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Increment: (1000 uncached * 0.75 + 1000 cached * 0.075 + 400 output * 4.5) / 1M.
+	if !closeEnough(second.CostUSD, 0.002625) {
+		t.Fatalf("resumed cost = %.8f, want %.8f (increment only)", second.CostUSD, 0.002625)
+	}
+	if second.ResumeState == first.ResumeState {
+		t.Fatal("resumed run should advance the stored baseline")
+	}
+}
+
+func TestCodexIgnoresResumeStateFromAnotherThread(t *testing.T) {
+	// State recorded for a different conversation must not offset this one.
+	state := `{"thread_id":"th-other","usage":{"input_tokens":900,"output_tokens":100}}`
+	stubBin(t, "codex", `
+printf '{"type":"thread.started","thread_id":"th-7"}\n'
+printf '{"type":"turn.started","model":"gpt-5.4-mini"}\n'
+printf '{"type":"agent_message","text":"hi"}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50}}\n'`)
+	res, err := (Codex{}).Run(context.Background(), t.TempDir(), "x", "th-7", state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Full totals priced, exactly as with no state at all.
+	if !closeEnough(res.CostUSD, 0.00138) {
+		t.Fatalf("cost = %.8f, want %.8f (mismatched state ignored)", res.CostUSD, 0.00138)
+	}
+}
+
+func TestCodexResumeStateKeptWhenRunReportsNoUsage(t *testing.T) {
+	// A resumed run that dies before any usage event must hand the previous
+	// baseline back unchanged, or the following resume would re-price history.
+	seed := `{"thread_id":"th-7","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50}}`
+	stubBin(t, "codex", `
+printf '{"type":"thread.started","thread_id":"th-7"}\n'
+printf '{"type":"error","message":"boom"}\n'`)
+	res, runErr := (Codex{}).Run(context.Background(), t.TempDir(), "x", "th-7", seed)
+	if runErr == nil {
+		t.Fatal("codex error event should surface as an error")
+	}
+	if res.CostUSD != 0 {
+		t.Fatalf("cost = %.8f, want 0 (no usage reported)", res.CostUSD)
+	}
+	if res.ResumeState != seed {
+		t.Fatalf("resume state = %s, want previous baseline %s", res.ResumeState, seed)
 	}
 }
 
@@ -276,11 +351,11 @@ func TestCodexTokenPrices(t *testing.T) {
 }
 
 func TestCodexUnknownModelLeavesCostZero(t *testing.T) {
-	_, _, cost, errMsg := parseCodexOutput([]byte(`
+	_, _, cost, _, errMsg := parseCodexOutput([]byte(`
 {"type":"thread.started","thread_id":"th-1"}
 {"type":"turn.started","model":"local-model"}
 {"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":100,"output_tokens":100}}
-`), "")
+`), "", codexUsage{})
 	if errMsg != "" {
 		t.Fatalf("unexpected error: %s", errMsg)
 	}
@@ -291,7 +366,7 @@ func TestCodexUnknownModelLeavesCostZero(t *testing.T) {
 
 func TestGrokRun(t *testing.T) {
 	stubBin(t, "grok", `printf '{"text":"args: %s","stopReason":"EndTurn","sessionId":"sess-g1"}' "$*"`)
-	res, err := Grok{Model: "grok-4.5"}.Run(context.Background(), t.TempDir(), "do it", "prev")
+	res, err := Grok{Model: "grok-4.5"}.Run(context.Background(), t.TempDir(), "do it", "prev", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +382,7 @@ func TestGrokRun(t *testing.T) {
 
 func TestGrokReportsErrorObject(t *testing.T) {
 	stubBin(t, "grok", `printf '{"type":"error","message":"boom"}'; exit 1`)
-	res, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", "")
+	res, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", "", "")
 	if err == nil {
 		t.Fatal("grok error object should surface as an error")
 	} else if !strings.Contains(err.Error(), "boom") {
@@ -320,14 +395,14 @@ func TestGrokReportsErrorObject(t *testing.T) {
 
 func TestGrokMissingSessionID(t *testing.T) {
 	stubBin(t, "grok", `printf '{"text":"hi","stopReason":"EndTurn"}'`)
-	if _, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", ""); err == nil {
+	if _, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", "", ""); err == nil {
 		t.Fatal("missing sessionId should error")
 	}
 }
 
 func TestGrokNonZeroExit(t *testing.T) {
 	stubBin(t, "grok", `echo "fatal: nope" >&2; exit 1`)
-	if _, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", ""); err == nil {
+	if _, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", "", ""); err == nil {
 		t.Fatal("non-zero exit should error")
 	} else if !strings.Contains(err.Error(), "nope") {
 		t.Fatalf("error should include stderr: %v", err)

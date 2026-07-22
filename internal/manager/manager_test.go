@@ -353,16 +353,16 @@ type stubAgent struct {
 	// unavailable simulates the agent's CLI missing from the host; the registry
 	// picks the change up on its next Refresh.
 	unavailable bool
-	fn          func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error)
+	fn          func(ctx context.Context, workdir, prompt, resume, resumeState string) (*agent.Result, error)
 }
 
 func (s *stubAgent) Name() string    { return s.name }
 func (s *stubAgent) Available() bool { return !s.unavailable }
-func (s *stubAgent) Run(ctx context.Context, wd, p, r string) (*agent.Result, error) {
+func (s *stubAgent) Run(ctx context.Context, wd, p, r, state string) (*agent.Result, error) {
 	if s.fn == nil {
 		return nil, fmt.Errorf("stubAgent %q has no behavior set", s.name)
 	}
-	return s.fn(ctx, wd, p, r)
+	return s.fn(ctx, wd, p, r, state)
 }
 
 func waitStatus(t *testing.T, st store.Store, id string, want session.Status) session.Session {
@@ -1161,8 +1161,8 @@ func TestDispatchesToSelectedAgent(t *testing.T) {
 	m, st, _ := newTestManagerN(t, fake)
 
 	var ran string
-	impl := func(name string) func(context.Context, string, string, string) (*agent.Result, error) {
-		return func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+	impl := func(name string) func(context.Context, string, string, string, string) (*agent.Result, error) {
+		return func(ctx context.Context, workdir, prompt, resume, _ string) (*agent.Result, error) {
 			ran = name
 			if err := os.WriteFile(filepath.Join(workdir, "f.txt"), []byte("x\n"), 0o644); err != nil {
 				return nil, err
@@ -1190,6 +1190,52 @@ func TestDispatchesToSelectedAgent(t *testing.T) {
 	}
 	if s.AgentSessionID != "codex-1" {
 		t.Fatalf("agent session id = %q, want codex-1", s.AgentSessionID)
+	}
+}
+
+// TestRunAgentRoundTripsResumeState verifies that agent-reported resume state
+// (codex's cumulative usage baseline) is persisted on the session and handed
+// back to the agent on the next turn — the piece that keeps a resumed codex
+// thread priced on its increment instead of re-billing its whole history.
+func TestRunAgentRoundTripsResumeState(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, _ := newTestManagerN(t, fake)
+
+	const state = `{"thread_id":"th-1","usage":{"input_tokens":10}}`
+	var gotState string
+	cx, _ := m.agents.Get("codex")
+	cx.(*stubAgent).fn = func(ctx context.Context, wd, p, r, resumeState string) (*agent.Result, error) {
+		gotState = resumeState
+		return &agent.Result{SessionID: "th-1", Result: "ok", ResumeState: state}, nil
+	}
+
+	s := session.Session{
+		ID: "state-rt", Agent: "codex", Status: session.StatusWorking,
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := st.Put(s); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := m.runAgent(context.Background(), s, "initial", t.TempDir(), "p", ""); err != nil {
+		t.Fatal(err)
+	}
+	if gotState != "" {
+		t.Fatalf("first run got resume state %q, want empty", gotState)
+	}
+	cur, _, err := st.Get(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.AgentResumeState != state {
+		t.Fatalf("stored resume state = %q, want %q", cur.AgentResumeState, state)
+	}
+
+	if _, err := m.runAgent(context.Background(), cur, "feedback", t.TempDir(), "p2", "th-1"); err != nil {
+		t.Fatal(err)
+	}
+	if gotState != state {
+		t.Fatalf("second run got resume state %q, want %q", gotState, state)
 	}
 }
 

@@ -236,7 +236,7 @@ func (m *Manager) runAgent(ctx context.Context, s session.Session, kind, workdir
 		var ag agent.Agent
 		ag, runErr = m.agents.Get(s.Agent)
 		if runErr == nil {
-			res, runErr = ag.Run(ctx, workdir, prompt, resumeID)
+			res, runErr = ag.Run(ctx, workdir, prompt, resumeID, s.AgentResumeState)
 		}
 	}
 	completed := time.Now().UTC()
@@ -259,6 +259,15 @@ func (m *Manager) runAgent(ctx context.Context, s session.Session, kind, workdir
 	}
 	if err := m.store.RecordAgentRun(run); err != nil {
 		log.Printf("session %s: record %s agent run: %v", s.ID, kind, err)
+	}
+	// Persist agent-reported resume state (e.g. codex's cumulative usage
+	// baseline) even for failed runs: any partial usage was billed on this
+	// run's record, so the next resume must not re-price it. The state is
+	// tagged with its conversation, so it is safe to store unconditionally.
+	if res != nil && res.ResumeState != "" && res.ResumeState != s.AgentResumeState {
+		if _, err := m.updateUnlessTerminal(s.ID, func(x *session.Session) { x.AgentResumeState = res.ResumeState }); err != nil {
+			log.Printf("session %s: save agent resume state: %v", s.ID, err)
+		}
 	}
 	return res, runErr
 }

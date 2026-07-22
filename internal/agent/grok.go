@@ -34,8 +34,8 @@ type grokResult struct {
 
 // Run executes one Grok turn. Grok persists sessions on disk itself, so
 // --resume works across server restarts. --yolo auto-approves tool use
-// because this runs unattended.
-func (g Grok) Run(ctx context.Context, workdir, prompt, resumeID string) (*Result, error) {
+// because this runs unattended. Resume state is unused: grok reports no cost.
+func (g Grok) Run(ctx context.Context, workdir, prompt, resumeID, _ string) (*Result, error) {
 	// -p takes the prompt as its value (not a trailing positional like claude).
 	args := []string{"-p", prompt, "--output-format", "json", "--yolo"}
 	if resumeID != "" {

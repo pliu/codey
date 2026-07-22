@@ -76,7 +76,7 @@ func TestAsLimit(t *testing.T) {
 func TestClaudeReturnsLimitError(t *testing.T) {
 	// A non-zero exit whose output names the session limit surfaces as *LimitError.
 	stubBin(t, "claude", `echo "You've hit your session limit · resets 7:30pm (America/New_York)" >&2; exit 1`)
-	_, err := ClaudeCode{}.Run(context.Background(), t.TempDir(), "do it", "")
+	_, err := ClaudeCode{}.Run(context.Background(), t.TempDir(), "do it", "", "")
 	var le *LimitError
 	if !errors.As(err, &le) {
 		t.Fatalf("expected *LimitError, got %v", err)

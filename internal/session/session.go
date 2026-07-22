@@ -43,17 +43,22 @@ type Session struct {
 	// didn't pin one. Such a session may be switched to a different available
 	// agent if its agent is throttled before the first turn establishes a
 	// conversation; a pinned agent is never switched.
-	AgentAutoSelected      bool             `json:"agent_auto_selected,omitempty"`
-	Owner                  string           `json:"owner"`
-	Repo                   string           `json:"repo"`
-	NewRepo                bool             `json:"new_repo,omitempty"`
-	Private                bool             `json:"private,omitempty"`
-	WebhookURL             string           `json:"webhook_url,omitempty"` // per-session notification webhook
-	Prompt                 string           `json:"prompt"`
-	BaseBranch             string           `json:"base_branch"`
-	Branch                 string           `json:"branch"`
-	Workspace              string           `json:"workspace"`
-	AgentSessionID         string           `json:"agent_session_id,omitempty"`
+	AgentAutoSelected bool   `json:"agent_auto_selected,omitempty"`
+	Owner             string `json:"owner"`
+	Repo              string `json:"repo"`
+	NewRepo           bool   `json:"new_repo,omitempty"`
+	Private           bool   `json:"private,omitempty"`
+	WebhookURL        string `json:"webhook_url,omitempty"` // per-session notification webhook
+	Prompt            string `json:"prompt"`
+	BaseBranch        string `json:"base_branch"`
+	Branch            string `json:"branch"`
+	Workspace         string `json:"workspace"`
+	AgentSessionID    string `json:"agent_session_id,omitempty"`
+	// AgentResumeState is opaque agent-reported state passed back on the next
+	// resumed turn (see agent.Result.ResumeState). The agent tags it with the
+	// conversation it belongs to, so a value left behind by another
+	// conversation is ignored rather than misapplied.
+	AgentResumeState       string           `json:"agent_resume_state,omitempty"`
 	PRNumber               int              `json:"pr_number,omitempty"`
 	PRURL                  string           `json:"pr_url,omitempty"`
 	IssueNumber            int              `json:"issue_number,omitempty"` // issue that triggered the session (0 = prompt-driven)

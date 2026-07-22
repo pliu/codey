@@ -26,6 +26,11 @@ type Result struct {
 	Result string
 	// CostUSD is the run cost if the agent reports it (0 if it doesn't).
 	CostUSD float64
+	// ResumeState is opaque agent-specific state to persist alongside
+	// SessionID and pass back as resumeState on the next resumed turn. Codex
+	// uses it to carry the thread's cumulative token usage so a resumed run is
+	// priced on its increment only; agents that don't need it leave it empty.
+	ResumeState string
 }
 
 // Agent runs one turn of a coding agent.
@@ -38,10 +43,11 @@ type Agent interface {
 	Available() bool
 	// Run executes one turn in workdir. If resumeID is non-empty the prior
 	// conversation is resumed; the returned SessionID is used to resume next
-	// time. A failed run may return both a partial Result and an error so callers
-	// can retain any output and reported cost. The agent runs unattended (no
-	// interactive approvals).
-	Run(ctx context.Context, workdir, prompt, resumeID string) (*Result, error)
+	// time, and resumeState echoes back the previous turn's ResumeState (empty
+	// when there is none). A failed run may return both a partial Result and an
+	// error so callers can retain any output and reported cost. The agent runs
+	// unattended (no interactive approvals).
+	Run(ctx context.Context, workdir, prompt, resumeID, resumeState string) (*Result, error)
 }
 
 // Registry holds the configured agents and a default, and tracks which of
