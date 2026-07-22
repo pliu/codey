@@ -21,6 +21,7 @@ import (
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/session"
 	"github.com/pliu/codey/internal/store"
+	"github.com/pliu/go-utils/set"
 )
 
 // --- fakes & helpers -------------------------------------------------------
@@ -871,6 +872,14 @@ func TestWithoutCodeyComments(t *testing.T) {
 	}
 }
 
+func stringSet(items ...string) *set.Set[string] {
+	out := set.NewSet[string]()
+	for _, item := range items {
+		out.Add(item)
+	}
+	return out
+}
+
 func TestFeedbackFromAllowedUsers(t *testing.T) {
 	in := []session.Feedback{
 		{Kind: session.KindComment, Author: "alice", Body: "conversation"},
@@ -886,7 +895,7 @@ func TestFeedbackFromAllowedUsers(t *testing.T) {
 	})
 
 	t.Run("configured list filters every feedback kind case-insensitively", func(t *testing.T) {
-		allowed, ignored := feedbackFromAllowedUsers(in, []string{"@ALICE", " bob "})
+		allowed, ignored := feedbackFromAllowedUsers(in, stringSet("alice", "bob"))
 		if len(allowed) != 2 || allowed[0].Author != "alice" || allowed[1].Author != "Bob" {
 			t.Fatalf("allowed = %+v", allowed)
 		}
@@ -896,7 +905,7 @@ func TestFeedbackFromAllowedUsers(t *testing.T) {
 	})
 
 	t.Run("empty allows none", func(t *testing.T) {
-		allowed, ignored := feedbackFromAllowedUsers(in, []string{})
+		allowed, ignored := feedbackFromAllowedUsers(in, stringSet())
 		if len(allowed) != 0 || len(ignored) != 3 {
 			t.Fatalf("allowed=%+v ignored=%+v", allowed, ignored)
 		}
