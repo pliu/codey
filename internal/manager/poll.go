@@ -165,6 +165,10 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	}
 	feedback := withoutCodeyComments(all)
 	feedback, ignoredFeedback := feedbackFromAllowedUsers(feedback, m.cfg.PRCommentUsers)
+	if len(ignoredFeedback) > 0 {
+		log.Printf("session %s: PR %s/%s#%d ignoring %d feedback item(s) from user(s) outside PR_COMMENT_USERS: %s",
+			s.ID, s.Owner, s.Repo, s.PRNumber, len(ignoredFeedback), strings.Join(feedbackAuthors(ignoredFeedback), ", "))
+	}
 	// PR review trigger comments ("/codey review" [agent]) are handled by
 	// pollReviewTriggers as one-shot review sessions. The implement session
 	// must not try to "address" them: alone they cause no work unit (cursor
@@ -198,7 +202,7 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	}
 
 	if len(promptFeedback) == 0 && len(newCommits) == 0 {
-		consumedFeedback := append(triggerFeedback, ignoredFeedback...)
+		consumedFeedback := append(append([]session.Feedback{}, triggerFeedback...), ignoredFeedback...)
 		if len(consumedFeedback) > 0 {
 			// Trigger-only or disallowed-author-only: no implement work, but
 			// consume the comments so the next poll does not keep rediscovering
@@ -287,6 +291,22 @@ func splitReviewTriggerFeedback(feedback []session.Feedback, trigger string) (ac
 		actionable = append(actionable, f)
 	}
 	return actionable, triggers
+}
+
+// feedbackAuthors returns each feedback author once, preserving first-seen
+// spelling and order while treating GitHub logins case-insensitively.
+func feedbackAuthors(feedback []session.Feedback) []string {
+	authors := make([]string, 0, len(feedback))
+	seen := make(map[string]struct{}, len(feedback))
+	for _, f := range feedback {
+		key := strings.ToLower(f.Author)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		authors = append(authors, f.Author)
+	}
+	return authors
 }
 
 // runWorkUnit reopens the session for new activity: re-clone the PR branch,

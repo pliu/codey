@@ -676,6 +676,19 @@ func TestSplitReviewTriggerFeedback(t *testing.T) {
 	}
 }
 
+func TestFeedbackAuthors(t *testing.T) {
+	feedback := []session.Feedback{
+		{Author: "alice"},
+		{Author: "Bob"},
+		{Author: "ALICE"},
+		{Author: "carol"},
+		{Author: "bob"},
+	}
+	if got, want := feedbackAuthors(feedback), []string{"alice", "Bob", "carol"}; !slices.Equal(got, want) {
+		t.Fatalf("feedbackAuthors() = %v, want %v", got, want)
+	}
+}
+
 func TestExternalCommitsReviewedNotModified(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st := newTestManager(t, fake)
