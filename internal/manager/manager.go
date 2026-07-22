@@ -36,6 +36,7 @@ import (
 	"github.com/pliu/codey/internal/session"
 	"github.com/pliu/codey/internal/store"
 	"github.com/pliu/codey/internal/textutil"
+	"github.com/pliu/go-utils/set"
 )
 
 // commentMarker tags every comment/PR body codey posts, so the poller can
@@ -49,12 +50,12 @@ type Config struct {
 	PollInterval         time.Duration
 	AgentTimeout         time.Duration
 	MaxConsecutiveErrors int
-	IssueLabel           string        // watch issues with this label ("" disables)
-	PRReviewTrigger      string        // top-level PR comment trigger ("" disables)
-	PRCommentUsers       []string      // watched-PR feedback authors; nil allows all, empty allows none
-	MaxConcurrency       int           // max sessions per agent running at once; 0 = unlimited
-	LimitCooldown        time.Duration // pause length when an agent's limit reset time is unknown
-	NotifyAllEvents      bool          // deliver all events, not just attention-needed events
+	IssueLabel           string           // watch issues with this label ("" disables)
+	PRReviewTrigger      string           // top-level PR comment trigger ("" disables)
+	PRCommentUsers       *set.Set[string] // watched-PR feedback authors; nil allows all, empty allows none
+	MaxConcurrency       int              // max sessions per agent running at once; 0 = unlimited
+	LimitCooldown        time.Duration    // pause length when an agent's limit reset time is unknown
+	NotifyAllEvents      bool             // deliver all events, not just attention-needed events
 }
 
 type Manager struct {
@@ -726,19 +727,12 @@ func withoutCodeyComments(all []session.Feedback) []session.Feedback {
 // GitHub logins are case-insensitive. A nil allowlist preserves the historical
 // behavior of accepting every user; a configured but empty allowlist accepts
 // no feedback.
-func feedbackFromAllowedUsers(all []session.Feedback, allowedUsers []string) (allowed, ignored []session.Feedback) {
+func feedbackFromAllowedUsers(all []session.Feedback, allowedUsers *set.Set[string]) (allowed, ignored []session.Feedback) {
 	if allowedUsers == nil {
 		return all, nil
 	}
-	users := make(map[string]struct{}, len(allowedUsers))
-	for _, user := range allowedUsers {
-		user = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(user), "@"))
-		if user != "" {
-			users[strings.ToLower(user)] = struct{}{}
-		}
-	}
 	for _, f := range all {
-		if _, ok := users[strings.ToLower(f.Author)]; ok {
+		if allowedUsers.Contains(strings.ToLower(f.Author)) {
 			allowed = append(allowed, f)
 		} else {
 			ignored = append(ignored, f)
