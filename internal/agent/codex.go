@@ -49,10 +49,9 @@ type codexItem struct {
 // cumulative totals for the whole thread — including turns from earlier
 // invocations when resuming — not per-event increments.
 type codexUsage struct {
-	InputTokens           int64 `json:"input_tokens"`
-	CachedInputTokens     int64 `json:"cached_input_tokens"`
-	OutputTokens          int64 `json:"output_tokens"`
-	ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
+	InputTokens       int64 `json:"input_tokens"`
+	CachedInputTokens int64 `json:"cached_input_tokens"`
+	OutputTokens      int64 `json:"output_tokens"`
 }
 
 // codexResumeState is the opaque state carried between runs of one codex
@@ -226,10 +225,9 @@ func parseCodexOutput(out []byte, configuredModel string, prevUsage codexUsage) 
 // snapshots. Components are clamped at zero in case a counter ever resets.
 func codexUsageDelta(cur, prev codexUsage) codexUsage {
 	return codexUsage{
-		InputTokens:           max(0, cur.InputTokens-prev.InputTokens),
-		CachedInputTokens:     max(0, cur.CachedInputTokens-prev.CachedInputTokens),
-		OutputTokens:          max(0, cur.OutputTokens-prev.OutputTokens),
-		ReasoningOutputTokens: max(0, cur.ReasoningOutputTokens-prev.ReasoningOutputTokens),
+		InputTokens:       max(0, cur.InputTokens-prev.InputTokens),
+		CachedInputTokens: max(0, cur.CachedInputTokens-prev.CachedInputTokens),
+		OutputTokens:      max(0, cur.OutputTokens-prev.OutputTokens),
 	}
 }
 

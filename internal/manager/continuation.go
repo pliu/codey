@@ -92,13 +92,7 @@ func (m *Manager) runPendingAgentTask(id string) {
 
 	res := &agent.Result{SessionID: pending.AgentSessionID, Result: pending.CompletedOutput}
 	if !pending.Completed {
-		if err := stripRemoteToken(prov, s); err != nil {
-			m.failTask(ctx, id, "agent continuation", "Agent continuation failed", err)
-			return
-		}
-		cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
-		res, err = m.runAgent(cctx, s, pending.Kind, s.Workspace, continuationPrompt(pending), pending.AgentSessionID)
-		cancel()
+		res, err = m.runAgentTurn(ctx, prov, s, pending.Kind, continuationPrompt(pending), pending.AgentSessionID)
 		if err != nil {
 			if le := agent.AsLimit(err); le != nil {
 				if res != nil && res.SessionID != "" {

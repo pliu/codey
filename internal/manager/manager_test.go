@@ -318,7 +318,7 @@ func newTestManagerN(t *testing.T, fake *fakeProvider) (*Manager, store.Store, *
 	}
 	t.Cleanup(func() { st.Close() })
 	cfg := Config{
-		DataDir:              t.TempDir(),
+		WorkspaceDir:         filepath.Join(t.TempDir(), "workspaces"),
 		AgentTimeout:         time.Minute,
 		MaxConsecutiveErrors: 3,
 	}
@@ -796,7 +796,7 @@ func TestRerunRevivesErroredReviewSession(t *testing.T) {
 		ID: "rev-err", Mode: session.ModeReview, Owner: "owner", Repo: "repo", Provider: "fake",
 		Agent: "claude", PRNumber: 3, ReviewTriggerCommentID: 99,
 		Status: session.StatusError, ConsecutiveErrors: 3, Error: "boom",
-		CreatedAt: now, LastCheckedAt: now, Workspace: filepath.Join(m.cfg.DataDir, "workspaces", "rev-err"),
+		CreatedAt: now, LastCheckedAt: now, Workspace: filepath.Join(m.cfg.WorkspaceDir, "rev-err"),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -844,7 +844,7 @@ func TestRerunPropagatesResumeUpdateError(t *testing.T) {
 	failing := &failingUpdateStore{Store: st, err: fmt.Errorf("db down")}
 	agents := agent.NewRegistry("claude", &stubAgent{name: "claude"})
 	m := New(failing, hosting.NewRegistry(&fakeProvider{}), agents, nil, Config{
-		DataDir: t.TempDir(), AgentTimeout: time.Minute, MaxConsecutiveErrors: 3,
+		WorkspaceDir: filepath.Join(t.TempDir(), "workspaces"), AgentTimeout: time.Minute, MaxConsecutiveErrors: 3,
 	})
 
 	if err := m.Rerun("err-db"); err == nil || !strings.Contains(err.Error(), "db down") {
@@ -1454,7 +1454,7 @@ func TestRecoverOnStartupRestartsImplementation(t *testing.T) {
 	dead := session.Session{
 		ID: "dead01", RepoURL: "owner/repo", Provider: "fake",
 		Owner: "owner", Repo: "repo", Prompt: "do it",
-		Branch: "codey/dead01", Workspace: filepath.Join(m.cfg.DataDir, "workspaces", "dead01"),
+		Branch: "codey/dead01", Workspace: filepath.Join(m.cfg.WorkspaceDir, "dead01"),
 		Status: session.StatusWorking, CreatedAt: now, LastCheckedAt: now,
 	}
 	if err := st.Put(dead); err != nil {

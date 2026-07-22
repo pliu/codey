@@ -95,7 +95,7 @@ Configuration (env vars):
 | `MAX_CONCURRENCY` | `1` | Max sessions per agent running at once (`0` = unlimited) |
 | `LIMIT_COOLDOWN` | `1h` | How long to pause an agent after a usage limit when no reset time is reported |
 | `DISCORD_WEBHOOK_URL` | *(none)* | Discord channel incoming-webhook URL for notifications |
-| `NOTIFY_ALL_EVENTS` | *(unset)* | If set, deliver all events, not just attention-needed events |
+| `NOTIFY_ALL_EVENTS` | *(unset)* | If set, deliver all events to globally configured chat apps, not just attention-needed events |
 
 ## API
 
@@ -131,7 +131,7 @@ curl -X POST localhost:8080/api/sessions \
   }'
 ```
 
-The raw event JSON (the `session.Event` shape — `id`, `session_id`, `type`, `title`, `message`, `pr_url`, `created_at`) is POSTed to the URL as-is, with no per-provider formatting. The same default filter applies (PR opened / replied only, unless `NOTIFY_ALL_EVENTS` is set). Must be an `http(s)` URL or the request is rejected.
+The raw event JSON (the `session.Event` shape — `id`, `session_id`, `type`, `title`, `message`, `pr_url`, `created_at`) is POSTed to the URL as-is, with no per-provider formatting. Per-session webhooks receive attention-needed events (PR opened / replied / error). Must be an `http(s)` URL or the request is rejected.
 
 Hosting is abstracted behind a `hosting.Provider` interface with a registry that resolves each repo URL to the provider that handles it, so sessions on different hosts can run side by side. GitHub is the first implementation; GitLab/Bitbucket are added by implementing the interface and registering them in `cmd/codey/main.go`. Bare `owner/repo` (no host) resolves to the first registered provider (GitHub). Each session records its provider, so routing survives restarts.
 

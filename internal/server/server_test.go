@@ -29,7 +29,7 @@ func newTestServer(t *testing.T) (http.Handler, store.Store) {
 	t.Cleanup(func() { st.Close() })
 	agents := agent.NewRegistry("claude", agent.ClaudeCode{}, agent.Codex{}, agent.Grok{})
 	m := manager.New(st, hosting.NewRegistry(hosting.NewGitHub("dummy")), agents, nil, manager.Config{
-		DataDir: t.TempDir(), AgentTimeout: time.Minute, MaxConsecutiveErrors: 3,
+		WorkspaceDir: filepath.Join(t.TempDir(), "workspaces"), AgentTimeout: time.Minute, MaxConsecutiveErrors: 3,
 	})
 	return New(m, st), st
 }

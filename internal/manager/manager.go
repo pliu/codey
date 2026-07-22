@@ -44,10 +44,7 @@ import (
 const commentMarker = "<!-- codey -->"
 
 type Config struct {
-	Port                 string
-	GitHubToken          string
-	DataDir              string
-	PollInterval         time.Duration
+	WorkspaceDir         string
 	AgentTimeout         time.Duration
 	MaxConsecutiveErrors int
 	IssueLabel           string           // watch issues with this label ("" disables)
@@ -55,7 +52,6 @@ type Config struct {
 	PRCommentUsers       *set.Set[string] // watched-PR feedback authors; nil allows all, empty allows none
 	MaxConcurrency       int              // max sessions per agent running at once; 0 = unlimited
 	LimitCooldown        time.Duration    // pause length when an agent's limit reset time is unknown
-	NotifyAllEvents      bool             // deliver all events, not just attention-needed events
 }
 
 type Manager struct {
@@ -310,8 +306,8 @@ func (m *Manager) AvailableAgentNames() []string { return m.agents.Available() }
 func (m *Manager) DefaultAgentName() string      { return m.agents.Default() }
 
 // emit delivers an event to the global notifier and, if the session has its
-// own webhook, to that too. The same "attention needed only" policy (unless
-// NotifyAllEvents) applies to both.
+// own webhook, to that too. Per-session webhooks only deliver events that need
+// attention; global channels apply their filter when they are constructed.
 func (m *Manager) emit(ctx context.Context, s session.Session, typ session.EventType, title, message string) {
 	e := session.Event{
 		ID:        "ev_" + newID(),
@@ -324,7 +320,7 @@ func (m *Manager) emit(ctx context.Context, s session.Session, typ session.Event
 		CreatedAt: time.Now().UTC(),
 	}
 	m.notifier.Notify(ctx, e)
-	if s.WebhookURL != "" && (m.cfg.NotifyAllEvents || typ.NeedsAttention()) {
+	if s.WebhookURL != "" && typ.NeedsAttention() {
 		notify.NewWebhook(s.WebhookURL).Notify(ctx, e)
 	}
 }
@@ -392,7 +388,7 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 		Prompt:            p.Prompt,
 		BaseBranch:        baseBranch,
 		Branch:            "codey/" + id,
-		Workspace:         filepath.Join(m.cfg.DataDir, "workspaces", id),
+		Workspace:         filepath.Join(m.cfg.WorkspaceDir, id),
 		Status:            session.StatusWorking,
 		LastCheckedAt:     now,
 		CreatedAt:         now,
@@ -583,27 +579,15 @@ func (m *Manager) runInitialTask(id string) {
 		return
 	}
 
-	if err := stripRemoteToken(prov, s); err != nil {
-		fail(err)
-		return
-	}
-
 	prompt := implementPrompt(s.Prompt, s.Branch)
 	if s.NewRepo {
 		prompt = designPrompt(s.Prompt, s.Owner+"/"+s.Repo, s.Branch)
 	}
-	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
-	defer cancel()
-	res, err := m.runAgent(cctx, s, "initial", s.Workspace, prompt, "")
+	res, checkpointed, err := m.runCheckpointableAgentTurn(ctx, prov, s, "initial", prompt, "", session.PendingAgentRun{
+		Kind: session.PendingAgentInitial, OriginalPrompt: prompt,
+	})
 	if err != nil {
 		if le := agent.AsLimit(err); le != nil {
-			checkpointed, saveErr := m.checkpointAgentLimit(s, session.PendingAgentRun{
-				Kind: session.PendingAgentInitial, OriginalPrompt: prompt,
-			}, res, "")
-			if saveErr != nil {
-				fail(saveErr)
-				return
-			}
 			// A returned conversation ID pins this partially-completed turn to
 			// the same agent and workspace. Without one, retain the established
 			// fresh-retry/reassignment behavior.
@@ -835,27 +819,26 @@ func (m *Manager) Rerun(id string) error {
 // (used by Rerun to clear error fields atomically). The boolean is whether that
 // update matched s.Status and applied; store errors are returned to the caller.
 func (m *Manager) resume(s session.Session, before func(*session.Session)) (bool, error) {
-	// Pick the next status and, for working states, the task to relaunch;
-	// watching states need no task — the poller rediscovers the activity.
+	action := nextSessionAction(s)
 	next := session.StatusWorking
 	var start func(string)
-	switch {
-	case s.PendingAgentRun != nil:
+	switch action {
+	case actionResumeAgent:
 		log.Printf("session %s: resuming interrupted %s agent run", s.ID, s.PendingAgentRun.Kind)
 		start = m.startPendingAgentRun
-	case s.PendingDelivery != nil:
+	case actionDeliver:
 		log.Printf("session %s: resuming pending %s delivery", s.ID, s.PendingDelivery.Kind)
 		start = m.startPendingDelivery
-	case s.Mode == session.ModeReview:
+	case actionRunReview:
 		log.Printf("session %s: resuming PR review task", s.ID)
 		start = m.startReview
-	case s.PRNumber != 0:
+	case actionWatchPR:
 		log.Printf("session %s: resuming work unit via watching", s.ID)
 		next = session.StatusWatching
-	case s.IssueNumber != 0 && s.AgentSessionID != "":
+	case actionWatchIssue:
 		log.Printf("session %s: resuming issue turn via watching", s.ID)
 		next = session.StatusWatching
-	default:
+	case actionRunInitial:
 		log.Printf("session %s: (re)starting initial task", s.ID)
 		start = m.startInitial
 	}

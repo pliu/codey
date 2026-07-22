@@ -38,7 +38,7 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 		IssueNumber:       iss.Number,
 		IssueURL:          iss.HTMLURL,
 		Branch:            "codey/" + id,
-		Workspace:         filepath.Join(m.cfg.DataDir, "workspaces", id),
+		Workspace:         filepath.Join(m.cfg.WorkspaceDir, id),
 		Status:            session.StatusWorking,
 		LastCheckedAt:     now,
 		CreatedAt:         now,
@@ -74,28 +74,17 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	if err := gitops.CreateBranch(s.Workspace, s.Branch); err != nil {
 		return err
 	}
-	if err := stripRemoteToken(prov, s); err != nil {
-		return err
-	}
-
-	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
-	defer cancel()
-	res, err := m.runAgent(cctx, s, "issue", s.Workspace, prompt, s.AgentSessionID)
+	lastCheckedAt := lastCheckedAfterFeedback(s.LastCheckedAt, handled)
+	res, _, err := m.runCheckpointableAgentTurn(ctx, prov, s, "issue", prompt, s.AgentSessionID, session.PendingAgentRun{
+		Kind:           session.PendingAgentIssue,
+		OriginalPrompt: prompt,
+		WatchDriven:    handled != nil,
+		LastCheckedAt:  lastCheckedAt,
+	})
 	if err != nil {
-		if agent.AsLimit(err) != nil {
-			_, saveErr := m.checkpointAgentLimit(s, session.PendingAgentRun{
-				Kind:           session.PendingAgentIssue,
-				OriginalPrompt: prompt,
-				WatchDriven:    handled != nil,
-				LastCheckedAt:  lastCheckedAfterFeedback(s.LastCheckedAt, handled),
-			}, res, s.AgentSessionID)
-			if saveErr != nil {
-				return saveErr
-			}
-		}
 		return err
 	}
-	return m.completeIssueTurn(ctx, prov, s, res, lastCheckedAfterFeedback(s.LastCheckedAt, handled))
+	return m.completeIssueTurn(ctx, prov, s, res, lastCheckedAt)
 }
 
 func (m *Manager) completeIssueTurn(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result, lastCheckedAt time.Time) error {

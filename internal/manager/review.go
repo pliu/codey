@@ -71,23 +71,12 @@ func (m *Manager) runReviewTask(id string) {
 		fail(err)
 		return
 	}
-	if err := stripRemoteToken(prov, s); err != nil {
-		fail(err)
-		return
-	}
-
-	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
-	defer cancel()
-	res, err := m.runAgent(cctx, s, "review", s.Workspace, reviewPrompt(s, headSHA), "")
+	prompt := reviewPrompt(s, headSHA)
+	res, checkpointed, err := m.runCheckpointableAgentTurn(ctx, prov, s, "review", prompt, "", session.PendingAgentRun{
+		Kind: session.PendingAgentReview, OriginalPrompt: prompt, HeadSHA: headSHA,
+	})
 	if err != nil {
 		if le := agent.AsLimit(err); le != nil {
-			checkpointed, saveErr := m.checkpointAgentLimit(s, session.PendingAgentRun{
-				Kind: session.PendingAgentReview, OriginalPrompt: reviewPrompt(s, headSHA), HeadSHA: headSHA,
-			}, res, "")
-			if saveErr != nil {
-				fail(saveErr)
-				return
-			}
 			if checkpointed {
 				m.pauseForLimit(le, s.ID, m.agentName(s))
 				return
@@ -264,11 +253,10 @@ func (m *Manager) createReviewSession(ctx context.Context, prov hosting.Provider
 		Owner:                  pr.Owner,
 		Repo:                   pr.Repo,
 		Prompt:                 fmt.Sprintf("Review pull request %s/%s#%d after trigger comment %d.", pr.Owner, pr.Repo, pr.Number, cm.ID),
-		Workspace:              filepath.Join(m.cfg.DataDir, "workspaces", id),
+		Workspace:              filepath.Join(m.cfg.WorkspaceDir, id),
 		PRNumber:               pr.Number,
 		PRURL:                  pr.HTMLURL,
 		ReviewTriggerCommentID: cm.ID,
-		ReviewTriggerAuthor:    cm.Author,
 		Status:                 session.StatusWorking,
 		LastCheckedAt:          now,
 		LastHeadSHA:            headSHA,

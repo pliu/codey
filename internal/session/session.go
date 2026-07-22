@@ -64,7 +64,6 @@ type Session struct {
 	IssueNumber            int              `json:"issue_number,omitempty"` // issue that triggered the session (0 = prompt-driven)
 	IssueURL               string           `json:"issue_url,omitempty"`
 	ReviewTriggerCommentID int64            `json:"review_trigger_comment_id,omitempty"`
-	ReviewTriggerAuthor    string           `json:"review_trigger_author,omitempty"`
 	Status                 Status           `json:"status"`
 	LastCheckedAt          time.Time        `json:"last_checked_at"`
 	LastHeadSHA            string           `json:"last_head_sha,omitempty"`

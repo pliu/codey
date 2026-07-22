@@ -54,7 +54,7 @@ func main() {
 	log.Printf("agents: %v available of %v (default %q)", agents.Available(), agents.Names(), agents.Default())
 	agents.AutoRefresh(time.Minute)
 
-	mgr := manager.New(st, registry, agents, buildNotifier(), cfg)
+	mgr := manager.New(st, registry, agents, buildNotifier(), cfg.Manager)
 
 	if err := mgr.RecoverOnStartup(); err != nil {
 		log.Fatalf("recover sessions: %v", err)
@@ -101,24 +101,35 @@ func buildNotifier() notify.Notifier {
 	return n
 }
 
-func loadConfig() manager.Config {
+type appConfig struct {
+	Port         string
+	GitHubToken  string
+	DataDir      string
+	PollInterval time.Duration
+	Manager      manager.Config
+}
+
+func loadConfig() appConfig {
 	token := os.Getenv("GITHUB_TOKEN")
 	if token == "" {
 		log.Fatal("GITHUB_TOKEN is required (a token with repo contents read/write and pull request access)")
 	}
-	return manager.Config{
-		Port:                 envOr("PORT", "8080"),
-		GitHubToken:          token,
-		DataDir:              envOr("DATA_DIR", "data"),
-		PollInterval:         envDuration("POLL_INTERVAL", time.Minute),
-		AgentTimeout:         envDuration("AGENT_TIMEOUT", 30*time.Minute),
-		MaxConsecutiveErrors: envInt("MAX_CONSECUTIVE_ERRORS", 1),
-		MaxConcurrency:       envInt("MAX_CONCURRENCY", 1),
-		LimitCooldown:        envDuration("LIMIT_COOLDOWN", time.Hour),
-		NotifyAllEvents:      os.Getenv("NOTIFY_ALL_EVENTS") != "",
-		IssueLabel:           issueLabel(),
-		PRReviewTrigger:      prReviewTrigger(),
-		PRCommentUsers:       prCommentUsers(),
+	dataDir := envOr("DATA_DIR", "data")
+	return appConfig{
+		Port:         envOr("PORT", "8080"),
+		GitHubToken:  token,
+		DataDir:      dataDir,
+		PollInterval: envDuration("POLL_INTERVAL", time.Minute),
+		Manager: manager.Config{
+			WorkspaceDir:         filepath.Join(dataDir, "workspaces"),
+			AgentTimeout:         envDuration("AGENT_TIMEOUT", 30*time.Minute),
+			MaxConsecutiveErrors: envInt("MAX_CONSECUTIVE_ERRORS", 1),
+			MaxConcurrency:       envInt("MAX_CONCURRENCY", 1),
+			LimitCooldown:        envDuration("LIMIT_COOLDOWN", time.Hour),
+			IssueLabel:           issueLabel(),
+			PRReviewTrigger:      prReviewTrigger(),
+			PRCommentUsers:       prCommentUsers(),
+		},
 	}
 }
 

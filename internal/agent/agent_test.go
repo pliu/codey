@@ -298,7 +298,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 func TestCodexResumeStateKeptWhenRunReportsNoUsage(t *testing.T) {
 	// A resumed run that dies before any usage event must hand the previous
 	// baseline back unchanged, or the following resume would re-price history.
-	seed := `{"thread_id":"th-7","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50}}`
+	seed := `{"thread_id":"th-7","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200}}`
 	stubBin(t, "codex", `
 printf '{"type":"thread.started","thread_id":"th-7"}\n'
 printf '{"type":"error","message":"boom"}\n'`)

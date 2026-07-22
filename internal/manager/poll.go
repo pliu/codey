@@ -72,24 +72,21 @@ func (m *Manager) PollOnce() {
 		return
 	}
 	for _, s := range sessions {
-		if s.Status == session.StatusWorking && s.PendingAgentRun != nil {
-			m.startPendingAgentRun(s.ID)
-			continue
-		}
-		if s.Status == session.StatusWorking && s.PendingDelivery != nil {
-			m.startPendingDelivery(s.ID)
-			continue
-		}
-		if s.Mode == session.ModeReview && s.Status == session.StatusWorking {
-			m.startReview(s.ID)
-			continue
-		}
-		// Relaunch pending initial tasks (freshly created, recovered after a
-		// restart, or deferred by a full slot / usage-limit pause). The gate
-		// makes this a no-op when there's nothing free to launch; it covers
-		// both prompt-driven and issue-driven sessions in their initial turn.
-		if s.Status == session.StatusWorking && s.PRNumber == 0 {
-			m.startInitial(s.ID)
+		action := nextSessionAction(s)
+		if s.Status == session.StatusWorking {
+			switch action {
+			case actionResumeAgent:
+				m.startPendingAgentRun(s.ID)
+			case actionDeliver:
+				m.startPendingDelivery(s.ID)
+			case actionRunReview:
+				m.startReview(s.ID)
+			case actionRunInitial:
+				// Freshly created, recovered after a restart, or deferred by
+				// a full slot / usage-limit pause. The gate makes this a no-op
+				// until the session can run.
+				m.startInitial(s.ID)
+			}
 			continue
 		}
 		if s.Status != session.StatusWatching {
@@ -104,10 +101,10 @@ func (m *Manager) PollOnce() {
 		// A session watches its PR once one exists; before that, an
 		// issue-driven session watches the issue for answers.
 		var checkErr error
-		switch {
-		case s.PRNumber != 0:
+		switch action {
+		case actionWatchPR:
 			checkErr = m.checkSession(ctx, s)
-		case s.IssueNumber != 0:
+		case actionWatchIssue:
 			checkErr = m.checkIssue(ctx, s)
 		default:
 			continue
@@ -332,13 +329,6 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		revert()
 		return err
 	}
-	if err := stripRemoteToken(prov, s); err != nil {
-		revert()
-		return err
-	}
-
-	cctx, cancel := context.WithTimeout(ctx, m.cfg.AgentTimeout)
-	defer cancel()
 	prompt := workPrompt(promptFeedback, newCommits, s.LastHeadSHA, headSHA)
 	continuation := session.PendingAgentRun{
 		Kind:           session.PendingAgentFeedback,
@@ -348,17 +338,10 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		HeadSHA:        headSHA,
 		Summary:        replySummary(promptFeedback, newCommits),
 	}
-	res, err := m.runAgent(cctx, s, "feedback", s.Workspace, prompt, s.AgentSessionID)
+	res, checkpointed, err := m.runCheckpointableAgentTurn(ctx, prov, s, "feedback", prompt, s.AgentSessionID, continuation)
 	if err != nil {
-		if agent.AsLimit(err) != nil {
-			checkpointed, saveErr := m.checkpointAgentLimit(s, continuation, res, s.AgentSessionID)
-			if saveErr != nil {
-				revert()
-				return saveErr
-			}
-			if checkpointed {
-				return err
-			}
+		if agent.AsLimit(err) != nil && checkpointed {
+			return err
 		}
 		revert()
 		return err

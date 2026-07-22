@@ -451,7 +451,7 @@ func TestPRReviewRecoveryUsesExistingMarker(t *testing.T) {
 		Agent:                  "claude",
 		Owner:                  "owner",
 		Repo:                   "repo",
-		Workspace:              filepath.Join(m.cfg.DataDir, "workspaces", "review-recover"),
+		Workspace:              filepath.Join(m.cfg.WorkspaceDir, "review-recover"),
 		PRNumber:               1,
 		PRURL:                  "http://fake/pr/1",
 		ReviewTriggerCommentID: 202,
