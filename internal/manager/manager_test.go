@@ -872,16 +872,6 @@ func TestWithoutCodeyComments(t *testing.T) {
 	}
 }
 
-func TestNewStoresPRCommentUsers(t *testing.T) {
-	users := stringSet("alice", "bob")
-	cfg := Config{PRCommentUsers: users}
-	m := New(nil, nil, nil, nil, cfg)
-
-	if m.prCommentUsers != users {
-		t.Fatal("manager did not retain the configured PR comment user set")
-	}
-}
-
 func stringSet(items ...string) *set.Set[string] {
 	out := set.NewSet[string]()
 	for _, item := range items {

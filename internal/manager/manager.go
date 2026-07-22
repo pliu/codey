@@ -64,10 +64,7 @@ type Manager struct {
 	agents   *agent.Registry
 	notifier notify.Notifier
 	cfg      Config
-	// prCommentUsers is the watched-PR feedback author allowlist. A nil set
-	// allows all users; a non-nil empty set allows none.
-	prCommentUsers *set.Set[string]
-	polling        atomic.Bool
+	polling  atomic.Bool
 	// gates holds one gate per agent (concurrency cap + usage-limit pause), so
 	// each agent's independent token budget is governed on its own.
 	gatesMu sync.Mutex
@@ -89,15 +86,14 @@ func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, not
 		notifier = notify.Nop{}
 	}
 	return &Manager{
-		store:          st,
-		registry:       registry,
-		agents:         agents,
-		notifier:       notifier,
-		cfg:            cfg,
-		prCommentUsers: cfg.PRCommentUsers,
-		gates:          make(map[string]*gate),
-		inflight:       make(map[string]bool),
-		randIntn:       mrand.IntN,
+		store:    st,
+		registry: registry,
+		agents:   agents,
+		notifier: notifier,
+		cfg:      cfg,
+		gates:    make(map[string]*gate),
+		inflight: make(map[string]bool),
+		randIntn: mrand.IntN,
 	}
 }
 
