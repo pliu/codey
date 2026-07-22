@@ -44,6 +44,8 @@ If that PR is **closed without merging**, codey posts a comment on the issue say
 
 Notes:
 - The trigger label is configurable with `ISSUE_LABEL` (default `codey`); set it to something else to change the opt-in, or leave it — only labeled issues are ever touched.
+- To choose an agent, start the issue description with its configured name (`claude`, `codex`, or `grok`). The name is removed before the issue is sent to the agent; without one, codey selects an available agent normally.
+- An issue with no description (or only an agent name) is not picked up. codey comments with an explanation and removes the trigger label; add a description and reapply the label to try again.
 - One session per issue: once codey has picked up an issue, it won't start another session for it (even after the PR merges or closes).
 - Scope is repos you **own or are an org member of** (the search qualifiers). Repos where you're only an outside collaborator aren't covered yet.
 - Requires the token to have issues read access (the classic `repo` scope covers it).

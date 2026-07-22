@@ -35,6 +35,78 @@ func waitForIssueSession(t *testing.T, st store.Store, issueNum int) session.Ses
 	return session.Session{}
 }
 
+func TestIssueAgentDirectiveSelectsAgentAndStripsDescription(t *testing.T) {
+	fake := &fakeProvider{}
+	m, _, _ := newTestManagerN(t, fake)
+	m.agents = agent.NewRegistry("claude",
+		&stubAgent{name: "claude"}, &stubAgent{name: "codex"}, &stubAgent{name: "grok"})
+
+	for _, tt := range []struct {
+		body          string
+		wantAgent     string
+		wantRemaining string
+	}{
+		{"codex implement caching", "codex", "implement caching"},
+		{"  CLAUDE\n\nfix the race\nkeep this paragraph", "claude", "fix the race\nkeep this paragraph"},
+		{"grok", "grok", ""},
+		{"codexium implement caching", "", "codexium implement caching"},
+		{"ordinary description", "", "ordinary description"},
+	} {
+		gotAgent, gotRemaining := m.issueAgentDirective(tt.body)
+		if gotAgent != tt.wantAgent || gotRemaining != tt.wantRemaining {
+			t.Errorf("issueAgentDirective(%q) = (%q, %q), want (%q, %q)",
+				tt.body, gotAgent, gotRemaining, tt.wantAgent, tt.wantRemaining)
+		}
+	}
+
+	s, claimed, err := m.createIssueSession(fake, session.Issue{
+		Owner: "owner", Repo: "repo", Number: 42, Title: "Improve caching",
+		Body: "CoDeX\n\nImplement an LRU cache.\n\nKeep metrics.",
+	})
+	if err != nil || !claimed {
+		t.Fatalf("createIssueSession: claimed=%v err=%v", claimed, err)
+	}
+	if s.Agent != "codex" || s.AgentAutoSelected {
+		t.Fatalf("agent selection = %q auto=%v, want pinned codex", s.Agent, s.AgentAutoSelected)
+	}
+	if want := "Implement an LRU cache.\n\nKeep metrics."; s.Prompt != want {
+		t.Fatalf("session prompt = %q, want %q", s.Prompt, want)
+	}
+}
+
+func TestIssueWithoutDescriptionIsRejected(t *testing.T) {
+	fake := &fakeProvider{}
+	m, st, _ := newTestManagerN(t, fake)
+	m.cfg.IssueLabel = "codey"
+	m.agents = agent.NewRegistry("claude",
+		&stubAgent{name: "claude"}, &stubAgent{name: "codex"})
+	fake.searchIssues = []session.Issue{
+		{Owner: "owner", Repo: "repo", Number: 20, Title: "Empty", Body: "  \n\t"},
+		{Owner: "owner", Repo: "repo", Number: 21, Title: "Directive only", Body: "CoDeX\n\n"},
+	}
+
+	m.PollOnce()
+
+	if list, err := st.List(); err != nil {
+		t.Fatal(err)
+	} else if len(list) != 0 {
+		t.Fatalf("empty descriptions should not create sessions; got %d", len(list))
+	}
+	if len(fake.posted) != 2 {
+		t.Fatalf("expected one explanation per issue, got %v", fake.posted)
+	}
+	for _, comment := range fake.posted {
+		if !strings.Contains(comment, "no description") ||
+			!strings.Contains(comment, "reapply the `codey` label") ||
+			!strings.Contains(comment, commentMarker) {
+			t.Errorf("unexpected rejection comment: %q", comment)
+		}
+	}
+	if len(fake.removedLabels) != 2 || fake.removedLabels[0] != "codey" || fake.removedLabels[1] != "codey" {
+		t.Fatalf("expected the trigger label to be removed from both issues, got %v", fake.removedLabels)
+	}
+}
+
 func TestIssueClarifyThenImplement(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st, _ := newTestManagerN(t, fake)
@@ -59,7 +131,7 @@ func TestIssueClarifyThenImplement(t *testing.T) {
 	if s.PRNumber != 0 {
 		t.Fatalf("should not have a PR while clarifying: %+v", s)
 	}
-	if !strings.Contains(firstPrompt, "Add a --verbose flag") || !strings.Contains(firstPrompt, "CLARIFICATION") {
+	if !strings.Contains(firstPrompt, "please add it") || strings.Contains(firstPrompt, "Add a --verbose flag") || !strings.Contains(firstPrompt, "CLARIFICATION") {
 		t.Fatalf("issue prompt wrong:\n%s", firstPrompt)
 	}
 	if len(fake.posted) != 1 || !strings.Contains(fake.posted[0], "What should --verbose default to?") {
@@ -109,7 +181,7 @@ func TestIssueImplementsDirectlyAndDedups(t *testing.T) {
 	m, st, _ := newTestManagerN(t, fake)
 	m.cfg.IssueLabel = "codey"
 	fake.searchIssues = []session.Issue{
-		{Owner: "owner", Repo: "repo", Number: 9, Title: "Fix the typo", HTMLURL: "http://issue/9"},
+		{Owner: "owner", Repo: "repo", Number: 9, Title: "Fix the typo", Body: "Correct the typo in the documentation.", HTMLURL: "http://issue/9"},
 	}
 	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
 		if err := os.WriteFile(filepath.Join(wd, "fix.txt"), []byte("x\n"), 0o644); err != nil {
@@ -122,6 +194,9 @@ func TestIssueImplementsDirectlyAndDedups(t *testing.T) {
 	s := waitForIssueSession(t, st, 9)
 	s = waitStatus(t, st, s.ID, session.StatusWatching)
 
+	if s.Prompt != "Correct the typo in the documentation." {
+		t.Fatalf("issue prompt should contain only the description, got %q", s.Prompt)
+	}
 	if len(fake.posted) != 0 {
 		t.Fatalf("no issue comment expected when implementing directly: %v", fake.posted)
 	}
@@ -148,7 +223,7 @@ func TestIssuePRClosedReleasesIssue(t *testing.T) {
 	m, st, _ := newTestManagerN(t, fake)
 	m.cfg.IssueLabel = "codey"
 	fake.searchIssues = []session.Issue{
-		{Owner: "owner", Repo: "repo", Number: 5, Title: "Do a thing", HTMLURL: "http://issue/5"},
+		{Owner: "owner", Repo: "repo", Number: 5, Title: "Do a thing", Body: "Implement the requested change.", HTMLURL: "http://issue/5"},
 	}
 	// Implement directly → PR opens.
 	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {
@@ -182,7 +257,7 @@ func TestCloseSessionReleasesIssue(t *testing.T) {
 	m, st, _ := newTestManagerN(t, fake)
 	m.cfg.IssueLabel = "codey"
 	fake.searchIssues = []session.Issue{
-		{Owner: "owner", Repo: "repo", Number: 7, Title: "Do a thing", HTMLURL: "http://issue/7"},
+		{Owner: "owner", Repo: "repo", Number: 7, Title: "Do a thing", Body: "Implement the requested change.", HTMLURL: "http://issue/7"},
 	}
 	// Implement directly → PR opens.
 	m.runAgentOverride = func(ctx context.Context, wd, prompt, resume string) (*agent.Result, error) {

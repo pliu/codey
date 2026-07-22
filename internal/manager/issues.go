@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/pliu/codey/internal/agent"
 	"github.com/pliu/codey/internal/gitops"
@@ -18,10 +20,7 @@ import (
 func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (session.Session, bool, error) {
 	id := newID()
 	now := time.Now().UTC()
-	body := iss.Title
-	if iss.Body != "" {
-		body += "\n\n" + iss.Body
-	}
+	requestedAgent, description := m.issueAgentDirective(iss.Body)
 	s := session.Session{
 		ID: id,
 		// Same lifecycle as prompt-driven sessions (implement → PR → watch).
@@ -30,11 +29,11 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 		Mode:              session.ModeImplement,
 		RepoURL:           iss.Owner + "/" + iss.Repo,
 		Provider:          prov.Name(),
-		Agent:             m.pickAgent(""),
-		AgentAutoSelected: true, // issue sessions never let the user pin an agent
+		Agent:             m.pickAgent(requestedAgent),
+		AgentAutoSelected: requestedAgent == "",
 		Owner:             iss.Owner,
 		Repo:              iss.Repo,
-		Prompt:            body,
+		Prompt:            description,
 		IssueNumber:       iss.Number,
 		IssueURL:          iss.HTMLURL,
 		Branch:            "codey/" + id,
@@ -52,6 +51,26 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 	}
 	log.Printf("session %s: created for issue %s/%s#%d", id, iss.Owner, iss.Repo, iss.Number)
 	return s, true, nil
+}
+
+// issueAgentDirective recognizes a configured agent name as the first word of
+// an issue description. The directive is removed before the title and
+// remaining description become the agent prompt.
+func (m *Manager) issueAgentDirective(body string) (agentName, remaining string) {
+	trimmed := strings.TrimLeftFunc(body, unicode.IsSpace)
+	if trimmed == "" {
+		return "", body
+	}
+	word, rest := trimmed, ""
+	if i := strings.IndexFunc(trimmed, unicode.IsSpace); i >= 0 {
+		word, rest = trimmed[:i], trimmed[i:]
+	}
+	for _, name := range m.agents.Names() {
+		if strings.EqualFold(word, name) {
+			return name, strings.TrimLeftFunc(rest, unicode.IsSpace)
+		}
+	}
+	return "", body
 }
 
 // handleIssueTurn runs one agent turn for an issue-driven session: clone,
@@ -88,7 +107,8 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 }
 
 func (m *Manager) completeIssueTurn(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result, lastCheckedAt time.Time) error {
-	ahead, err := commitIfDirty(s.Workspace, titleFromPrompt(s.Prompt), "origin/"+s.BaseBranch)
+	title := issueChangeTitle(s)
+	ahead, err := commitIfDirty(s.Workspace, title, "origin/"+s.BaseBranch)
 	if err != nil {
 		return err
 	}
@@ -117,7 +137,7 @@ func (m *Manager) completeIssueTurn(ctx context.Context, prov hosting.Provider, 
 	desc := res.Result + fmt.Sprintf("\n\nCloses #%d", s.IssueNumber)
 	body := m.agentPRBody(s, desc, fmt.Sprintf("Opened by codey session `%s` for issue #%d", s.ID, s.IssueNumber))
 	pending := session.PendingDelivery{
-		Kind: session.PendingOpenPR, Title: titleFromPrompt(s.Prompt), Body: body,
+		Kind: session.PendingOpenPR, Title: title, Body: body,
 		HeadSHA: pushedSHA, Push: true,
 	}
 	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
@@ -125,6 +145,13 @@ func (m *Manager) completeIssueTurn(ctx context.Context, prov hosting.Provider, 
 	}
 	s.PendingDelivery = &pending
 	return m.deliverPending(ctx, prov, s)
+}
+
+func issueChangeTitle(s session.Session) string {
+	if title := titleFromPrompt(s.Prompt); title != "" {
+		return title
+	}
+	return fmt.Sprintf("Address issue #%d", s.IssueNumber)
 }
 
 // releaseIssue detaches an issue-driven session from its issue: it posts the
@@ -229,6 +256,11 @@ func (m *Manager) pollIssues(ctx context.Context) {
 				continue
 			}
 			if !ok {
+				_, description := m.issueAgentDirective(iss.Body)
+				if strings.TrimSpace(description) == "" {
+					m.rejectIssueWithoutDescription(ctx, prov, iss)
+					continue
+				}
 				s, claimed, err := m.createIssueSession(prov, iss)
 				if err != nil {
 					log.Printf("create issue session for %s/%s#%d: %v", iss.Owner, iss.Repo, iss.Number, err)
@@ -252,6 +284,19 @@ func (m *Manager) pollIssues(ctx context.Context) {
 			// every tick until it sticks is safe).
 			m.maybeStripStaleIssueLabel(ctx, prov, iss, existing)
 		}
+	}
+}
+
+// rejectIssueWithoutDescription explains why an issue cannot be acted on and
+// removes the trigger label. A user can add a description and reapply the label
+// to request another pickup.
+func (m *Manager) rejectIssueWithoutDescription(ctx context.Context, prov hosting.Provider, iss session.Issue) {
+	msg := fmt.Sprintf("codey didn't create a session because this issue has no description. Add a description with the requested work, then reapply the `%s` label.\n\n%s", m.cfg.IssueLabel, commentMarker)
+	if err := prov.PostComment(ctx, iss.Owner, iss.Repo, iss.Number, msg); err != nil {
+		log.Printf("issue %s/%s#%d: explain missing description: %v", iss.Owner, iss.Repo, iss.Number, err)
+	}
+	if err := prov.RemoveLabel(ctx, iss.Owner, iss.Repo, iss.Number, m.cfg.IssueLabel); err != nil {
+		log.Printf("issue %s/%s#%d: remove label %q after missing description: %v", iss.Owner, iss.Repo, iss.Number, m.cfg.IssueLabel, err)
 	}
 }
 

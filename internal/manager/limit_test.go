@@ -333,7 +333,7 @@ func TestIssueSessionRetriesAfterLimit(t *testing.T) {
 	m.cfg.IssueLabel = "codey"
 	m.cfg.LimitCooldown = 50 * time.Millisecond
 	fake.searchIssues = []session.Issue{
-		{Owner: "owner", Repo: "repo", Number: 11, Title: "Fix the bug", HTMLURL: "http://issue/11"},
+		{Owner: "owner", Repo: "repo", Number: 11, Title: "Fix the bug", Body: "Fix the reported bug.", HTMLURL: "http://issue/11"},
 	}
 	// Issue sessions are auto-selected; pause the alternative agent so the
 	// first-run limit has nowhere to reassign and is waited out on claude.
@@ -393,7 +393,7 @@ func TestIssueLimitResumesConversationAndWorkspace(t *testing.T) {
 	m.cfg.IssueLabel = "codey"
 	m.cfg.LimitCooldown = 40 * time.Millisecond
 	fake.searchIssues = []session.Issue{{
-		Owner: "owner", Repo: "repo", Number: 12, Title: "Fix it", HTMLURL: "http://issue/12",
+		Owner: "owner", Repo: "repo", Number: 12, Title: "Fix it", Body: "Fix the reported problem.", HTMLURL: "http://issue/12",
 	}}
 
 	var calls atomic.Int32
