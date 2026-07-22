@@ -52,7 +52,8 @@ func AsLimit(err error) *LimitError {
 // limit in a coding-agent CLI's output. Kept deliberately to only confirmed
 // strings; add an agent's phrase once its real limit message is known.
 var limitPhrases = []string{
-	"session limit", // Claude Code: "You've hit your session limit · resets 7:30pm (...)"
+	"session limit",                       // Claude Code: "You've hit your session limit · resets 7:30pm (...)"
+	"disabled claude subscription access", // Claude Code: organization no longer permits subscription-backed access
 }
 
 // limitErrorFor returns a *LimitError if text looks like a usage-limit failure

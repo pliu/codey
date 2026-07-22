@@ -15,6 +15,7 @@ func TestLimitErrorFor(t *testing.T) {
 	}{
 		{"You've hit your session limit · resets 7:30pm (America/New_York)", true},
 		{"SESSION LIMIT reached", true}, // case-insensitive
+		{"Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead, or ask your admin to enable access", true},
 		// Phrases we haven't confirmed for a real agent are intentionally not
 		// matched yet (added per-agent once their real message is known).
 		{"Claude AI usage limit reached", false},
@@ -82,6 +83,21 @@ func TestClaudeReturnsLimitError(t *testing.T) {
 		t.Fatalf("expected *LimitError, got %v", err)
 	}
 	if le.Agent != "claude" || le.RetryAt.IsZero() {
+		t.Fatalf("limit error not populated: %+v", le)
+	}
+}
+
+func TestClaudeReturnsLimitErrorWhenSubscriptionAccessIsDisabled(t *testing.T) {
+	// Subscription access can be removed without removing the CLI. Treat that
+	// like an unknown-reset usage limit so the manager temporarily takes Claude
+	// out of auto-selection and can move a new session to another agent.
+	stubBin(t, "claude", `echo "Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead, or ask your admin to enable access" >&2; exit 1`)
+	_, err := ClaudeCode{}.Run(context.Background(), t.TempDir(), "do it", "", "")
+	var le *LimitError
+	if !errors.As(err, &le) {
+		t.Fatalf("expected *LimitError, got %v", err)
+	}
+	if le.Agent != "claude" || !le.RetryAt.IsZero() {
 		t.Fatalf("limit error not populated: %+v", le)
 	}
 }
