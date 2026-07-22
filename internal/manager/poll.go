@@ -155,15 +155,20 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		return nil
 	}
 
-	// New comments since the cursor, excluding codey's own. We identify our
-	// own comments solely by the marker we stamp into every comment we post
-	// (not by author), so a user running codey under their own account still
-	// has their comments picked up.
+	// New comments since the cursor, excluding codey's own and feedback from
+	// authors outside the configured allowlist. We identify our own comments
+	// solely by the marker we stamp into every comment we post (not by author),
+	// so the authenticated account can still be explicitly allowed.
 	all, err := prov.ListFeedbackSince(ctx, s.Owner, s.Repo, s.PRNumber, s.LastCheckedAt)
 	if err != nil {
 		return err
 	}
 	feedback := withoutCodeyComments(all)
+	feedback, ignoredFeedback := feedbackFromAllowedUsers(feedback, m.cfg.PRCommentUsers)
+	if len(ignoredFeedback) > 0 {
+		log.Printf("session %s: PR %s/%s#%d ignoring %d feedback item(s) from user(s) outside PR_COMMENT_USERS: %s",
+			s.ID, s.Owner, s.Repo, s.PRNumber, len(ignoredFeedback), strings.Join(feedbackAuthors(ignoredFeedback), ", "))
+	}
 	// PR review trigger comments ("/codey review" [agent]) are handled by
 	// pollReviewTriggers as one-shot review sessions. The implement session
 	// must not try to "address" them: alone they cause no work unit (cursor
@@ -197,12 +202,12 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	}
 
 	if len(promptFeedback) == 0 && len(newCommits) == 0 {
-		if len(triggerFeedback) > 0 {
-			// Trigger-only: no implement work, but consume the comments so the
-			// next poll does not keep rediscovering them. Safe because this
-			// branch only runs when every non-marker item in the batch was a
-			// review trigger (no actionable comments to skip).
-			cursor := lastCheckedAfterFeedback(s.LastCheckedAt, triggerFeedback)
+		consumedFeedback := append(append([]session.Feedback{}, triggerFeedback...), ignoredFeedback...)
+		if len(consumedFeedback) > 0 {
+			// Trigger-only or disallowed-author-only: no implement work, but
+			// consume the comments so the next poll does not keep rediscovering
+			// them. Safe because this branch has no actionable feedback.
+			cursor := lastCheckedAfterFeedback(s.LastCheckedAt, consumedFeedback)
 			_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 				x.LastCheckedAt = cursor
 			})
@@ -228,10 +233,10 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	// runWorkUnit and launch's inflight dedup keep a later tick from
 	// double-processing the same activity while the unit runs.
 	//
-	// The cursor advances past actionable feedback and any review triggers in
-	// the same batch so a middle/trailing "/codey review" isn't left behind
-	// without skipping earlier reals (they were in promptFeedback this tick).
-	cursorFeedback := append(append([]session.Feedback{}, promptFeedback...), triggerFeedback...)
+	// The cursor advances past all fetched feedback after an actionable batch
+	// succeeds, including review triggers and disallowed authors, so ignored
+	// comments are not fetched again without skipping actionable feedback.
+	cursorFeedback := append(append(append([]session.Feedback{}, promptFeedback...), triggerFeedback...), ignoredFeedback...)
 	m.launch(s.ID, true, isWatching, func(string) {
 		m.finishWatchTask(s, "work unit",
 			m.runWorkUnit(ctx, prov, s, promptFeedback, cursorFeedback, newCommits, headSHA))
@@ -288,11 +293,27 @@ func splitReviewTriggerFeedback(feedback []session.Feedback, trigger string) (ac
 	return actionable, triggers
 }
 
+// feedbackAuthors returns each feedback author once, preserving first-seen
+// spelling and order while treating GitHub logins case-insensitively.
+func feedbackAuthors(feedback []session.Feedback) []string {
+	authors := make([]string, 0, len(feedback))
+	seen := make(map[string]struct{}, len(feedback))
+	for _, f := range feedback {
+		key := strings.ToLower(f.Author)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		authors = append(authors, f.Author)
+	}
+	return authors
+}
+
 // runWorkUnit reopens the session for new activity: re-clone the PR branch,
 // resume the coding-agent conversation with the new comments and/or commits,
 // push any resulting changes, and post the agent's reply on the PR.
 // promptFeedback is what the agent sees; cursorFeedback is used to advance
-// LastCheckedAt (actionable feedback plus any review triggers in the same batch).
+// LastCheckedAt (all fetched feedback, including ignored items in the batch).
 func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s session.Session, promptFeedback, cursorFeedback []session.Feedback, newCommits []session.Commit, headSHA string) error {
 	log.Printf("session %s: reopening for PR %s/%s#%d on agent %q (%d comment(s), %d external commit(s))",
 		s.ID, s.Owner, s.Repo, s.PRNumber, m.agentName(s), len(promptFeedback), len(newCommits))

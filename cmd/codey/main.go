@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/pliu/codey/internal/agent"
@@ -116,6 +117,7 @@ func loadConfig() manager.Config {
 		NotifyAllEvents:      os.Getenv("NOTIFY_ALL_EVENTS") != "",
 		IssueLabel:           issueLabel(),
 		PRReviewTrigger:      prReviewTrigger(),
+		PRCommentUsers:       prCommentUsers(),
 	}
 }
 
@@ -135,6 +137,23 @@ func prReviewTrigger() string {
 		return v
 	}
 	return "/codey review"
+}
+
+// prCommentUsers returns the GitHub users whose feedback may reopen a watched
+// PR session. Unset preserves the existing all-users behavior; explicitly
+// empty disables comment-driven work.
+func prCommentUsers() []string {
+	v, ok := os.LookupEnv("PR_COMMENT_USERS")
+	if !ok {
+		return nil
+	}
+	users := []string{}
+	for _, user := range strings.Split(v, ",") {
+		if user = strings.TrimSpace(user); user != "" {
+			users = append(users, user)
+		}
+	}
+	return users
 }
 
 func envOr(key, def string) string {
