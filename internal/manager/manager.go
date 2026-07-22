@@ -51,6 +51,7 @@ type Config struct {
 	MaxConsecutiveErrors int
 	IssueLabel           string        // watch issues with this label ("" disables)
 	PRReviewTrigger      string        // top-level PR comment trigger ("" disables)
+	PRCommentUsers       []string      // watched-PR feedback authors; nil allows all, empty allows none
 	MaxConcurrency       int           // max sessions per agent running at once; 0 = unlimited
 	LimitCooldown        time.Duration // pause length when an agent's limit reset time is unknown
 	NotifyAllEvents      bool          // deliver all events, not just attention-needed events
@@ -719,6 +720,31 @@ func withoutCodeyComments(all []session.Feedback) []session.Feedback {
 		out = append(out, f)
 	}
 	return out
+}
+
+// feedbackFromAllowedUsers partitions PR feedback by its author allowlist.
+// GitHub logins are case-insensitive. A nil allowlist preserves the historical
+// behavior of accepting every user; a configured but empty allowlist accepts
+// no feedback.
+func feedbackFromAllowedUsers(all []session.Feedback, allowedUsers []string) (allowed, ignored []session.Feedback) {
+	if allowedUsers == nil {
+		return all, nil
+	}
+	users := make(map[string]struct{}, len(allowedUsers))
+	for _, user := range allowedUsers {
+		user = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(user), "@"))
+		if user != "" {
+			users[strings.ToLower(user)] = struct{}{}
+		}
+	}
+	for _, f := range all {
+		if _, ok := users[strings.ToLower(f.Author)]; ok {
+			allowed = append(allowed, f)
+		} else {
+			ignored = append(ignored, f)
+		}
+	}
+	return allowed, ignored
 }
 
 // releaseWorkspace deletes the clone; it is recreated on demand for the next
