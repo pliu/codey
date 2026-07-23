@@ -218,6 +218,49 @@ func TestIssueImplementsDirectlyAndDedups(t *testing.T) {
 	}
 }
 
+func TestIssueOnEmptyRepoUsesNewRepoDesignFlow(t *testing.T) {
+	bare := filepath.Join(t.TempDir(), "empty-origin.git")
+	gitT(t, "", "init", "--bare", bare)
+	fake := &fakeProvider{bare: bare}
+	m, st, _ := newTestManagerN(t, fake)
+	m.cfg.IssueLabel = "codey"
+	fake.searchIssues = []session.Issue{
+		{Owner: "owner", Repo: "repo", Number: 14, Title: "Build a task tracker",
+			Body: "A small task tracker with a web UI.", HTMLURL: "http://issue/14"},
+	}
+
+	var gotPrompt string
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		gotPrompt = prompt
+		if err := os.WriteFile(filepath.Join(workdir, "DESIGN.md"), []byte("# Design\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-14", Result: "Proposed the task tracker design."}, nil
+	}
+
+	m.PollOnce()
+	s := waitForIssueSession(t, st, 14)
+	s = waitStatus(t, st, s.ID, session.StatusWatching)
+
+	if !s.NewRepo || s.BaseBranch != "main" {
+		t.Fatalf("empty-repo issue was not promoted to new-repo flow: %+v", s)
+	}
+	if !strings.Contains(gotPrompt, "brand-new, empty repository owner/repo") ||
+		!strings.Contains(gotPrompt, "DESIGN.md") ||
+		!strings.Contains(gotPrompt, "A small task tracker with a web UI.") {
+		t.Fatalf("empty-repo issue got the wrong prompt:\n%s", gotPrompt)
+	}
+	if s.PRNumber == 0 || len(fake.prBodies) != 1 || !strings.Contains(fake.prBodies[0], "Closes #14") {
+		t.Fatalf("design PR must link the triggering issue: pr=%d bodies=%v", s.PRNumber, fake.prBodies)
+	}
+	if gitOut(t, bare, "rev-parse", "main") == "" {
+		t.Fatal("main should exist after empty-repo issue bootstrap")
+	}
+	if files := gitOut(t, bare, "ls-tree", "--name-only", s.Branch); !strings.Contains(files, "DESIGN.md") {
+		t.Fatalf("design branch should contain DESIGN.md, has: %s", files)
+	}
+}
+
 func TestIssuePRClosedReleasesIssue(t *testing.T) {
 	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
 	m, st, _ := newTestManagerN(t, fake)

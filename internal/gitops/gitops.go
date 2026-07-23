@@ -84,6 +84,17 @@ func ClonePullRequest(url, dir string, number int) error {
 	return Checkout(dir, branch)
 }
 
+// RemoteIsEmpty reports whether a remote has no refs and therefore no
+// commits. It is used to recognize an issue filed on a repository that exists
+// on the hosting provider but has never been initialized.
+func RemoteIsEmpty(url string) (bool, error) {
+	out, err := run("", "ls-remote", url)
+	if err != nil {
+		return false, err
+	}
+	return out == "", nil
+}
+
 func CurrentBranch(dir string) (string, error) {
 	return run(dir, "rev-parse", "--abbrev-ref", "HEAD")
 }

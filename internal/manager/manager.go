@@ -547,9 +547,38 @@ func (m *Manager) runInitialTask(id string) {
 		return
 	}
 
-	// Issue-driven sessions assess the issue first (clarify or implement);
-	// they have their own turn handler.
-	if s.IssueNumber != 0 {
+	// An issue on an existing empty repository is the issue-driven equivalent
+	// of the UI's "create new repo" request. Persist the promotion before
+	// bootstrapping so retries and startup recovery stay on the design-first
+	// path after main has been initialized.
+	if s.IssueNumber != 0 && !s.NewRepo {
+		empty, err := gitops.RemoteIsEmpty(prov.CloneURL(s.Owner, s.Repo))
+		if err != nil {
+			fail(err)
+			return
+		}
+		if empty {
+			s.NewRepo = true
+			s.BaseBranch = "main"
+			updated, err := m.updateUnlessTerminal(id, func(x *session.Session) {
+				x.NewRepo = true
+				x.BaseBranch = "main"
+			})
+			if err != nil {
+				fail(err)
+				return
+			}
+			if !updated {
+				return
+			}
+			log.Printf("session %s: issue %s/%s#%d is on an empty repository; using the new-repo design flow",
+				id, s.Owner, s.Repo, s.IssueNumber)
+		}
+	}
+
+	// Issue-driven sessions on initialized repositories assess the issue first
+	// (clarify or implement); they have their own turn handler.
+	if s.IssueNumber != 0 && !s.NewRepo {
 		log.Printf("session %s: picking up issue %s/%s#%d on agent %q", id, s.Owner, s.Repo, s.IssueNumber, m.agentName(s))
 		startupLimit, err := m.handleIssueTurn(ctx, prov, s, issuePrompt(s), nil)
 		if err != nil {
@@ -676,7 +705,13 @@ func (m *Manager) completeInitialTurn(ctx context.Context, prov hosting.Provider
 		return err
 	}
 
-	body := m.agentPRBody(s, res.Result, "Opened by codey session `"+s.ID+"`")
+	desc := res.Result
+	footer := "Opened by codey session `" + s.ID + "`"
+	if s.IssueNumber != 0 {
+		desc += fmt.Sprintf("\n\nCloses #%d", s.IssueNumber)
+		footer += fmt.Sprintf(" for issue #%d", s.IssueNumber)
+	}
+	body := m.agentPRBody(s, desc, footer)
 	pending := session.PendingDelivery{
 		Kind: session.PendingOpenPR, Title: title, Body: body,
 		HeadSHA: pushedSHA, Push: true,

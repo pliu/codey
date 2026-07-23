@@ -93,6 +93,9 @@ func TestWorkflow(t *testing.T) {
 	if _, err := run("", "init", "--bare", origin); err != nil {
 		t.Fatalf("init bare: %v", err)
 	}
+	if empty, err := RemoteIsEmpty(origin); err != nil || !empty {
+		t.Fatalf("RemoteIsEmpty before initialization = %v, %v; want true, nil", empty, err)
+	}
 
 	// Clone the empty repo and initialize main (the new-repo bootstrap path).
 	ws := filepath.Join(dir, "ws")
@@ -113,6 +116,9 @@ func TestWorkflow(t *testing.T) {
 	}
 	if !RefExists(ws, "origin/main") {
 		t.Fatal("origin/main should exist after push")
+	}
+	if empty, err := RemoteIsEmpty(origin); err != nil || empty {
+		t.Fatalf("RemoteIsEmpty after initialization = %v, %v; want false, nil", empty, err)
 	}
 
 	// Feature branch with a real change (the implement path).

@@ -40,6 +40,11 @@ Every poll tick (same cadence as PR polling, `POLL_INTERVAL`), codey searches Gi
 2. **If the issue is ambiguous**, the agent posts its clarifying questions as a comment on the issue (no code changes), identifies itself in the comment footer, and the session watches the issue for your replies — answer in a comment and it resumes, exactly like the PR feedback loop.
 3. **If the issue is clear enough**, the agent implements a fix and opens a PR whose body contains `Closes #N`, so GitHub auto-links the PR to the issue and closes the issue when the PR merges. From there it's a normal PR session (comments, reviews, merge).
 
+If the issue belongs to a repository with no commits, codey treats its description
+as a new-project request: it initializes `main` and opens a design-only PR using
+the same flow as **Create new repo** in the web UI. The design PR still contains
+`Closes #N`, linking it to the issue.
+
 If that PR is **closed without merging**, codey posts a comment on the issue saying so and **removes the trigger label**, releasing the issue (GitHub does not auto-close an issue on PR-close, only on merge).
 
 Notes:
