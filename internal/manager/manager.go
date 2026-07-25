@@ -833,15 +833,28 @@ func sessionRef(s session.Session) int {
 	return s.IssueNumber
 }
 
-func (m *Manager) finish(s session.Session, status session.Status) {
+func (m *Manager) finish(s session.Session, status session.Status) bool {
+	return m.finishWith(s, status, false)
+}
+
+// finishPR is the terminal transition for an implementation session whose PR
+// was merged or closed. It records remote branch cleanup before the terminal
+// state so deletion can be retried independently after the session is done.
+func (m *Manager) finishPR(s session.Session, status session.Status) bool {
+	return m.finishWith(s, status, true)
+}
+
+func (m *Manager) finishWith(s session.Session, status session.Status, cleanupBranch bool) bool {
 	m.releaseWorkspace(s)
 	updated, _ := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 		x.Status = status
 		x.PendingAgentRun = nil
 		x.PendingDelivery = nil
+		x.BranchCleanupPending = cleanupBranch
+		x.BranchCleanupAttempts = 0
 	})
 	if !updated {
-		return
+		return false
 	}
 	switch status {
 	case session.StatusMerged:
@@ -851,6 +864,70 @@ func (m *Manager) finish(s session.Session, status session.Status) {
 		m.emit(context.Background(), s, session.EventClosed,
 			fmt.Sprintf("Closed: %s/%s #%d", s.Owner, s.Repo, sessionRef(s)), "The session was closed.")
 	}
+	return true
+}
+
+// retryBranchCleanup removes codey's remote feature branch and clears the
+// durable pending bit. Failures are counted persistently and retried only up
+// to branchCleanupMaxAttempts; housekeeping never reopens or fails the
+// already-terminal session.
+func (m *Manager) retryBranchCleanup(ctx context.Context, prov hosting.Provider, s session.Session) {
+	if s.Branch == "" {
+		if err := m.clearBranchCleanup(s); err != nil {
+			log.Printf("session %s: record empty branch cleanup, will retry: %v", s.ID, err)
+		}
+		return
+	}
+	if err := prov.DeleteBranch(ctx, s.Owner, s.Repo, s.Branch); err != nil {
+		m.recordBranchCleanupFailure(s, err)
+		return
+	}
+	if err := m.clearBranchCleanup(s); err != nil {
+		log.Printf("session %s: record branch cleanup, will retry: %v", s.ID, err)
+		return
+	}
+	log.Printf("session %s: deleted branch %s/%s %q", s.ID, s.Owner, s.Repo, s.Branch)
+}
+
+func (m *Manager) clearBranchCleanup(s session.Session) error {
+	return m.store.Update(s.ID, func(x *session.Session) {
+		if x.Branch == s.Branch {
+			x.BranchCleanupPending = false
+			x.BranchCleanupAttempts = 0
+		}
+	})
+}
+
+func (m *Manager) recordBranchCleanupFailure(s session.Session, cleanupErr error) {
+	attempts := 0
+	pending := true
+	updated := false
+	err := m.store.Update(s.ID, func(x *session.Session) {
+		if !x.BranchCleanupPending || x.Branch != s.Branch {
+			return
+		}
+		x.BranchCleanupAttempts++
+		attempts = x.BranchCleanupAttempts
+		if attempts >= branchCleanupMaxAttempts {
+			x.BranchCleanupPending = false
+			pending = false
+		}
+		updated = true
+	})
+	if err != nil {
+		log.Printf("session %s: record failed branch cleanup attempt: %v", s.ID, err)
+		return
+	}
+	if !updated {
+		return
+	}
+	if !pending {
+		log.Printf("session %s: delete branch %s/%s %q failed after %d attempts; giving up: %v",
+			s.ID, s.Owner, s.Repo, s.Branch, attempts, cleanupErr)
+		return
+	}
+	log.Printf("session %s: delete branch %s/%s %q attempt %d/%d failed, will retry: %v",
+		s.ID, s.Owner, s.Repo, s.Branch, attempts, branchCleanupMaxAttempts, cleanupErr)
 }
 
 // Rerun revives a session that gave up (status error), clearing the error and

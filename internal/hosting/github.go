@@ -182,6 +182,26 @@ func (c *GitHub) PRInfo(ctx context.Context, owner, repo string, number int) (st
 	}
 }
 
+func (c *GitHub) DeleteBranch(ctx context.Context, owner, repo, branch string) error {
+	ref := "heads/" + strings.TrimPrefix(branch, "refs/heads/")
+	// Check first so cleanup is idempotent. GitHub may report a missing ref as
+	// 422 from DeleteRef rather than 404, which is indistinguishable there
+	// from other validation failures.
+	if _, _, err := c.gh.Git.GetRef(ctx, owner, repo, ref); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get branch %q: %w", branch, err)
+	}
+	if _, err := c.gh.Git.DeleteRef(ctx, owner, repo, ref); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("delete branch %q: %w", branch, err)
+	}
+	return nil
+}
+
 // ListRecentSelfPRComments reads the authenticated user's activity feed
 // (GET /users/{login}/events) instead of the search index: the feed reflects
 // comments within seconds, whereas search indexing can lag by hours or drop

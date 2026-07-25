@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -293,6 +294,9 @@ func TestIssuePRClosedReleasesIssue(t *testing.T) {
 	if len(fake.removedLabels) != 1 || fake.removedLabels[0] != "codey" {
 		t.Fatalf("expected the codey label to be removed, got %v", fake.removedLabels)
 	}
+	if !slices.Equal(fake.deletedBranches, []string{s.Branch}) {
+		t.Fatalf("deleted branches = %v, want [%s]", fake.deletedBranches, s.Branch)
+	}
 }
 
 func TestCloseSessionReleasesIssue(t *testing.T) {
@@ -328,6 +332,9 @@ func TestCloseSessionReleasesIssue(t *testing.T) {
 	}
 	if len(fake.removedLabels) != 1 || fake.removedLabels[0] != "codey" {
 		t.Fatalf("expected the codey label to be removed, got %v", fake.removedLabels)
+	}
+	if len(fake.deletedBranches) != 0 {
+		t.Fatalf("manual session closure must leave an open PR branch intact, deleted=%v", fake.deletedBranches)
 	}
 }
 

@@ -130,6 +130,48 @@ func TestCreatePRFailsWhenNoExistingPR(t *testing.T) {
 	}
 }
 
+func TestDeleteBranch(t *testing.T) {
+	var gotGet, gotDelete bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repos/o/r/git/ref/heads/codey/abc", func(w http.ResponseWriter, r *http.Request) {
+		gotGet = true
+		fmt.Fprint(w, `{"ref":"refs/heads/codey/abc"}`)
+	})
+	mux.HandleFunc("DELETE /repos/o/r/git/refs/heads/codey/abc", func(w http.ResponseWriter, r *http.Request) {
+		gotDelete = true
+		w.WriteHeader(http.StatusNoContent)
+	})
+	c := newTestGitHub(t, mux)
+
+	if err := c.DeleteBranch(context.Background(), "o", "r", "codey/abc"); err != nil {
+		t.Fatal(err)
+	}
+	if !gotGet || !gotDelete {
+		t.Fatalf("DeleteBranch requests: get=%v delete=%v, want both", gotGet, gotDelete)
+	}
+}
+
+func TestDeleteBranchIsIdempotentWhenRefIsMissing(t *testing.T) {
+	deleteCalled := false
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repos/o/r/git/ref/heads/codey/gone", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"message":"Not Found"}`)
+	})
+	mux.HandleFunc("DELETE /repos/o/r/git/refs/heads/codey/gone", func(w http.ResponseWriter, r *http.Request) {
+		deleteCalled = true
+		w.WriteHeader(http.StatusNoContent)
+	})
+	c := newTestGitHub(t, mux)
+
+	if err := c.DeleteBranch(context.Background(), "o", "r", "codey/gone"); err != nil {
+		t.Fatal(err)
+	}
+	if deleteCalled {
+		t.Fatal("DeleteBranch should not delete after confirming the ref is already gone")
+	}
+}
+
 func TestGitHubPRConversationGathersFullHistory(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/o/r/pulls/12", func(w http.ResponseWriter, r *http.Request) {
