@@ -215,7 +215,9 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	// Batch inline review comments: hold while a burst is still arriving (see
 	// reviewBatchWait). Cursors only advance on a completed work unit, so
 	// returning here just defers — the same feedback is re-fetched on each poll
-	// until the window passes.
+	// until the window passes. Merge/close is checked at the top of every poll
+	// (before this hold), so closing the PR during the batch window ends the
+	// session on the next tick without ever launching a work unit.
 	if wait := reviewBatchWait(promptFeedback, time.Now()); wait > 0 {
 		log.Printf("session %s: PR %s/%s#%d holding %s after newest inline comment to batch review feedback",
 			s.ID, s.Owner, s.Repo, s.PRNumber, wait.Round(time.Second))
