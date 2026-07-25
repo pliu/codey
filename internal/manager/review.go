@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,7 +73,12 @@ func (m *Manager) runReviewTask(id string) {
 		fail(err)
 		return
 	}
-	prompt := reviewPrompt(s, headSHA)
+	conv, err := prov.PRConversation(ctx, s.Owner, s.Repo, s.PRNumber)
+	if err != nil {
+		fail(err)
+		return
+	}
+	prompt := reviewPrompt(s, headSHA, conv, m.linkedIssues(ctx, prov, s, conv.Body))
 	res, checkpointed, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "review", prompt, "", session.PendingAgentRun{
 		Kind: session.PendingAgentReview, OriginalPrompt: prompt, HeadSHA: headSHA,
 	})
@@ -134,6 +141,81 @@ func (m *Manager) completeReviewSession(ctx context.Context, s session.Session, 
 	m.emit(ctx, s, session.EventReplied,
 		fmt.Sprintf("Reviewed %s/%s #%d", s.Owner, s.Repo, s.PRNumber), msg)
 	log.Printf("session %s: reviewed PR %s/%s#%d", s.ID, s.Owner, s.Repo, s.PRNumber)
+}
+
+// reviewLinkedIssueLimit caps how many issues referenced by a pull request
+// description are pulled into a review prompt, so a description that lists
+// many references costs a bounded number of API calls and prompt bytes.
+const reviewLinkedIssueLimit = 5
+
+// issueRefRe matches the ways a pull request description points at an issue:
+// a full issue URL, a cross-repo "owner/repo#12", or a bare "#12". Submatches
+// 1-3 are the owner, repo, and number of a URL reference; 5-7 are the
+// optional owner and repo and the number of a "#" reference, where submatch 4
+// is the preceding character that keeps "abc#12" from matching.
+var issueRefRe = regexp.MustCompile(
+	`https?://[^\s/]+/([\w.-]+)/([\w.-]+)/issues/(\d+)` +
+		`|(^|[^\w/])(?:([\w.-]+)/([\w.-]+))?#(\d+)\b`)
+
+// issueRef is one issue referenced by a pull request description.
+type issueRef struct {
+	owner, repo string
+	number      int
+}
+
+// linkedIssueRefs extracts the issues a pull request description points at, in
+// the order they appear. References without an explicit repository belong to
+// the pull request's own repository; the pull request itself is skipped, as
+// are duplicates and anything beyond reviewLinkedIssueLimit. References to
+// pull requests are indistinguishable from issue references here and are
+// filtered out later, when they are resolved.
+func linkedIssueRefs(body string, self issueRef) []issueRef {
+	var out []issueRef
+	seen := make(map[issueRef]bool)
+	for _, m := range issueRefRe.FindAllStringSubmatch(body, -1) {
+		owner, repo, num := m[1], m[2], m[3]
+		if num == "" {
+			owner, repo, num = m[5], m[6], m[7]
+		}
+		n, err := strconv.Atoi(num)
+		if err != nil || n <= 0 {
+			continue
+		}
+		ref := issueRef{owner: owner, repo: repo, number: n}
+		if ref.owner == "" || ref.repo == "" {
+			ref.owner, ref.repo = self.owner, self.repo
+		}
+		if ref == self || seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		out = append(out, ref)
+		if len(out) == reviewLinkedIssueLimit {
+			break
+		}
+	}
+	return out
+}
+
+// linkedIssues resolves the issues referenced by a pull request description so
+// the review can see what the change was meant to accomplish. This context is
+// best-effort: a reference that turns out to be a pull request, no longer
+// exists, or can't be fetched is skipped rather than failing the review.
+func (m *Manager) linkedIssues(ctx context.Context, prov hosting.Provider, s session.Session, prBody string) []session.IssueConversation {
+	var out []session.IssueConversation
+	self := issueRef{owner: s.Owner, repo: s.Repo, number: s.PRNumber}
+	for _, ref := range linkedIssueRefs(prBody, self) {
+		conv, ok, err := prov.IssueConversation(ctx, ref.owner, ref.repo, ref.number)
+		if err != nil {
+			log.Printf("session %s: linked issue %s/%s#%d: %v", s.ID, ref.owner, ref.repo, ref.number, err)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		out = append(out, conv)
+	}
+	return out
 }
 
 func reviewMarker(s session.Session) string {

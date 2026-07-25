@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,76 @@ func TestWorkPromptSections(t *testing.T) {
 	both := workPrompt(fb, commits, "old", "new")
 	if !strings.Contains(both, "fix the typo") || !strings.Contains(both, "tweak config") {
 		t.Fatalf("combined prompt missing a section:\n%s", both)
+	}
+}
+
+func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
+	s := session.Session{Owner: "owner", Repo: "repo", PRNumber: 12}
+	conv := session.PRConversation{
+		Author: "alice",
+		Body:   "Retries now back off exponentially.\n\nCloses #7",
+		Feedback: []session.Feedback{
+			{Kind: session.KindComment, Author: "bob", Body: "why exponential?"},
+			{Kind: session.KindReviewComment, Author: "carol", Body: "cap this", Path: "retry.go", Line: 40},
+			{Kind: session.KindReview, Author: "dave", State: "CHANGES_REQUESTED", Body: "needs a test"},
+		},
+	}
+	linked := []session.IssueConversation{{
+		Owner: "owner", Repo: "repo", Number: 7,
+		Author: "erin", State: "open", Body: "We retry immediately and get rate limited.",
+		Comments: []session.Feedback{{Kind: session.KindComment, Author: "frank", Body: "cap at one minute"}},
+	}}
+
+	got := reviewPrompt(s, "abcdef1234567890", conv, linked)
+
+	for _, want := range []string{
+		"owner/repo#12 at head commit abcdef1",
+		"Opened by: alice",
+		"Retries now back off exponentially.",
+		"- bob: why exponential?",
+		"- carol (inline comment on retry.go line 40): cap this",
+		"- dave (review, CHANGES_REQUESTED): needs a test",
+		"Linked issue owner/repo#7 (open)",
+		"We retry immediately and get rate limited.",
+		"- frank: cap at one minute",
+		"Produce only valid JSON",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("review prompt missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestReviewPromptWithoutContextKeepsInstructions(t *testing.T) {
+	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 3},
+		"abcdef1234567890", session.PRConversation{}, nil)
+	if !strings.Contains(got, "Produce only valid JSON") || strings.Contains(got, "Discussion on the pull request") {
+		t.Fatalf("prompt for a PR with no discussion is wrong:\n%s", got)
+	}
+}
+
+func TestReviewPromptBoundsLongDiscussion(t *testing.T) {
+	conv := session.PRConversation{Body: strings.Repeat("b", reviewContextBodyLimit*2)}
+	for i := range reviewContextCommentCount + 5 {
+		conv.Feedback = append(conv.Feedback, session.Feedback{
+			Kind: session.KindComment, Author: "alice",
+			Body: fmt.Sprintf("comment %d ", i) + strings.Repeat("x", reviewContextCommentLimit*2),
+		})
+	}
+	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 1},
+		"abcdef1234567890", conv, nil)
+
+	if strings.Contains(got, strings.Repeat("b", reviewContextBodyLimit+1)) {
+		t.Fatal("long description was not truncated")
+	}
+	if strings.Contains(got, strings.Repeat("x", reviewContextCommentLimit+1)) {
+		t.Fatal("long comment body was not truncated")
+	}
+	if !strings.Contains(got, "(5 older comments omitted)") {
+		t.Fatalf("oldest comments should be dropped with a note:\n%s", got)
+	}
+	if strings.Contains(got, "comment 0 ") || !strings.Contains(got, "comment 44 ") {
+		t.Fatal("the most recent comments should be the ones kept")
 	}
 }
 

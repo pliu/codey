@@ -50,6 +50,10 @@ type fakeProvider struct {
 	continuePostComment   chan struct{}
 	prCommentEvents       []session.PRComment
 	diffLines             map[string]map[int]bool
+	prConversation        session.PRConversation
+	prConversationErr     error
+	issueConversations    map[int]session.IssueConversation // keyed by issue number
+	issueConversationRefs []string                          // resolved references, in order
 	postedReviews         []session.Review
 	existingReviewMarkers []string
 	createPRErrs          []error
@@ -129,6 +133,20 @@ func (f *fakeProvider) ListRecentSelfPRComments(ctx context.Context) ([]session.
 }
 func (f *fakeProvider) PRDiffLines(ctx context.Context, owner, repo string, number int) (map[string]map[int]bool, error) {
 	return f.diffLines, nil
+}
+func (f *fakeProvider) PRConversation(ctx context.Context, owner, repo string, number int) (session.PRConversation, error) {
+	if f.prConversationErr != nil {
+		return session.PRConversation{}, f.prConversationErr
+	}
+	conv := f.prConversation
+	conv.Feedback = append(conv.Feedback, f.feedback...)
+	return conv, nil
+}
+func (f *fakeProvider) IssueConversation(ctx context.Context, owner, repo string, number int) (session.IssueConversation, bool, error) {
+	f.issueConversationRefs = append(f.issueConversationRefs,
+		fmt.Sprintf("%s/%s#%d", owner, repo, number))
+	conv, ok := f.issueConversations[number]
+	return conv, ok, nil
 }
 func (f *fakeProvider) PostReview(ctx context.Context, owner, repo string, number int, headSHA string, review session.Review) error {
 	f.postReviewAttempts++
