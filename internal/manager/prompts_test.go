@@ -176,14 +176,14 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 		"- pliu (codey review, inline, retry.go:40): cap this",
 		// A comment the human actually wrote stays untagged.
 		"- pliu: and rename it",
-		codeyTagDescriptions[codeyReviewTag],
+		codeyTagDescriptions[codeyReviewTag].toSession,
 	} {
 		if !strings.Contains(work, want) {
 			t.Fatalf("work prompt missing %q:\n%s", want, work)
 		}
 	}
 	// Only the review agent posted here, so the session tag goes unexplained.
-	if strings.Contains(work, codeyTagDescriptions[codeySessionTag]) {
+	if strings.Contains(work, codeyTagDescriptions[codeySessionTag].toSession) {
 		t.Fatalf("work prompt should explain only the tag it used:\n%s", work)
 	}
 
@@ -237,7 +237,7 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 		"Opened by: erin\n",
 		"- pliu (codey session): Which cap?",
 		// Both actors posted, so both tags are explained, session first.
-		codeyTagDescriptions[codeySessionTag] + "; " + codeyTagDescriptions[codeyReviewTag],
+		codeyTagDescriptions[codeySessionTag].toOutsider + "; " + codeyTagDescriptions[codeyReviewTag].toOutsider,
 		"not a second opinion to defer to",
 	} {
 		if !strings.Contains(review, want) {
@@ -259,14 +259,44 @@ func TestReviewPromptExplainsOnlyTheTagsItUses(t *testing.T) {
 	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
 		"abcdef1234567890", conv, nil)
 
-	if !strings.Contains(got, codeyTagDescriptions[codeySessionTag]) {
+	if !strings.Contains(got, codeyTagDescriptions[codeySessionTag].toOutsider) {
 		t.Fatalf("the session tag should be explained:\n%s", got)
 	}
-	if strings.Contains(got, codeyTagDescriptions[codeyReviewTag]) {
+	if strings.Contains(got, codeyTagDescriptions[codeyReviewTag].toOutsider) {
 		t.Fatalf("no review is quoted, so its tag should not be explained:\n%s", got)
 	}
 	if strings.Contains(got, "not a second opinion to defer to") {
 		t.Fatalf("no review is quoted, so the advice about one should be dropped:\n%s", got)
+	}
+}
+
+// The same tag means something different depending on who is reading: a
+// resumed session is being shown its own words, a review agent someone else's.
+func TestCodeyLegendSpeaksToItsReader(t *testing.T) {
+	body := "Addressed.\n\n" + commentMarker + "\n_Reply by `claude`._"
+
+	work := workPrompt([]session.Feedback{
+		{Kind: session.KindComment, Author: "pliu", Body: body, CreatedAt: time.Now()},
+	}, nil, "old", "new")
+	if !strings.Contains(work, "`codey session` is you") {
+		t.Fatalf("the session's own prompt should tell it the tag is itself:\n%s", work)
+	}
+
+	answers := issueFeedbackPrompt([]session.Feedback{{Kind: session.KindComment, Author: "pliu", Body: body}})
+	if !strings.Contains(answers, "`codey session` is you") {
+		t.Fatalf("an issue session's prompt should tell it the tag is itself:\n%s", answers)
+	}
+
+	review := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+		"abcdef1234567890",
+		session.PRConversation{Author: "pliu", Body: "Retries now back off.", Feedback: []session.Feedback{
+			{Kind: session.KindComment, Author: "pliu", Body: body},
+		}}, nil)
+	if strings.Contains(review, "`codey session` is you") {
+		t.Fatalf("a review agent is not the session it is reading:\n%s", review)
+	}
+	if !strings.Contains(review, codeyTagDescriptions[codeySessionTag].toOutsider) {
+		t.Fatalf("a review agent should get the third-person description:\n%s", review)
 	}
 }
 

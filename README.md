@@ -71,7 +71,7 @@ Opened by: pliu (codey session)
 - pliu (codey review, inline, retry.go:40): off by one
 ```
 
-Like the `OUTDATED` tag these stay bare and are explained above the listing, and each tag is explained only when something quoted actually carries it. A reviewing agent shown an earlier codey review is additionally told it is not a second opinion to defer to.
+Like the `OUTDATED` tag these stay bare and are explained above the listing, and each tag is explained only when something quoted actually carries it. The explanation is written for whoever is reading: a resumed PR/issue session is told that `codey session` is *itself* — its own earlier posts quoted back to it, not something to "address" — and that a `codey review` is another agent's feedback on its work. The review prompt, whose agent is a separate conversation from everyone in the thread, gets the same two tags described in the third person, plus a note that an earlier codey review is not a second opinion to defer to.
 
 Only the prompt rendering changes: the fetched bodies keep their markers, so the filtering that depends on them (skipping codey's own comments while polling, recognizing an already-posted review after a restart) is unchanged. The visible attribution footers (`_Reply by \`claude\`._`) stay too. This applies everywhere a body is quoted: review context, historic comments quoted back to a PR session (a codey review posted on a codey-managed PR is deliberately *not* filtered out — it's feedback to address), and issue answers.
 
