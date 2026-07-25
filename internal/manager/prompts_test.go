@@ -17,6 +17,22 @@ func TestWorkPromptSections(t *testing.T) {
 	if !strings.Contains(onlyComments, "fix the typo") || strings.Contains(onlyComments, "New commits") {
 		t.Fatalf("comments-only prompt wrong:\n%s", onlyComments)
 	}
+	if strings.Contains(onlyComments, "OUTDATED") {
+		t.Fatalf("nothing is outdated, so the prompt should not mention it:\n%s", onlyComments)
+	}
+
+	// A stale inline comment is tagged, and the tag is explained once.
+	stale := append(fb, session.Feedback{
+		Kind: session.KindReviewComment, Author: "bob", Body: "name this",
+		Path: "retry.go", Line: 12, Outdated: true, CreatedAt: time.Now(),
+	})
+	withStale := workPrompt(stale, nil, "old", "new")
+	if !strings.Contains(withStale, "- bob (inline comment on retry.go line 12, OUTDATED): name this") {
+		t.Fatalf("an outdated inline comment should be tagged:\n%s", withStale)
+	}
+	if !strings.Contains(withStale, "marked OUTDATED was written against code that has changed since") {
+		t.Fatalf("the prompt should explain what OUTDATED means:\n%s", withStale)
+	}
 
 	onlyCommits := workPrompt(nil, commits, "oldsha1234", "newsha1234")
 	if !strings.Contains(onlyCommits, "tweak config") || strings.Contains(onlyCommits, "New comments") {
@@ -82,8 +98,8 @@ func TestReviewPromptMarksOutdatedInlineComments(t *testing.T) {
 	if !strings.Contains(got, "- carol (inline comment on retry.go line 40): cap this") {
 		t.Fatalf("a current inline comment should render unmarked:\n%s", got)
 	}
-	if !strings.Contains(got, "- dave (inline comment on retry.go line 12, OUTDATED - that code has changed since the comment was written): name this") {
-		t.Fatalf("an outdated inline comment should say so:\n%s", got)
+	if !strings.Contains(got, "- dave (inline comment on retry.go line 12, OUTDATED): name this") {
+		t.Fatalf("an outdated inline comment should be tagged:\n%s", got)
 	}
 	if !strings.Contains(got, "marked OUTDATED") {
 		t.Fatalf("the prompt should explain what OUTDATED means:\n%s", got)
