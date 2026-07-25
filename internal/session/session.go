@@ -269,5 +269,11 @@ type Feedback struct {
 	CreatedAt time.Time
 	Path      string // KindReviewComment only
 	Line      int    // KindReviewComment only
-	State     string // KindReview only: APPROVED, CHANGES_REQUESTED, COMMENTED
+	// Outdated marks a KindReviewComment whose diff anchor is no longer part
+	// of the pull request's current diff: the code it was written about has
+	// been changed since, so the comment may already have been addressed. Line
+	// is then the line the comment was originally written against, not a line
+	// of the current file.
+	Outdated bool   // KindReviewComment only
+	State    string // KindReview only: APPROVED, CHANGES_REQUESTED, COMMENTED
 }

@@ -69,6 +69,34 @@ func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
 	}
 }
 
+func TestReviewPromptMarksOutdatedInlineComments(t *testing.T) {
+	conv := session.PRConversation{
+		Feedback: []session.Feedback{
+			{Kind: session.KindReviewComment, Author: "carol", Body: "cap this", Path: "retry.go", Line: 40},
+			{Kind: session.KindReviewComment, Author: "dave", Body: "name this", Path: "retry.go", Line: 12, Outdated: true},
+		},
+	}
+	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+		"abcdef1234567890", conv, nil)
+
+	if !strings.Contains(got, "- carol (inline comment on retry.go line 40): cap this") {
+		t.Fatalf("a current inline comment should render unmarked:\n%s", got)
+	}
+	if !strings.Contains(got, "- dave (inline comment on retry.go line 12, OUTDATED - that code has changed since the comment was written): name this") {
+		t.Fatalf("an outdated inline comment should say so:\n%s", got)
+	}
+	if !strings.Contains(got, "marked OUTDATED") {
+		t.Fatalf("the prompt should explain what OUTDATED means:\n%s", got)
+	}
+
+	// With nothing outdated, the explanation is noise and stays out.
+	conv.Feedback = conv.Feedback[:1]
+	if got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+		"abcdef1234567890", conv, nil); strings.Contains(got, "OUTDATED") {
+		t.Fatalf("no comment is outdated, so the prompt should not mention it:\n%s", got)
+	}
+}
+
 func TestReviewPromptWithoutContextKeepsInstructions(t *testing.T) {
 	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 3},
 		"abcdef1234567890", session.PRConversation{}, nil)
