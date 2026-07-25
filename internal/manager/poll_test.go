@@ -386,6 +386,89 @@ func TestReviewCommentsBatchedUntilQuiet(t *testing.T) {
 	}
 }
 
+// TestPRClosedDuringReviewCommentBatchClosesSession: while holding for the
+// inline-comment batch window, a PR close must end the session without ever
+// launching a work unit (merge/close is re-checked on every poll before the hold).
+func TestPRClosedDuringReviewCommentBatchClosesSession(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+	s = rewindCursor(t, st, s.ID, time.Hour)
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	called := false
+	m.runAgentOverride = func(ctx context.Context, wd, p, r string) (*agent.Result, error) {
+		called = true
+		return &agent.Result{SessionID: "cs-1", Result: "should not run"}, nil
+	}
+
+	// Recent inline comment: session holds, does not work.
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindReviewComment, Author: "alice", Body: "nit: rename", CreatedAt: time.Now().UTC().Add(-2 * time.Minute)},
+	}
+	pollAndWait(t, m)
+	if called {
+		t.Fatal("a recent inline comment should be batched, not run immediately")
+	}
+	if cur, _, _ := st.Get(s.ID); cur.Status != session.StatusWatching {
+		t.Fatalf("status = %q while batching, want watching", cur.Status)
+	}
+
+	// PR closed during the hold: next poll must finish the session, not address comments.
+	fake.state = hosting.PRClosed
+	// Even if the batch window has already elapsed, a closed PR wins.
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindReviewComment, Author: "alice", Body: "nit: rename", CreatedAt: time.Now().UTC().Add(-(reviewCommentBatchWindow + time.Minute))},
+	}
+	pollAndWait(t, m)
+	cur := waitStatus(t, st, s.ID, session.StatusClosed)
+	if called {
+		t.Fatal("closed PR during batch hold must not launch a work unit")
+	}
+	if len(fake.posted) != 0 {
+		t.Fatalf("no reply expected after PR closed during batch hold, got %v", fake.posted)
+	}
+	if cur.Status != session.StatusClosed {
+		t.Fatalf("status = %q, want closed", cur.Status)
+	}
+}
+
+// TestPRMergedDuringReviewCommentBatchClosesSession is the merge counterpart:
+// merging during the batch hold ends the session without addressing comments.
+func TestPRMergedDuringReviewCommentBatchClosesSession(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+	s = rewindCursor(t, st, s.ID, time.Hour)
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	called := false
+	m.runAgentOverride = func(ctx context.Context, wd, p, r string) (*agent.Result, error) {
+		called = true
+		return &agent.Result{SessionID: "cs-1", Result: "should not run"}, nil
+	}
+
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindReviewComment, Author: "alice", Body: "nit: rename", CreatedAt: time.Now().UTC().Add(-2 * time.Minute)},
+	}
+	pollAndWait(t, m)
+	if called {
+		t.Fatal("a recent inline comment should be batched, not run immediately")
+	}
+
+	fake.state = hosting.PRMerged
+	pollAndWait(t, m)
+	waitStatus(t, st, s.ID, session.StatusMerged)
+	if called {
+		t.Fatal("merged PR during batch hold must not launch a work unit")
+	}
+	if len(fake.posted) != 0 {
+		t.Fatalf("no reply expected after PR merged during batch hold, got %v", fake.posted)
+	}
+}
+
 // TestReviewBatchWait covers the batch-window decision matrix directly;
 // TestReviewCommentsBatchedUntilQuiet proves checkSession actually wires it in.
 func TestReviewBatchWait(t *testing.T) {
