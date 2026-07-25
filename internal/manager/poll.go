@@ -72,6 +72,17 @@ func (m *Manager) PollOnce() {
 		return
 	}
 	for _, s := range sessions {
+		// Branch deletion is a durable terminal cleanup, independent of agent
+		// work. Retry it after provider failures and across server restarts.
+		if s.BranchCleanupPending {
+			prov, err := m.provider(s)
+			if err != nil {
+				log.Printf("session %s: branch cleanup provider unavailable, will retry: %v", s.ID, err)
+			} else {
+				m.retryBranchCleanup(ctx, prov, s)
+			}
+			continue
+		}
 		action := nextSessionAction(s)
 		if s.Status == session.StatusWorking {
 			switch action {
@@ -139,7 +150,10 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	switch state {
 	case hosting.PRMerged:
 		log.Printf("session %s: PR %s/%s#%d merged, session done", s.ID, s.Owner, s.Repo, s.PRNumber)
-		m.finish(s, session.StatusMerged)
+		if m.finishPR(s, session.StatusMerged) {
+			s.BranchCleanupPending = true
+			m.retryBranchCleanup(ctx, prov, s)
+		}
 		return nil
 	case hosting.PRClosed:
 		log.Printf("session %s: PR %s/%s#%d closed without merge, session done", s.ID, s.Owner, s.Repo, s.PRNumber)
@@ -148,7 +162,10 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 				"codey's pull request (#%d) was closed without merging, so I've removed the `%s` label and won't take further action on this issue.",
 				s.PRNumber, m.cfg.IssueLabel))
 		}
-		m.finish(s, session.StatusClosed)
+		if m.finishPR(s, session.StatusClosed) {
+			s.BranchCleanupPending = true
+			m.retryBranchCleanup(ctx, prov, s)
+		}
 		return nil
 	}
 

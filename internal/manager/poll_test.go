@@ -324,6 +324,9 @@ func TestCloseDuringWorkUnitReplyStaysClosed(t *testing.T) {
 	if cur.Status != session.StatusClosed {
 		t.Fatalf("status = %q, want closed", cur.Status)
 	}
+	if len(fake.deletedBranches) != 0 {
+		t.Fatalf("manual session closure must leave an open PR branch intact, deleted=%v", fake.deletedBranches)
+	}
 }
 
 // rewindCursor moves a session's comment cursor into the past so tests can
@@ -431,6 +434,9 @@ func TestPRClosedDuringReviewCommentBatchClosesSession(t *testing.T) {
 	}
 	if cur.Status != session.StatusClosed {
 		t.Fatalf("status = %q, want closed", cur.Status)
+	}
+	if !slices.Equal(fake.deletedBranches, []string{s.Branch}) {
+		t.Fatalf("deleted branches = %v, want [%s]", fake.deletedBranches, s.Branch)
 	}
 }
 
@@ -857,7 +863,46 @@ func TestMergeClosesSession(t *testing.T) {
 
 	fake.state = hosting.PRMerged
 	m.PollOnce()
-	waitStatus(t, st, s.ID, session.StatusMerged)
+	cur := waitStatus(t, st, s.ID, session.StatusMerged)
+	if !slices.Equal(fake.deletedBranches, []string{s.Branch}) {
+		t.Fatalf("deleted branches = %v, want [%s]", fake.deletedBranches, s.Branch)
+	}
+	if cur.BranchCleanupPending {
+		t.Fatal("branch cleanup should no longer be pending after successful deletion")
+	}
+}
+
+func TestBranchCleanupRetriesAfterTerminalSession(t *testing.T) {
+	fake := &fakeProvider{
+		bare:             seedOrigin(t, t.TempDir()),
+		deleteBranchErrs: []error{fmt.Errorf("temporary provider failure")},
+	}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+
+	fake.state = hosting.PRMerged
+	m.PollOnce()
+	cur := waitStatus(t, st, s.ID, session.StatusMerged)
+	if !cur.BranchCleanupPending {
+		t.Fatal("failed branch deletion should remain pending")
+	}
+	if len(fake.deletedBranches) != 0 {
+		t.Fatalf("deleted branches after failed attempt = %v, want none", fake.deletedBranches)
+	}
+
+	// Terminal sessions do not watch or run agents again, but their durable
+	// cleanup is retried by the normal poll loop.
+	m.PollOnce()
+	cur, _, err := st.Get(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.BranchCleanupPending {
+		t.Fatal("successful retry should clear pending branch cleanup")
+	}
+	if !slices.Equal(fake.deletedBranches, []string{s.Branch}) {
+		t.Fatalf("deleted branches = %v, want [%s]", fake.deletedBranches, s.Branch)
+	}
 }
 
 // TestPollIgnoresTransientNetworkError verifies that connectivity failures

@@ -46,6 +46,8 @@ type fakeProvider struct {
 	issueState            string // IssueState ("" = open)
 	issueComments         []session.Feedback
 	removedLabels         []string
+	deletedBranches       []string
+	deleteBranchErrs      []error
 	postCommentStarted    chan struct{}
 	continuePostComment   chan struct{}
 	prCommentEvents       []session.PRComment
@@ -127,6 +129,15 @@ func (f *fakeProvider) PRInfo(ctx context.Context, owner, repo string, number in
 		return "", "", f.prInfoErr
 	}
 	return f.state, f.headSHA, nil
+}
+func (f *fakeProvider) DeleteBranch(ctx context.Context, owner, repo, branch string) error {
+	if len(f.deleteBranchErrs) > 0 {
+		err := f.deleteBranchErrs[0]
+		f.deleteBranchErrs = f.deleteBranchErrs[1:]
+		return err
+	}
+	f.deletedBranches = append(f.deletedBranches, branch)
+	return nil
 }
 func (f *fakeProvider) ListRecentSelfPRComments(ctx context.Context) ([]session.PRComment, error) {
 	return f.prCommentEvents, nil

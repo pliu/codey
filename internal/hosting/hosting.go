@@ -54,6 +54,9 @@ type Provider interface {
 	// PRInfo returns the PR's state (PROpen/PRMerged/PRClosed) and its
 	// current head commit SHA.
 	PRInfo(ctx context.Context, owner, repo string, number int) (state, headSHA string, err error)
+	// DeleteBranch removes a repository branch. It is idempotent: a branch
+	// that has already been removed is treated as success.
+	DeleteBranch(ctx context.Context, owner, repo, branch string) error
 	// ListRecentSelfPRComments returns top-level PR conversation comments
 	// recently authored by the authenticated user across repositories visible
 	// to this credential, oldest first. Backed by the provider's activity/event

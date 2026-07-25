@@ -833,15 +833,27 @@ func sessionRef(s session.Session) int {
 	return s.IssueNumber
 }
 
-func (m *Manager) finish(s session.Session, status session.Status) {
+func (m *Manager) finish(s session.Session, status session.Status) bool {
+	return m.finishWith(s, status, false)
+}
+
+// finishPR is the terminal transition for an implementation session whose PR
+// was merged or closed. It records remote branch cleanup before the terminal
+// state so deletion can be retried independently after the session is done.
+func (m *Manager) finishPR(s session.Session, status session.Status) bool {
+	return m.finishWith(s, status, true)
+}
+
+func (m *Manager) finishWith(s session.Session, status session.Status, cleanupBranch bool) bool {
 	m.releaseWorkspace(s)
 	updated, _ := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 		x.Status = status
 		x.PendingAgentRun = nil
 		x.PendingDelivery = nil
+		x.BranchCleanupPending = cleanupBranch
 	})
 	if !updated {
-		return
+		return false
 	}
 	switch status {
 	case session.StatusMerged:
@@ -851,6 +863,27 @@ func (m *Manager) finish(s session.Session, status session.Status) {
 		m.emit(context.Background(), s, session.EventClosed,
 			fmt.Sprintf("Closed: %s/%s #%d", s.Owner, s.Repo, sessionRef(s)), "The session was closed.")
 	}
+	return true
+}
+
+// retryBranchCleanup removes codey's remote feature branch and clears the
+// durable pending bit. Failures are logged and left pending for a later poll;
+// the already-terminal session is never reopened or failed because of
+// housekeeping.
+func (m *Manager) retryBranchCleanup(ctx context.Context, prov hosting.Provider, s session.Session) {
+	if err := prov.DeleteBranch(ctx, s.Owner, s.Repo, s.Branch); err != nil {
+		log.Printf("session %s: delete branch %s/%s %q, will retry: %v", s.ID, s.Owner, s.Repo, s.Branch, err)
+		return
+	}
+	if err := m.store.Update(s.ID, func(x *session.Session) {
+		if x.Branch == s.Branch {
+			x.BranchCleanupPending = false
+		}
+	}); err != nil {
+		log.Printf("session %s: record branch cleanup, will retry: %v", s.ID, err)
+		return
+	}
+	log.Printf("session %s: deleted branch %s/%s %q", s.ID, s.Owner, s.Repo, s.Branch)
 }
 
 // Rerun revives a session that gave up (status error), clearing the error and
