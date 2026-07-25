@@ -65,6 +65,11 @@ type Provider interface {
 	// PRDiffLines returns final-file line numbers that can receive inline
 	// review comments, keyed by path.
 	PRDiffLines(ctx context.Context, owner, repo string, number int) (map[string]map[int]bool, error)
+	// PRConversation returns the pull request's title, description, author, and
+	// complete comment history (conversation comments, review summaries, and
+	// inline review comments), oldest first. Unlike ListFeedbackSince this is
+	// the whole discussion, not the part a session hasn't seen yet.
+	PRConversation(ctx context.Context, owner, repo string, number int) (session.PRConversation, error)
 	// PostReview submits a pull request review.
 	PostReview(ctx context.Context, owner, repo string, number int, headSHA string, review session.Review) error
 	// ReviewWithMarkerExists reports whether a submitted review body already
@@ -87,6 +92,11 @@ type Provider interface {
 	// ListIssueCommentsSince returns issue comments created strictly after
 	// since, oldest first.
 	ListIssueCommentsSince(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Feedback, error)
+	// IssueConversation returns an issue's description and complete comment
+	// history, oldest first. ok is false when the number refers to a pull
+	// request rather than an issue, so callers resolving references found in
+	// text can skip it without treating it as an error.
+	IssueConversation(ctx context.Context, owner, repo string, number int) (conv session.IssueConversation, ok bool, err error)
 	// RemoveLabel removes a label from an issue. Removing a label that isn't
 	// present is not an error.
 	RemoveLabel(ctx context.Context, owner, repo string, number int, label string) error

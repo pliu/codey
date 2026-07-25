@@ -191,6 +191,31 @@ type PullRequest struct {
 	HTMLURL string
 }
 
+// PRConversation is everything that has been said about a pull request: its
+// description plus the full history of conversation comments, review
+// summaries, and inline review comments, oldest first. It is gathered for
+// one-shot reviews so the agent reviews the change in the context of the
+// discussion around it rather than the diff alone.
+type PRConversation struct {
+	Title    string
+	Body     string
+	Author   string
+	Feedback []Feedback
+}
+
+// IssueConversation is an issue's description and full comment history,
+// gathered for issues a reviewed pull request links to.
+type IssueConversation struct {
+	Owner    string
+	Repo     string
+	Number   int
+	Title    string
+	Body     string
+	Author   string
+	State    string // IssueOpen or IssueClosed, per the hosting package
+	Comments []Feedback
+}
+
 // PRComment is a top-level PR conversation comment paired with the pull
 // request it was posted on, as reported by the hosting provider's event feed.
 type PRComment struct {

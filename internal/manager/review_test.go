@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -287,6 +288,122 @@ func TestParseReviewTrigger(t *testing.T) {
 					tt.body, trigger, gotAgent, gotMatch, tt.wantAgent, tt.wantMatch)
 			}
 		})
+	}
+}
+
+func TestLinkedIssueRefs(t *testing.T) {
+	self := issueRef{owner: "owner", repo: "repo", number: 12}
+	tests := []struct {
+		name string
+		body string
+		want []issueRef
+	}{
+		{
+			name: "closing keyword in the same repo",
+			body: "Implements the fix.\n\nCloses #7",
+			want: []issueRef{{"owner", "repo", 7}},
+		},
+		{
+			name: "cross-repo and URL references",
+			body: "See other/proj#3 and https://github.com/third/party/issues/99",
+			want: []issueRef{{"other", "proj", 3}, {"third", "party", 99}},
+		},
+		{
+			name: "the pull request itself and duplicates are skipped",
+			body: "Follow-up to #12, relates to #7 and again #7",
+			want: []issueRef{{"owner", "repo", 7}},
+		},
+		{
+			name: "references inside words are not matched",
+			body: "the fragment in path/to/file.go#7 stays out, but #9 counts",
+			want: []issueRef{{"owner", "repo", 9}},
+		},
+		{
+			name: "no references",
+			body: "Just a description with a color #ffffff and a number 42.",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := linkedIssueRefs(tt.body, self)
+			if len(got) != len(tt.want) {
+				t.Fatalf("linkedIssueRefs = %+v, want %+v", got, tt.want)
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Fatalf("linkedIssueRefs = %+v, want %+v", got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+func TestLinkedIssueRefsCapped(t *testing.T) {
+	var b strings.Builder
+	for i := 1; i <= reviewLinkedIssueLimit+3; i++ {
+		fmt.Fprintf(&b, "closes #%d ", i)
+	}
+	if got := linkedIssueRefs(b.String(), issueRef{owner: "o", repo: "r", number: 100}); len(got) != reviewLinkedIssueLimit {
+		t.Fatalf("linkedIssueRefs returned %d refs, want the %d-ref cap", len(got), reviewLinkedIssueLimit)
+	}
+}
+
+func TestReviewPromptCarriesPRAndLinkedIssueDiscussion(t *testing.T) {
+	dir := t.TempDir()
+	bare := seedOrigin(t, dir)
+	head := seedPullRef(t, bare, 1)
+	fake := &fakeProvider{
+		bare:    bare,
+		state:   hosting.PROpen,
+		headSHA: head,
+		prCommentEvents: []session.PRComment{{
+			PR:      session.PullRequest{Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1"},
+			Comment: session.Comment{ID: 404, Author: "codey-bot", Body: "/codey review", CreatedAt: time.Now().UTC()},
+		}},
+		diffLines: map[string]map[int]bool{"README.md": {1: true}},
+		prConversation: session.PRConversation{
+			Title: "Rewrite the README", Author: "alice",
+			Body: "Explains the seed better.\n\nCloses #7 and follows up on #2",
+			Feedback: []session.Feedback{
+				{Kind: session.KindComment, Author: "bob", Body: "please mention the defaults"},
+			},
+		},
+		issueConversations: map[int]session.IssueConversation{
+			7: {
+				Owner: "owner", Repo: "repo", Number: 7, Title: "README is confusing",
+				State: hosting.IssueOpen, Author: "carol", Body: "New users can't tell what the seed does.",
+				Comments: []session.Feedback{{Kind: session.KindComment, Author: "dave", Body: "an example would help"}},
+			},
+		},
+	}
+	m, st := newTestManager(t, fake)
+	m.cfg.PRReviewTrigger = "/codey review"
+	var prompt string
+	m.runAgentOverride = func(ctx context.Context, workdir, p, resume string) (*agent.Result, error) {
+		prompt = p
+		return &agent.Result{SessionID: "rev-ctx", Result: `{"summary":"ok","comments":[]}`}, nil
+	}
+
+	m.PollOnce()
+	waitForReviewTriggerStatus(t, st, 404, session.StatusReviewed)
+
+	for _, want := range []string{
+		"Title: Rewrite the README",
+		"Explains the seed better.",
+		"- bob: please mention the defaults",
+		"Linked issue owner/repo#7 (open): README is confusing",
+		"New users can't tell what the seed does.",
+		"- dave: an example would help",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("review prompt missing %q:\n%s", want, prompt)
+		}
+	}
+	// The PR's own number is skipped, and #2 is resolved but contributes
+	// nothing because the provider reports it as not an issue.
+	wantRefs := []string{"owner/repo#7", "owner/repo#2"}
+	if !slices.Equal(fake.issueConversationRefs, wantRefs) {
+		t.Fatalf("resolved references = %v, want %v", fake.issueConversationRefs, wantRefs)
 	}
 }
 

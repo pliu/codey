@@ -320,12 +320,15 @@ func (c *GitHub) ReviewWithMarkerExists(ctx context.Context, owner, repo string,
 
 // listIssueComments returns the top-level conversation (issue) comments on an
 // issue or PR created strictly after since, in API order. Shared by PR
-// feedback and issue-answer polling.
+// feedback and issue-answer polling. A zero since asks for the full history
+// and is left off the request rather than sent as year 1.
 func (c *GitHub) listIssueComments(ctx context.Context, owner, repo string, number int, since time.Time) ([]session.Feedback, error) {
 	var out []session.Feedback
 	opts := &github.IssueListCommentsOptions{
-		Since:       github.Ptr(since),
 		ListOptions: github.ListOptions{PerPage: 100},
+	}
+	if !since.IsZero() {
+		opts.Since = github.Ptr(since)
 	}
 	err := paginate(func(page int) (*github.Response, error) {
 		opts.Page = page
@@ -419,6 +422,28 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out, nil
+}
+
+// PRConversation gathers the pull request's description and its whole comment
+// history by asking ListFeedbackSince for everything (zero since).
+func (c *GitHub) PRConversation(ctx context.Context, owner, repo string, number int) (session.PRConversation, error) {
+	pr, _, err := c.gh.PullRequests.Get(ctx, owner, repo, number)
+	if err != nil {
+		if isNotFound(err) {
+			return session.PRConversation{}, fmt.Errorf("get PR #%d: %w: %v", number, ErrNotFound, err)
+		}
+		return session.PRConversation{}, fmt.Errorf("get PR #%d: %w", number, err)
+	}
+	feedback, err := c.ListFeedbackSince(ctx, owner, repo, number, time.Time{})
+	if err != nil {
+		return session.PRConversation{}, err
+	}
+	return session.PRConversation{
+		Title:    pr.GetTitle(),
+		Body:     pr.GetBody(),
+		Author:   pr.GetUser().GetLogin(),
+		Feedback: feedback,
+	}, nil
 }
 
 func (c *GitHub) CompareCommits(ctx context.Context, owner, repo, base, head string) ([]session.Commit, error) {
@@ -579,6 +604,43 @@ func (c *GitHub) ListIssueCommentsSince(ctx context.Context, owner, repo string,
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out, nil
+}
+
+// IssueConversation gathers an issue's description and full comment history.
+// GitHub serves issues and pull requests from the same endpoint, so a number
+// that turns out to be a pull request reports ok=false: callers resolve
+// references written in free text, where either kind can appear. A reference
+// to something that no longer exists (or isn't visible to this token) is not
+// an error either — it is simply not available as context.
+func (c *GitHub) IssueConversation(ctx context.Context, owner, repo string, number int) (session.IssueConversation, bool, error) {
+	iss, _, err := c.gh.Issues.Get(ctx, owner, repo, number)
+	if err != nil {
+		if isNotFound(err) {
+			return session.IssueConversation{}, false, nil
+		}
+		return session.IssueConversation{}, false, fmt.Errorf("get issue #%d: %w", number, err)
+	}
+	if iss.IsPullRequest() {
+		return session.IssueConversation{}, false, nil
+	}
+	comments, err := c.ListIssueCommentsSince(ctx, owner, repo, number, time.Time{})
+	if err != nil {
+		return session.IssueConversation{}, false, err
+	}
+	state := IssueOpen
+	if iss.GetState() == "closed" {
+		state = IssueClosed
+	}
+	return session.IssueConversation{
+		Owner:    owner,
+		Repo:     repo,
+		Number:   number,
+		Title:    iss.GetTitle(),
+		Body:     iss.GetBody(),
+		Author:   iss.GetUser().GetLogin(),
+		State:    state,
+		Comments: comments,
+	}, true, nil
 }
 
 func (c *GitHub) RemoveLabel(ctx context.Context, owner, repo string, number int, label string) error {
