@@ -27,10 +27,10 @@ func TestWorkPromptSections(t *testing.T) {
 		Path: "retry.go", Line: 12, Outdated: true, CreatedAt: time.Now(),
 	})
 	withStale := workPrompt(stale, nil, "old", "new")
-	if !strings.Contains(withStale, "- bob (inline comment on retry.go line 12, OUTDATED): name this") {
+	if !strings.Contains(withStale, "- bob (inline, retry.go:12, OUTDATED): name this") {
 		t.Fatalf("an outdated inline comment should be tagged:\n%s", withStale)
 	}
-	if !strings.Contains(withStale, "marked OUTDATED was written against code that has changed since") {
+	if !strings.Contains(withStale, "OUTDATED marks an inline comment whose code has changed since") {
 		t.Fatalf("the prompt should explain what OUTDATED means:\n%s", withStale)
 	}
 
@@ -72,7 +72,7 @@ func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
 		"Opened by: alice",
 		"Retries now back off exponentially.",
 		"- bob: why exponential?",
-		"- carol (inline comment on retry.go line 40): cap this",
+		"- carol (inline, retry.go:40): cap this",
 		"- dave (review, CHANGES_REQUESTED): needs a test",
 		"Linked issue owner/repo#7 (open)",
 		"We retry immediately and get rate limited.",
@@ -95,13 +95,13 @@ func TestReviewPromptMarksOutdatedInlineComments(t *testing.T) {
 	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
 		"abcdef1234567890", conv, nil)
 
-	if !strings.Contains(got, "- carol (inline comment on retry.go line 40): cap this") {
+	if !strings.Contains(got, "- carol (inline, retry.go:40): cap this") {
 		t.Fatalf("a current inline comment should render unmarked:\n%s", got)
 	}
-	if !strings.Contains(got, "- dave (inline comment on retry.go line 12, OUTDATED): name this") {
+	if !strings.Contains(got, "- dave (inline, retry.go:12, OUTDATED): name this") {
 		t.Fatalf("an outdated inline comment should be tagged:\n%s", got)
 	}
-	if !strings.Contains(got, "marked OUTDATED") {
+	if !strings.Contains(got, outdatedLegend) {
 		t.Fatalf("the prompt should explain what OUTDATED means:\n%s", got)
 	}
 
