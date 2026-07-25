@@ -171,15 +171,20 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 		t.Fatalf("work prompt should not quote codey's hidden marker:\n%s", work)
 	}
 	for _, want := range []string{
-		"- pliu (codey, review, COMMENTED): Looks good overall.\n\n_Review by `claude`._",
-		"- pliu (codey, inline, retry.go:40): cap this",
+		// The tag says "review", so the kind is not repeated.
+		"- pliu (codey review, COMMENTED): Looks good overall.\n\n_Review by `claude`._",
+		"- pliu (codey review, inline, retry.go:40): cap this",
 		// A comment the human actually wrote stays untagged.
 		"- pliu: and rename it",
-		codeyAuthorLegend,
+		codeyTagDescriptions[codeyReviewTag],
 	} {
 		if !strings.Contains(work, want) {
 			t.Fatalf("work prompt missing %q:\n%s", want, work)
 		}
+	}
+	// Only the review agent posted here, so the session tag goes unexplained.
+	if strings.Contains(work, codeyTagDescriptions[codeySessionTag]) {
+		t.Fatalf("work prompt should explain only the tag it used:\n%s", work)
 	}
 
 	answers := issueFeedbackPrompt([]session.Feedback{{
@@ -189,18 +194,27 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 	if strings.Contains(answers, "<!--") {
 		t.Fatalf("issue feedback prompt should not quote codey's hidden marker:\n%s", answers)
 	}
-	if !strings.Contains(answers, "- alice (codey): Answering  your question") {
+	if !strings.Contains(answers, "- alice (codey session): Answering  your question") {
 		t.Fatalf("issue feedback prompt lost the answer:\n%s", answers)
 	}
 
-	// The review prompt quotes codey's own output wholesale: the PR description
-	// it wrote, its replies, and the comments it left on a linked issue.
+	// A review prompt is where all three parties show up at once: the PR the
+	// session opened, its replies, an earlier review agent's review, and the
+	// human's own comments — every one of them authored by "pliu".
 	conv := session.PRConversation{
 		Author: "pliu",
 		Body:   "Retries now back off.\n\nCloses #7\n\n" + commentMarker + "\n_Opened by codey session `abc123`._",
 		Feedback: []session.Feedback{
 			{Kind: session.KindComment, Author: "pliu", Body: "Addressed.\n\n" + commentMarker + "\n_Reply by `claude`._"},
 			{Kind: session.KindComment, Author: "pliu", Body: "still not capped"},
+			{
+				Kind: session.KindReview, Author: "pliu", State: "COMMENTED",
+				Body: "Cap looks right now.\n\n" + reviewMarker(reviewSession) + "\n_Review by `claude`._",
+			},
+			{
+				Kind: session.KindReviewComment, Author: "pliu", Path: "retry.go", Line: 40,
+				Body: "off by one\n\n" + reviewMarker(reviewSession),
+			},
 		},
 	}
 	linked := []session.IssueConversation{{
@@ -214,17 +228,68 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 		t.Fatalf("review prompt should not quote codey's hidden markers:\n%s", review)
 	}
 	for _, want := range []string{
-		"Opened by: pliu (codey)",
+		"Opened by: pliu (codey session)",
 		"Retries now back off.\n\nCloses #7\n\n_Opened by codey session `abc123`._",
-		"- pliu (codey): Addressed.\n\n_Reply by `claude`._",
+		"- pliu (codey session): Addressed.\n\n_Reply by `claude`._",
 		"- pliu: still not capped",
+		"- pliu (codey review, COMMENTED): Cap looks right now.",
+		"- pliu (codey review, inline, retry.go:40): off by one",
 		"Opened by: erin\n",
-		"- pliu (codey): Which cap?",
-		codeyAuthorLegend,
+		"- pliu (codey session): Which cap?",
+		// Both actors posted, so both tags are explained, session first.
+		codeyTagDescriptions[codeySessionTag] + "; " + codeyTagDescriptions[codeyReviewTag],
+		"not a second opinion to defer to",
 	} {
 		if !strings.Contains(review, want) {
 			t.Fatalf("review prompt missing %q:\n%s", want, review)
 		}
+	}
+}
+
+// A discussion with no earlier review explains only the session tag, and drops
+// the advice about not deferring to a review that isn't there.
+func TestReviewPromptExplainsOnlyTheTagsItUses(t *testing.T) {
+	conv := session.PRConversation{
+		Author: "pliu",
+		Body:   "Retries now back off.\n\n" + commentMarker,
+		Feedback: []session.Feedback{
+			{Kind: session.KindComment, Author: "pliu", Body: "why exponential?"},
+		},
+	}
+	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+		"abcdef1234567890", conv, nil)
+
+	if !strings.Contains(got, codeyTagDescriptions[codeySessionTag]) {
+		t.Fatalf("the session tag should be explained:\n%s", got)
+	}
+	if strings.Contains(got, codeyTagDescriptions[codeyReviewTag]) {
+		t.Fatalf("no review is quoted, so its tag should not be explained:\n%s", got)
+	}
+	if strings.Contains(got, "not a second opinion to defer to") {
+		t.Fatalf("no review is quoted, so the advice about one should be dropped:\n%s", got)
+	}
+}
+
+func TestCodeyAuthor(t *testing.T) {
+	s := session.Session{ID: "abc123", ReviewTriggerCommentID: 77}
+	for _, tt := range []struct {
+		name, body, want string
+	}{
+		{"a human comment", "please cap this", ""},
+		{"an unrelated html comment", "a <!-- note --> b", ""},
+		{"a session reply", "done\n\n" + commentMarker + "\n_Reply by `claude`._", codeySessionTag},
+		{"a review summary", "ok\n\n" + reviewMarker(s) + "\n_Review by `claude`._", codeyReviewTag},
+		{"a review's inline comment", "cap this\n\n" + reviewMarker(s), codeyReviewTag},
+		// commentMarker is on everything a session posts and never on a review,
+		// so it decides when a body somehow carries both.
+		{"both markers", "quoted\n\n" + reviewMarker(s) + "\n\n" + commentMarker, codeySessionTag},
+		{"an unrecognized codey marker", "hm\n\n<!-- codey future thing -->", codeySessionTag},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := codeyAuthor(tt.body); got != tt.want {
+				t.Fatalf("codeyAuthor(%q) = %q, want %q", tt.body, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -234,7 +299,7 @@ func TestPromptsOmitCodeyTagWhenAbsent(t *testing.T) {
 	work := workPrompt([]session.Feedback{
 		{Kind: session.KindComment, Author: "pliu", Body: "fix the typo", CreatedAt: time.Now()},
 	}, nil, "old", "new")
-	if strings.Contains(work, codeyTag) || strings.Contains(work, codeyAuthorLegend) {
+	if strings.Contains(work, codeySessionTag) || strings.Contains(work, codeyReviewTag) {
 		t.Fatalf("nothing is codey's, so the prompt should not tag anything:\n%s", work)
 	}
 
@@ -248,8 +313,8 @@ func TestPromptsOmitCodeyTagWhenAbsent(t *testing.T) {
 			Body:     "We retry immediately.",
 			Comments: []session.Feedback{{Kind: session.KindComment, Author: "frank", Body: "cap at one minute"}},
 		}})
-	if strings.Contains(review, codeyAuthorLegend) {
-		t.Fatalf("nothing is codey's, so the review prompt should not explain the tag:\n%s", review)
+	if strings.Contains(review, codeySessionTag) || strings.Contains(review, codeyReviewTag) {
+		t.Fatalf("nothing is codey's, so the review prompt should not explain a tag:\n%s", review)
 	}
 	if !strings.Contains(review, "Opened by: pliu\n") {
 		t.Fatalf("an untagged author should render bare:\n%s", review)
