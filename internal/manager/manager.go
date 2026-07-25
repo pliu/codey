@@ -152,6 +152,16 @@ func (m *Manager) agentReviewBody(s session.Session, body string) string {
 	return fmt.Sprintf("%s\n\n%s\n_Review by `%s`._", strings.TrimSpace(body), reviewMarker(s), m.agentName(s))
 }
 
+// agentReviewCommentBody stamps one inline comment of a review with the same
+// session marker its summary carries, so a session that later quotes the
+// comment can attribute it to codey rather than to the human whose account it
+// was posted under. It carries no visible footer: the comments hang off a
+// review whose summary already names the agent, and repeating that on every
+// line would bury the review itself.
+func (m *Manager) agentReviewCommentBody(s session.Session, body string) string {
+	return fmt.Sprintf("%s\n\n%s", strings.TrimSpace(body), reviewMarker(s))
+}
+
 // availableAgents returns the agents that can take work right now: discovered
 // on this host (per the registry's latest probe of installed CLIs) and not
 // paused for a usage limit. When exclude is non-empty it is omitted (used when

@@ -146,21 +146,40 @@ func TestReviewPromptBoundsLongDiscussion(t *testing.T) {
 	}
 }
 
-func TestPromptsStripCodeyMarkers(t *testing.T) {
+// codey posts under the same account the repository's humans use, so every
+// body below is authored by "pliu" and only the marker says which are codey's.
+func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 	reviewSession := session.Session{ID: "abc123", ReviewTriggerCommentID: 77}
 
 	// A codey review posted on a watched PR is feedback the implement session
-	// must address, so it reaches the prompt carrying its session marker.
-	work := workPrompt([]session.Feedback{{
-		Kind: session.KindReview, Author: "codey", State: "COMMENTED",
-		Body:      "Looks good overall.\n\n" + reviewMarker(reviewSession) + "\n_Review by `claude`._",
-		CreatedAt: time.Now(),
-	}}, nil, "old", "new")
+	// must address, so it reaches the prompt carrying its session marker — as do
+	// that review's inline comments.
+	work := workPrompt([]session.Feedback{
+		{
+			Kind: session.KindReview, Author: "pliu", State: "COMMENTED",
+			Body:      "Looks good overall.\n\n" + reviewMarker(reviewSession) + "\n_Review by `claude`._",
+			CreatedAt: time.Now(),
+		},
+		{
+			Kind: session.KindReviewComment, Author: "pliu", Path: "retry.go", Line: 40,
+			Body:      "cap this\n\n" + reviewMarker(reviewSession),
+			CreatedAt: time.Now(),
+		},
+		{Kind: session.KindComment, Author: "pliu", Body: "and rename it", CreatedAt: time.Now()},
+	}, nil, "old", "new")
 	if strings.Contains(work, "<!--") {
 		t.Fatalf("work prompt should not quote codey's hidden marker:\n%s", work)
 	}
-	if !strings.Contains(work, "- codey (review, COMMENTED): Looks good overall.\n\n_Review by `claude`._") {
-		t.Fatalf("stripping should leave the prose intact:\n%s", work)
+	for _, want := range []string{
+		"- pliu (codey, review, COMMENTED): Looks good overall.\n\n_Review by `claude`._",
+		"- pliu (codey, inline, retry.go:40): cap this",
+		// A comment the human actually wrote stays untagged.
+		"- pliu: and rename it",
+		codeyAuthorLegend,
+	} {
+		if !strings.Contains(work, want) {
+			t.Fatalf("work prompt missing %q:\n%s", want, work)
+		}
 	}
 
 	answers := issueFeedbackPrompt([]session.Feedback{{
@@ -170,23 +189,24 @@ func TestPromptsStripCodeyMarkers(t *testing.T) {
 	if strings.Contains(answers, "<!--") {
 		t.Fatalf("issue feedback prompt should not quote codey's hidden marker:\n%s", answers)
 	}
-	if !strings.Contains(answers, "- alice: Answering  your question") {
+	if !strings.Contains(answers, "- alice (codey): Answering  your question") {
 		t.Fatalf("issue feedback prompt lost the answer:\n%s", answers)
 	}
 
 	// The review prompt quotes codey's own output wholesale: the PR description
 	// it wrote, its replies, and the comments it left on a linked issue.
 	conv := session.PRConversation{
-		Author: "codey",
+		Author: "pliu",
 		Body:   "Retries now back off.\n\nCloses #7\n\n" + commentMarker + "\n_Opened by codey session `abc123`._",
 		Feedback: []session.Feedback{
-			{Kind: session.KindComment, Author: "codey", Body: "Addressed.\n\n" + commentMarker + "\n_Reply by `claude`._"},
+			{Kind: session.KindComment, Author: "pliu", Body: "Addressed.\n\n" + commentMarker + "\n_Reply by `claude`._"},
+			{Kind: session.KindComment, Author: "pliu", Body: "still not capped"},
 		},
 	}
 	linked := []session.IssueConversation{{
 		Owner: "owner", Repo: "repo", Number: 7, State: "open", Author: "erin",
 		Body:     "We retry immediately.",
-		Comments: []session.Feedback{{Kind: session.KindComment, Author: "codey", Body: "Which cap?\n\n" + commentMarker}},
+		Comments: []session.Feedback{{Kind: session.KindComment, Author: "pliu", Body: "Which cap?\n\n" + commentMarker}},
 	}}
 	review := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
 		"abcdef1234567890", conv, linked)
@@ -194,13 +214,45 @@ func TestPromptsStripCodeyMarkers(t *testing.T) {
 		t.Fatalf("review prompt should not quote codey's hidden markers:\n%s", review)
 	}
 	for _, want := range []string{
+		"Opened by: pliu (codey)",
 		"Retries now back off.\n\nCloses #7\n\n_Opened by codey session `abc123`._",
-		"- codey: Addressed.\n\n_Reply by `claude`._",
-		"- codey: Which cap?",
+		"- pliu (codey): Addressed.\n\n_Reply by `claude`._",
+		"- pliu: still not capped",
+		"Opened by: erin\n",
+		"- pliu (codey): Which cap?",
+		codeyAuthorLegend,
 	} {
 		if !strings.Contains(review, want) {
 			t.Fatalf("review prompt missing %q:\n%s", want, review)
 		}
+	}
+}
+
+// Without codey's own output in the discussion, the tag and its explanation are
+// noise and stay out.
+func TestPromptsOmitCodeyTagWhenAbsent(t *testing.T) {
+	work := workPrompt([]session.Feedback{
+		{Kind: session.KindComment, Author: "pliu", Body: "fix the typo", CreatedAt: time.Now()},
+	}, nil, "old", "new")
+	if strings.Contains(work, codeyTag) || strings.Contains(work, codeyAuthorLegend) {
+		t.Fatalf("nothing is codey's, so the prompt should not tag anything:\n%s", work)
+	}
+
+	review := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+		"abcdef1234567890",
+		session.PRConversation{Author: "pliu", Body: "Retries now back off.", Feedback: []session.Feedback{
+			{Kind: session.KindComment, Author: "pliu", Body: "why exponential?"},
+		}},
+		[]session.IssueConversation{{
+			Owner: "owner", Repo: "repo", Number: 7, State: "open", Author: "erin",
+			Body:     "We retry immediately.",
+			Comments: []session.Feedback{{Kind: session.KindComment, Author: "frank", Body: "cap at one minute"}},
+		}})
+	if strings.Contains(review, codeyAuthorLegend) {
+		t.Fatalf("nothing is codey's, so the review prompt should not explain the tag:\n%s", review)
+	}
+	if !strings.Contains(review, "Opened by: pliu\n") {
+		t.Fatalf("an untagged author should render bare:\n%s", review)
 	}
 }
 

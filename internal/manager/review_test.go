@@ -188,6 +188,14 @@ func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T)
 	if len(got.Comments) != 1 || got.Comments[0].Path != "README.md" || got.Comments[0].Line != 1 {
 		t.Fatalf("valid inline comment not preserved: %+v", got.Comments)
 	}
+	// Inline comments carry the session marker too, so a session that later
+	// quotes one can tell it was codey's and not the account holder's.
+	if !strings.Contains(got.Comments[0].Body, reviewMarker(reviewSession)) {
+		t.Fatalf("inline comment missing the session marker: %q", got.Comments[0].Body)
+	}
+	if !strings.HasPrefix(got.Comments[0].Body, "Consider a clearer heading.") {
+		t.Fatalf("inline comment body should lead with the agent's text: %q", got.Comments[0].Body)
+	}
 	if !strings.Contains(got.Body, "Unplaced inline comments") || !strings.Contains(got.Body, "This cannot be placed") {
 		t.Fatalf("invalid inline comment not folded into body:\n%s", got.Body)
 	}

@@ -69,6 +69,9 @@ func issueFeedbackPrompt(answers []session.Feedback) string {
 	for _, f := range answers {
 		b.WriteString(feedbackLine(f, 0) + "\n")
 	}
+	if hasCodeyAuthored(answers) {
+		b.WriteString("\n" + codeyAuthorLegend + "\n")
+	}
 	b.WriteString(`
 Decide again, with the same rules as before:
 - If you still need clarification, do NOT change code; your final message is posted as another issue comment.
@@ -106,6 +109,9 @@ func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, n
 	if hasOutdatedComments(feedback) {
 		b.WriteString("- " + outdatedLegend + " Check the current code before deciding whether it still needs anything.\n")
 	}
+	if hasCodeyAuthored(feedback) {
+		b.WriteString("- " + codeyAuthorLegend + " Treat it like any other comment: it is a review of your work, not your own words.\n")
+	}
 	if len(commits) > 0 {
 		fmt.Fprintf(&b, `- Review the new commits (inspect them with read-only git, e.g. git diff %s..%s). Check for bugs, regressions, and consistency with the pull request's intent. Do NOT modify the new code - give your feedback and concrete suggestions in your reply instead.
 `, textutil.ShortSHA(oldSHA), textutil.ShortSHA(newSHA))
@@ -138,6 +144,33 @@ func stripCodeyMarkers(body string) string {
 	return blankRunRe.ReplaceAllString(codeyMarkerRe.ReplaceAllString(body, ""), "\n\n")
 }
 
+// isCodeyAuthored reports whether a body carries one of codey's markers, which
+// is what identifies codey's own output: it posts through the same host account
+// the repository's humans use, so the author name never distinguishes them.
+func isCodeyAuthored(body string) bool {
+	return strings.Contains(body, "<!--") && codeyMarkerRe.MatchString(body)
+}
+
+// codeyTag replaces the hidden marker a quoted body loses to stripCodeyMarkers,
+// keeping the one thing the marker told a reader: codey wrote this. It stays
+// bare, like the OUTDATED tag, and is explained once above the listing.
+const codeyTag = "codey"
+
+// codeyAuthorLegend explains the codey tag, stated once by each prompt that
+// quotes a discussion containing codey's own output.
+const codeyAuthorLegend = "codey marks something codey posted itself; it posts through the same account the repository's humans use, so the author name alone does not tell them apart."
+
+// hasCodeyAuthored reports whether any quoted comment is codey's own, so the
+// prompt only explains the codey tag when one is actually present.
+func hasCodeyAuthored(feedback []session.Feedback) bool {
+	for _, f := range feedback {
+		if isCodeyAuthored(f.Body) {
+			return true
+		}
+	}
+	return false
+}
+
 // feedbackLine renders one comment or review for a prompt. limit caps the
 // body in bytes (0 = uncapped), keeping long threads quoted as context from
 // crowding out the instructions that follow them.
@@ -146,14 +179,35 @@ func feedbackLine(f session.Feedback, limit int) string {
 	if limit > 0 {
 		body = textutil.Truncate(body, limit)
 	}
+	if quals := feedbackQualifiers(f); len(quals) > 0 {
+		return fmt.Sprintf("- %s (%s): %s", f.Author, strings.Join(quals, ", "), body)
+	}
+	return fmt.Sprintf("- %s: %s", f.Author, body)
+}
+
+// feedbackQualifiers lists what a quoted line says about a comment besides its
+// author and text: that codey wrote it, and what kind of comment it is.
+func feedbackQualifiers(f session.Feedback) []string {
+	var quals []string
+	if isCodeyAuthored(f.Body) {
+		quals = append(quals, codeyTag)
+	}
 	switch f.Kind {
 	case session.KindReviewComment:
-		return fmt.Sprintf("- %s (inline, %s): %s", f.Author, reviewCommentLocation(f), body)
+		quals = append(quals, "inline", reviewCommentLocation(f))
 	case session.KindReview:
-		return fmt.Sprintf("- %s (review, %s): %s", f.Author, f.State, body)
-	default:
-		return fmt.Sprintf("- %s: %s", f.Author, body)
+		quals = append(quals, "review", f.State)
 	}
+	return quals
+}
+
+// authorLine renders the "Opened by" line of a pull request or issue, tagging
+// a description codey wrote for the same reason feedbackLine tags a comment.
+func authorLine(author, body string) string {
+	if isCodeyAuthored(body) {
+		return fmt.Sprintf("%s (%s)", author, codeyTag)
+	}
+	return author
 }
 
 // reviewCommentLocation renders where an inline comment sits as the usual
@@ -213,6 +267,22 @@ func quotedComments(comments []session.Feedback) []session.Feedback {
 	return comments
 }
 
+// reviewQuotesCodey reports whether anything a review prompt actually quotes —
+// the pull request's description or trimmed comment history, or a linked
+// issue's — is codey's own output, so the codey tag is explained only when it
+// appears.
+func reviewQuotesCodey(conv session.PRConversation, linked []session.IssueConversation) bool {
+	if isCodeyAuthored(conv.Body) || hasCodeyAuthored(quotedComments(conv.Feedback)) {
+		return true
+	}
+	for _, iss := range linked {
+		if isCodeyAuthored(iss.Body) || hasCodeyAuthored(quotedComments(iss.Comments)) {
+			return true
+		}
+	}
+	return false
+}
+
 // writeConversation appends a comment history under heading, oldest first.
 func writeConversation(b *strings.Builder, heading string, comments []session.Feedback) {
 	if len(comments) == 0 {
@@ -239,7 +309,7 @@ func reviewPrompt(s session.Session, headSHA string, conv session.PRConversation
 		s.Owner, s.Repo, s.PRNumber, textutil.ShortSHA(headSHA))
 
 	if conv.Author != "" {
-		fmt.Fprintf(&b, "\nOpened by: %s\n", conv.Author)
+		fmt.Fprintf(&b, "\nOpened by: %s\n", authorLine(conv.Author, conv.Body))
 	}
 	if body := strings.TrimSpace(stripCodeyMarkers(conv.Body)); body != "" {
 		fmt.Fprintf(&b, "\nDescription:\n%s\n", textutil.Truncate(body, reviewContextBodyLimit))
@@ -250,7 +320,7 @@ func reviewPrompt(s session.Session, headSHA string, conv session.PRConversation
 		fmt.Fprintf(&b, "\nLinked issue %s/%s#%d (%s)\n",
 			iss.Owner, iss.Repo, iss.Number, iss.State)
 		if iss.Author != "" {
-			fmt.Fprintf(&b, "Opened by: %s\n", iss.Author)
+			fmt.Fprintf(&b, "Opened by: %s\n", authorLine(iss.Author, iss.Body))
 		}
 		if body := strings.TrimSpace(stripCodeyMarkers(iss.Body)); body != "" {
 			fmt.Fprintf(&b, "\nDescription:\n%s\n", textutil.Truncate(body, reviewContextBodyLimit))
@@ -263,6 +333,9 @@ func reviewPrompt(s session.Session, headSHA string, conv session.PRConversation
 	}
 	if hasOutdatedComments(quotedComments(conv.Feedback)) {
 		b.WriteString(outdatedLegend + " Untagged ones still point at the current diff, so they are likelier to be open. Confirm against the code as it stands: re-raise an earlier point only where the problem is still there.\n")
+	}
+	if reviewQuotesCodey(conv, linked) {
+		b.WriteString(codeyAuthorLegend + " An earlier codey review is not a second opinion to defer to — judge the code yourself.\n")
 	}
 
 	b.WriteString(`
