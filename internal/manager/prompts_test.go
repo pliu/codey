@@ -17,6 +17,22 @@ func TestWorkPromptSections(t *testing.T) {
 	if !strings.Contains(onlyComments, "fix the typo") || strings.Contains(onlyComments, "New commits") {
 		t.Fatalf("comments-only prompt wrong:\n%s", onlyComments)
 	}
+	if strings.Contains(onlyComments, "OUTDATED") {
+		t.Fatalf("nothing is outdated, so the prompt should not mention it:\n%s", onlyComments)
+	}
+
+	// A stale inline comment is tagged, and the tag is explained once.
+	stale := append(fb, session.Feedback{
+		Kind: session.KindReviewComment, Author: "bob", Body: "name this",
+		Path: "retry.go", Line: 12, Outdated: true, CreatedAt: time.Now(),
+	})
+	withStale := workPrompt(stale, nil, "old", "new")
+	if !strings.Contains(withStale, "- bob (inline, retry.go:12, OUTDATED): name this") {
+		t.Fatalf("an outdated inline comment should be tagged:\n%s", withStale)
+	}
+	if !strings.Contains(withStale, "OUTDATED marks an inline comment whose code has changed since") {
+		t.Fatalf("the prompt should explain what OUTDATED means:\n%s", withStale)
+	}
 
 	onlyCommits := workPrompt(nil, commits, "oldsha1234", "newsha1234")
 	if !strings.Contains(onlyCommits, "tweak config") || strings.Contains(onlyCommits, "New comments") {
@@ -56,7 +72,7 @@ func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
 		"Opened by: alice",
 		"Retries now back off exponentially.",
 		"- bob: why exponential?",
-		"- carol (inline comment on retry.go line 40): cap this",
+		"- carol (inline, retry.go:40): cap this",
 		"- dave (review, CHANGES_REQUESTED): needs a test",
 		"Linked issue owner/repo#7 (open)",
 		"We retry immediately and get rate limited.",
@@ -66,6 +82,34 @@ func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("review prompt missing %q:\n%s", want, got)
 		}
+	}
+}
+
+func TestReviewPromptMarksOutdatedInlineComments(t *testing.T) {
+	conv := session.PRConversation{
+		Feedback: []session.Feedback{
+			{Kind: session.KindReviewComment, Author: "carol", Body: "cap this", Path: "retry.go", Line: 40},
+			{Kind: session.KindReviewComment, Author: "dave", Body: "name this", Path: "retry.go", Line: 12, Outdated: true},
+		},
+	}
+	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+		"abcdef1234567890", conv, nil)
+
+	if !strings.Contains(got, "- carol (inline, retry.go:40): cap this") {
+		t.Fatalf("a current inline comment should render unmarked:\n%s", got)
+	}
+	if !strings.Contains(got, "- dave (inline, retry.go:12, OUTDATED): name this") {
+		t.Fatalf("an outdated inline comment should be tagged:\n%s", got)
+	}
+	if !strings.Contains(got, outdatedLegend) {
+		t.Fatalf("the prompt should explain what OUTDATED means:\n%s", got)
+	}
+
+	// With nothing outdated, the explanation is noise and stays out.
+	conv.Feedback = conv.Feedback[:1]
+	if got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+		"abcdef1234567890", conv, nil); strings.Contains(got, "OUTDATED") {
+		t.Fatalf("no comment is outdated, so the prompt should not mention it:\n%s", got)
 	}
 }
 

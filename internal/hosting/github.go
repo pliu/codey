@@ -379,13 +379,23 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 			if !cm.GetCreatedAt().Time.After(since) {
 				continue
 			}
+			// GitHub clears a review comment's diff position once the hunk it
+			// was anchored to is no longer part of the PR diff, i.e. the code
+			// it was written about has changed since. Such a comment has no
+			// current line either, so fall back to the line it was written
+			// against — an outdated comment still says where it was aimed.
+			line := cm.GetLine()
+			if line == 0 {
+				line = cm.GetOriginalLine()
+			}
 			out = append(out, session.Feedback{
 				Kind:      session.KindReviewComment,
 				Author:    cm.GetUser().GetLogin(),
 				Body:      cm.GetBody(),
 				CreatedAt: cm.GetCreatedAt().Time,
 				Path:      cm.GetPath(),
-				Line:      cm.GetLine(),
+				Line:      line,
+				Outdated:  cm.Position == nil,
 			})
 		}
 		return resp, nil

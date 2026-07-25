@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 )
 
 func TestGitHubMatch(t *testing.T) {
@@ -141,7 +142,7 @@ func TestGitHubPRConversationGathersFullHistory(t *testing.T) {
 	})
 	mux.HandleFunc("GET /repos/o/r/pulls/12/comments", func(w http.ResponseWriter, r *http.Request) {
 		sinceParams = append(sinceParams, r.URL.Query().Get("since"))
-		fmt.Fprint(w, `[{"body":"cap this","path":"retry.go","line":40,"created_at":"2024-01-02T00:00:00Z","user":{"login":"carol"}}]`)
+		fmt.Fprint(w, `[{"body":"cap this","path":"retry.go","line":40,"position":3,"created_at":"2024-01-02T00:00:00Z","user":{"login":"carol"}}]`)
 	})
 	mux.HandleFunc("GET /repos/o/r/pulls/12/reviews", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `[{"body":"needs a test","state":"CHANGES_REQUESTED","submitted_at":"2024-01-03T00:00:00Z","user":{"login":"dave"}}]`)
@@ -166,6 +167,40 @@ func TestGitHubPRConversationGathersFullHistory(t *testing.T) {
 		if since != "" {
 			t.Fatalf("full-history request sent since=%q", since)
 		}
+	}
+}
+
+// A review comment GitHub still reports a diff position for is anchored to the
+// current diff; one without a position was written against code the PR has
+// changed since, and only carries its original line.
+func TestGitHubFeedbackMarksOutdatedReviewComments(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repos/o/r/issues/12/comments", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[]`)
+	})
+	mux.HandleFunc("GET /repos/o/r/pulls/12/comments", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[
+			{"body":"cap this","path":"retry.go","line":40,"original_line":38,"position":3,"created_at":"2024-01-01T00:00:00Z","user":{"login":"carol"}},
+			{"body":"name this","path":"retry.go","original_line":12,"original_position":4,"created_at":"2024-01-02T00:00:00Z","user":{"login":"dave"}}
+		]`)
+	})
+	mux.HandleFunc("GET /repos/o/r/pulls/12/reviews", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[]`)
+	})
+	c := newTestGitHub(t, mux)
+
+	fb, err := c.ListFeedbackSince(context.Background(), "o", "r", 12, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fb) != 2 {
+		t.Fatalf("feedback = %+v, want both review comments", fb)
+	}
+	if fb[0].Outdated || fb[0].Line != 40 {
+		t.Fatalf("a positioned comment should be current at its line: %+v", fb[0])
+	}
+	if !fb[1].Outdated || fb[1].Line != 12 {
+		t.Fatalf("a comment without a position should be outdated at its original line: %+v", fb[1])
 	}
 }
 
