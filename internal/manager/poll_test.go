@@ -900,8 +900,67 @@ func TestBranchCleanupRetriesAfterTerminalSession(t *testing.T) {
 	if cur.BranchCleanupPending {
 		t.Fatal("successful retry should clear pending branch cleanup")
 	}
+	if cur.BranchCleanupAttempts != 0 {
+		t.Fatalf("cleanup attempts = %d after success, want 0", cur.BranchCleanupAttempts)
+	}
 	if !slices.Equal(fake.deletedBranches, []string{s.Branch}) {
 		t.Fatalf("deleted branches = %v, want [%s]", fake.deletedBranches, s.Branch)
+	}
+}
+
+func TestBranchCleanupStopsAfterMaximumAttempts(t *testing.T) {
+	fake := &fakeProvider{
+		bare: seedOrigin(t, t.TempDir()),
+		deleteBranchErrs: []error{
+			fmt.Errorf("permanent provider failure"),
+			fmt.Errorf("permanent provider failure"),
+			fmt.Errorf("permanent provider failure"),
+			fmt.Errorf("must not be attempted"),
+		},
+	}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+
+	fake.state = hosting.PRMerged
+	m.PollOnce() // first attempt happens with the terminal transition
+	for range branchCleanupMaxAttempts - 1 {
+		m.PollOnce()
+	}
+	cur := waitStatus(t, st, s.ID, session.StatusMerged)
+	if cur.BranchCleanupPending {
+		t.Fatal("branch cleanup should stop pending after the maximum attempts")
+	}
+	if cur.BranchCleanupAttempts != branchCleanupMaxAttempts {
+		t.Fatalf("cleanup attempts = %d, want %d", cur.BranchCleanupAttempts, branchCleanupMaxAttempts)
+	}
+	if fake.deleteBranchAttempts != branchCleanupMaxAttempts {
+		t.Fatalf("provider deletion attempts = %d, want %d", fake.deleteBranchAttempts, branchCleanupMaxAttempts)
+	}
+
+	// Once cleanup gives up, later polls leave the terminal session alone.
+	m.PollOnce()
+	if fake.deleteBranchAttempts != branchCleanupMaxAttempts {
+		t.Fatalf("provider deletion attempts after another poll = %d, want %d",
+			fake.deleteBranchAttempts, branchCleanupMaxAttempts)
+	}
+}
+
+func TestBranchCleanupSkipsEmptyLegacyBranch(t *testing.T) {
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st := newTestManager(t, fake)
+	s := startSession(t, m, st)
+	if err := st.Update(s.ID, func(x *session.Session) { x.Branch = "" }); err != nil {
+		t.Fatal(err)
+	}
+
+	fake.state = hosting.PRMerged
+	m.PollOnce()
+	cur := waitStatus(t, st, s.ID, session.StatusMerged)
+	if cur.BranchCleanupPending {
+		t.Fatal("empty branch should clear cleanup without a provider call")
+	}
+	if fake.deleteBranchAttempts != 0 {
+		t.Fatalf("provider deletion attempts = %d, want 0", fake.deleteBranchAttempts)
 	}
 }
 

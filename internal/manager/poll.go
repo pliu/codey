@@ -26,6 +26,8 @@ const reviewCommentBatchWindow = 15 * time.Minute
 var retryablePushInitialBackoff = time.Second
 var retryablePushMaxBackoff = time.Minute
 
+const branchCleanupMaxAttempts = 3
+
 // retryablePushMaxElapsed caps how long one delivery attempt keeps retrying a
 // push in-process. When it runs out the error is returned to the caller, which
 // leaves the pending delivery persisted and retries it on a later poll tick —
@@ -77,7 +79,7 @@ func (m *Manager) PollOnce() {
 		if s.BranchCleanupPending {
 			prov, err := m.provider(s)
 			if err != nil {
-				log.Printf("session %s: branch cleanup provider unavailable, will retry: %v", s.ID, err)
+				m.recordBranchCleanupFailure(s, err)
 			} else {
 				m.retryBranchCleanup(ctx, prov, s)
 			}
@@ -151,7 +153,6 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	case hosting.PRMerged:
 		log.Printf("session %s: PR %s/%s#%d merged, session done", s.ID, s.Owner, s.Repo, s.PRNumber)
 		if m.finishPR(s, session.StatusMerged) {
-			s.BranchCleanupPending = true
 			m.retryBranchCleanup(ctx, prov, s)
 		}
 		return nil
@@ -163,7 +164,6 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 				s.PRNumber, m.cfg.IssueLabel))
 		}
 		if m.finishPR(s, session.StatusClosed) {
-			s.BranchCleanupPending = true
 			m.retryBranchCleanup(ctx, prov, s)
 		}
 		return nil

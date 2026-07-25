@@ -71,12 +71,13 @@ type Session struct {
 	Error                  string           `json:"error,omitempty"`
 	PendingAgentRun        *PendingAgentRun `json:"pending_agent_run,omitempty"`
 	PendingDelivery        *PendingDelivery `json:"pending_delivery,omitempty"`
-	// BranchCleanupPending keeps deletion of codey's remote branch durable
-	// across transient provider failures and server restarts after the PR
-	// reaches a terminal state.
-	BranchCleanupPending bool      `json:"branch_cleanup_pending,omitempty"`
-	CreatedAt            time.Time `json:"created_at"`
-	UpdatedAt            time.Time `json:"updated_at"`
+	// BranchCleanupPending and BranchCleanupAttempts keep deletion of codey's
+	// remote branch durable and bounded across provider failures and restarts
+	// after the PR reaches a terminal state.
+	BranchCleanupPending  bool      `json:"branch_cleanup_pending,omitempty"`
+	BranchCleanupAttempts int       `json:"branch_cleanup_attempts,omitempty"`
+	CreatedAt             time.Time `json:"created_at"`
+	UpdatedAt             time.Time `json:"updated_at"`
 }
 
 const (

@@ -181,8 +181,8 @@ working -> watching <-> working -> merged | closed
 3. **working (reopened)** — on new activity, the PR branch is re-cloned and the same agent conversation is resumed (`claude --resume`, `codex exec resume`, or `grok --resume`). Comments are addressed (with code changes pushed if needed); external commits are reviewed with feedback only. The agent's reply is posted as a single PR comment with the agent's name in the footer, cursors (comment timestamp + head SHA) advance, and the workspace is deleted again.
 4. **merged / closed** — the PR was merged or closed; the session ends and
    codey's remote `codey/{id}` branch is deleted. A provider failure leaves the
-   cleanup pending and retries it on later poll ticks without reopening the
-   session.
+   cleanup pending and retries it up to three times on later poll ticks without
+   reopening the session.
 
 Review-trigger sessions use a shorter lifecycle: `working -> reviewed | error`. They are displayed as sessions, but they do not enter the normal PR `watching` loop after the review is submitted.
 
