@@ -146,4 +146,81 @@ func TestReviewPromptBoundsLongDiscussion(t *testing.T) {
 	}
 }
 
+func TestPromptsStripCodeyMarkers(t *testing.T) {
+	reviewSession := session.Session{ID: "abc123", ReviewTriggerCommentID: 77}
+
+	// A codey review posted on a watched PR is feedback the implement session
+	// must address, so it reaches the prompt carrying its session marker.
+	work := workPrompt([]session.Feedback{{
+		Kind: session.KindReview, Author: "codey", State: "COMMENTED",
+		Body:      "Looks good overall.\n\n" + reviewMarker(reviewSession) + "\n_Review by `claude`._",
+		CreatedAt: time.Now(),
+	}}, nil, "old", "new")
+	if strings.Contains(work, "<!--") {
+		t.Fatalf("work prompt should not quote codey's hidden marker:\n%s", work)
+	}
+	if !strings.Contains(work, "- codey (review, COMMENTED): Looks good overall.\n\n_Review by `claude`._") {
+		t.Fatalf("stripping should leave the prose intact:\n%s", work)
+	}
+
+	answers := issueFeedbackPrompt([]session.Feedback{{
+		Kind: session.KindComment, Author: "alice",
+		Body: "Answering " + commentMarker + " your question",
+	}})
+	if strings.Contains(answers, "<!--") {
+		t.Fatalf("issue feedback prompt should not quote codey's hidden marker:\n%s", answers)
+	}
+	if !strings.Contains(answers, "- alice: Answering  your question") {
+		t.Fatalf("issue feedback prompt lost the answer:\n%s", answers)
+	}
+
+	// The review prompt quotes codey's own output wholesale: the PR description
+	// it wrote, its replies, and the comments it left on a linked issue.
+	conv := session.PRConversation{
+		Author: "codey",
+		Body:   "Retries now back off.\n\nCloses #7\n\n" + commentMarker + "\n_Opened by codey session `abc123`._",
+		Feedback: []session.Feedback{
+			{Kind: session.KindComment, Author: "codey", Body: "Addressed.\n\n" + commentMarker + "\n_Reply by `claude`._"},
+		},
+	}
+	linked := []session.IssueConversation{{
+		Owner: "owner", Repo: "repo", Number: 7, State: "open", Author: "erin",
+		Body:     "We retry immediately.",
+		Comments: []session.Feedback{{Kind: session.KindComment, Author: "codey", Body: "Which cap?\n\n" + commentMarker}},
+	}}
+	review := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+		"abcdef1234567890", conv, linked)
+	if strings.Contains(review, "<!--") {
+		t.Fatalf("review prompt should not quote codey's hidden markers:\n%s", review)
+	}
+	for _, want := range []string{
+		"Retries now back off.\n\nCloses #7\n\n_Opened by codey session `abc123`._",
+		"- codey: Addressed.\n\n_Reply by `claude`._",
+		"- codey: Which cap?",
+	} {
+		if !strings.Contains(review, want) {
+			t.Fatalf("review prompt missing %q:\n%s", want, review)
+		}
+	}
+}
+
+func TestStripCodeyMarkers(t *testing.T) {
+	for _, tt := range []struct {
+		name, in, want string
+	}{
+		{"no marker is untouched", "plain body", "plain body"},
+		{"unrelated html comment stays", "a <!-- note --> b", "a <!-- note --> b"},
+		{"marker-shaped word is not a marker", "<!-- codeyish -->", "<!-- codeyish -->"},
+		{"comment marker", "done\n\n<!-- codey -->\n_Reply by `claude`._", "done\n\n_Reply by `claude`._"},
+		{"review marker", "ok\n\n<!-- codey review session: x trigger_comment: 1 -->", "ok\n\n"},
+		{"body that is only a marker", "<!-- codey -->", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripCodeyMarkers(tt.in); got != tt.want {
+				t.Fatalf("stripCodeyMarkers(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
 // --- issue-driven sessions -------------------------------------------------

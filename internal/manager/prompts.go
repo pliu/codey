@@ -2,6 +2,7 @@ package manager
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/pliu/codey/internal/session"
@@ -66,7 +67,7 @@ func issueFeedbackPrompt(answers []session.Feedback) string {
 	var b strings.Builder
 	b.WriteString("There are new comments on the issue, responding to you:\n\n")
 	for _, f := range answers {
-		fmt.Fprintf(&b, "- %s: %s\n", f.Author, f.Body)
+		b.WriteString(feedbackLine(f, 0) + "\n")
 	}
 	b.WriteString(`
 Decide again, with the same rules as before:
@@ -114,11 +115,34 @@ func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, n
 	return b.String()
 }
 
+// codeyMarkerRe matches the hidden HTML comments codey stamps into the bodies
+// it posts: commentMarker and the per-session reviewMarker. They exist for
+// codey's own bookkeeping — the poller filters its replies by commentMarker,
+// and startup recovery finds an already-posted review by reviewMarker — and
+// mean nothing to an agent reading the discussion, so they are stripped
+// wherever a body is quoted into a prompt. Stripping deliberately happens here
+// rather than at fetch time: withoutCodeyComments and ReviewWithMarkerExists
+// both match on the raw bodies and must keep seeing the markers.
+var codeyMarkerRe = regexp.MustCompile(`(?s)<!--\s*codey\b.*?-->`)
+
+// blankRunRe matches the run of blank lines a stripped marker leaves behind,
+// which collapses back to a single paragraph break.
+var blankRunRe = regexp.MustCompile(`\n{3,}`)
+
+// stripCodeyMarkers removes codey's hidden markers from a body so quoted text
+// reads as the prose that was actually written.
+func stripCodeyMarkers(body string) string {
+	if !strings.Contains(body, "<!--") {
+		return body
+	}
+	return blankRunRe.ReplaceAllString(codeyMarkerRe.ReplaceAllString(body, ""), "\n\n")
+}
+
 // feedbackLine renders one comment or review for a prompt. limit caps the
 // body in bytes (0 = uncapped), keeping long threads quoted as context from
 // crowding out the instructions that follow them.
 func feedbackLine(f session.Feedback, limit int) string {
-	body := strings.TrimSpace(f.Body)
+	body := strings.TrimSpace(stripCodeyMarkers(f.Body))
 	if limit > 0 {
 		body = textutil.Truncate(body, limit)
 	}
@@ -217,7 +241,7 @@ func reviewPrompt(s session.Session, headSHA string, conv session.PRConversation
 	if conv.Author != "" {
 		fmt.Fprintf(&b, "\nOpened by: %s\n", conv.Author)
 	}
-	if body := strings.TrimSpace(conv.Body); body != "" {
+	if body := strings.TrimSpace(stripCodeyMarkers(conv.Body)); body != "" {
 		fmt.Fprintf(&b, "\nDescription:\n%s\n", textutil.Truncate(body, reviewContextBodyLimit))
 	}
 	writeConversation(&b, "Discussion on the pull request so far (oldest first):", conv.Feedback)
@@ -228,7 +252,7 @@ func reviewPrompt(s session.Session, headSHA string, conv session.PRConversation
 		if iss.Author != "" {
 			fmt.Fprintf(&b, "Opened by: %s\n", iss.Author)
 		}
-		if body := strings.TrimSpace(iss.Body); body != "" {
+		if body := strings.TrimSpace(stripCodeyMarkers(iss.Body)); body != "" {
 			fmt.Fprintf(&b, "\nDescription:\n%s\n", textutil.Truncate(body, reviewContextBodyLimit))
 		}
 		writeConversation(&b, fmt.Sprintf("Comments on issue #%d (oldest first):", iss.Number), iss.Comments)
