@@ -65,7 +65,7 @@ type Provider interface {
 	// PRDiffLines returns final-file line numbers that can receive inline
 	// review comments, keyed by path.
 	PRDiffLines(ctx context.Context, owner, repo string, number int) (map[string]map[int]bool, error)
-	// PRConversation returns the pull request's title, description, author, and
+	// PRConversation returns the pull request's description, author, and
 	// complete comment history (conversation comments, review summaries, and
 	// inline review comments), oldest first. Unlike ListFeedbackSince this is
 	// the whole discussion, not the part a session hasn't seen yet.

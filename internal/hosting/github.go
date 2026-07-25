@@ -439,7 +439,6 @@ func (c *GitHub) PRConversation(ctx context.Context, owner, repo string, number 
 		return session.PRConversation{}, err
 	}
 	return session.PRConversation{
-		Title:    pr.GetTitle(),
 		Body:     pr.GetBody(),
 		Author:   pr.GetUser().GetLogin(),
 		Feedback: feedback,
@@ -635,7 +634,6 @@ func (c *GitHub) IssueConversation(ctx context.Context, owner, repo string, numb
 		Owner:    owner,
 		Repo:     repo,
 		Number:   number,
-		Title:    iss.GetTitle(),
 		Body:     iss.GetBody(),
 		Author:   iss.GetUser().GetLogin(),
 		State:    state,

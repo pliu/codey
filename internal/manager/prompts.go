@@ -164,11 +164,8 @@ func reviewPrompt(s session.Session, headSHA string, conv session.PRConversation
 	fmt.Fprintf(&b, "Review pull request %s/%s#%d at head commit %s.\n",
 		s.Owner, s.Repo, s.PRNumber, textutil.ShortSHA(headSHA))
 
-	if title := strings.TrimSpace(conv.Title); title != "" {
-		fmt.Fprintf(&b, "\nTitle: %s\n", title)
-	}
 	if conv.Author != "" {
-		fmt.Fprintf(&b, "Opened by: %s\n", conv.Author)
+		fmt.Fprintf(&b, "\nOpened by: %s\n", conv.Author)
 	}
 	if body := strings.TrimSpace(conv.Body); body != "" {
 		fmt.Fprintf(&b, "\nDescription:\n%s\n", textutil.Truncate(body, reviewContextBodyLimit))
@@ -176,8 +173,8 @@ func reviewPrompt(s session.Session, headSHA string, conv session.PRConversation
 	writeConversation(&b, "Discussion on the pull request so far (oldest first):", conv.Feedback)
 
 	for _, iss := range linked {
-		fmt.Fprintf(&b, "\nLinked issue %s/%s#%d (%s): %s\n",
-			iss.Owner, iss.Repo, iss.Number, iss.State, strings.TrimSpace(iss.Title))
+		fmt.Fprintf(&b, "\nLinked issue %s/%s#%d (%s)\n",
+			iss.Owner, iss.Repo, iss.Number, iss.State)
 		if iss.Author != "" {
 			fmt.Fprintf(&b, "Opened by: %s\n", iss.Author)
 		}

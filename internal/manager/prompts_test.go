@@ -35,7 +35,6 @@ func TestWorkPromptSections(t *testing.T) {
 func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
 	s := session.Session{Owner: "owner", Repo: "repo", PRNumber: 12}
 	conv := session.PRConversation{
-		Title:  "Add retry backoff",
 		Author: "alice",
 		Body:   "Retries now back off exponentially.\n\nCloses #7",
 		Feedback: []session.Feedback{
@@ -45,7 +44,7 @@ func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
 		},
 	}
 	linked := []session.IssueConversation{{
-		Owner: "owner", Repo: "repo", Number: 7, Title: "Retries hammer the API",
+		Owner: "owner", Repo: "repo", Number: 7,
 		Author: "erin", State: "open", Body: "We retry immediately and get rate limited.",
 		Comments: []session.Feedback{{Kind: session.KindComment, Author: "frank", Body: "cap at one minute"}},
 	}}
@@ -54,13 +53,12 @@ func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
 
 	for _, want := range []string{
 		"owner/repo#12 at head commit abcdef1",
-		"Title: Add retry backoff",
 		"Opened by: alice",
 		"Retries now back off exponentially.",
 		"- bob: why exponential?",
 		"- carol (inline comment on retry.go line 40): cap this",
 		"- dave (review, CHANGES_REQUESTED): needs a test",
-		"Linked issue owner/repo#7 (open): Retries hammer the API",
+		"Linked issue owner/repo#7 (open)",
 		"We retry immediately and get rate limited.",
 		"- frank: cap at one minute",
 		"Produce only valid JSON",

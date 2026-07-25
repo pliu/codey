@@ -362,16 +362,15 @@ func TestReviewPromptCarriesPRAndLinkedIssueDiscussion(t *testing.T) {
 		}},
 		diffLines: map[string]map[int]bool{"README.md": {1: true}},
 		prConversation: session.PRConversation{
-			Title: "Rewrite the README", Author: "alice",
-			Body: "Explains the seed better.\n\nCloses #7 and follows up on #2",
+			Author: "alice",
+			Body:   "Explains the seed better.\n\nCloses #7 and follows up on #2",
 			Feedback: []session.Feedback{
 				{Kind: session.KindComment, Author: "bob", Body: "please mention the defaults"},
 			},
 		},
 		issueConversations: map[int]session.IssueConversation{
 			7: {
-				Owner: "owner", Repo: "repo", Number: 7, Title: "README is confusing",
-				State: hosting.IssueOpen, Author: "carol", Body: "New users can't tell what the seed does.",
+				Owner: "owner", Repo: "repo", Number: 7, State: hosting.IssueOpen, Author: "carol", Body: "New users can't tell what the seed does.",
 				Comments: []session.Feedback{{Kind: session.KindComment, Author: "dave", Body: "an example would help"}},
 			},
 		},
@@ -388,10 +387,9 @@ func TestReviewPromptCarriesPRAndLinkedIssueDiscussion(t *testing.T) {
 	waitForReviewTriggerStatus(t, st, 404, session.StatusReviewed)
 
 	for _, want := range []string{
-		"Title: Rewrite the README",
 		"Explains the seed better.",
 		"- bob: please mention the defaults",
-		"Linked issue owner/repo#7 (open): README is confusing",
+		"Linked issue owner/repo#7 (open)",
 		"New users can't tell what the seed does.",
 		"- dave: an example would help",
 	} {

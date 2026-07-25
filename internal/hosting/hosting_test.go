@@ -132,7 +132,7 @@ func TestCreatePRFailsWhenNoExistingPR(t *testing.T) {
 func TestGitHubPRConversationGathersFullHistory(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/o/r/pulls/12", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"number":12,"title":"Add backoff","body":"Closes #7","user":{"login":"alice"}}`)
+		fmt.Fprint(w, `{"number":12,"body":"Closes #7","user":{"login":"alice"}}`)
 	})
 	var sinceParams []string
 	mux.HandleFunc("GET /repos/o/r/issues/12/comments", func(w http.ResponseWriter, r *http.Request) {
@@ -152,7 +152,7 @@ func TestGitHubPRConversationGathersFullHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if conv.Title != "Add backoff" || conv.Body != "Closes #7" || conv.Author != "alice" {
+	if conv.Body != "Closes #7" || conv.Author != "alice" {
 		t.Fatalf("PR description not gathered: %+v", conv)
 	}
 	if len(conv.Feedback) != 3 {
@@ -172,14 +172,14 @@ func TestGitHubPRConversationGathersFullHistory(t *testing.T) {
 func TestGitHubIssueConversation(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/o/r/issues/7", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"number":7,"title":"Retries hammer the API","body":"details","state":"closed","user":{"login":"erin"}}`)
+		fmt.Fprint(w, `{"number":7,"body":"details","state":"closed","user":{"login":"erin"}}`)
 	})
 	mux.HandleFunc("GET /repos/o/r/issues/7/comments", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `[{"body":"cap at one minute","created_at":"2024-01-01T00:00:00Z","user":{"login":"frank"}}]`)
 	})
 	// A number that is really a pull request, and one that doesn't exist.
 	mux.HandleFunc("GET /repos/o/r/issues/8", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"number":8,"title":"a PR","pull_request":{"url":"https://api.github.com/repos/o/r/pulls/8"}}`)
+		fmt.Fprint(w, `{"number":8,"pull_request":{"url":"https://api.github.com/repos/o/r/pulls/8"}}`)
 	})
 	mux.HandleFunc("GET /repos/o/r/issues/9", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
@@ -191,7 +191,7 @@ func TestGitHubIssueConversation(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("IssueConversation(7) = (%+v, %v, %v)", conv, ok, err)
 	}
-	if conv.Title != "Retries hammer the API" || conv.Author != "erin" || conv.State != IssueClosed {
+	if conv.Body != "details" || conv.Author != "erin" || conv.State != IssueClosed {
 		t.Fatalf("issue not gathered: %+v", conv)
 	}
 	if len(conv.Comments) != 1 || conv.Comments[0].Body != "cap at one minute" {

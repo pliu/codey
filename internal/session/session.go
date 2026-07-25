@@ -197,7 +197,6 @@ type PullRequest struct {
 // one-shot reviews so the agent reviews the change in the context of the
 // discussion around it rather than the diff alone.
 type PRConversation struct {
-	Title    string
 	Body     string
 	Author   string
 	Feedback []Feedback
@@ -209,7 +208,6 @@ type IssueConversation struct {
 	Owner    string
 	Repo     string
 	Number   int
-	Title    string
 	Body     string
 	Author   string
 	State    string // IssueOpen or IssueClosed, per the hosting package
