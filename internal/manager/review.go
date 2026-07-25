@@ -110,6 +110,9 @@ func (m *Manager) completeReviewTurn(ctx context.Context, prov hosting.Provider,
 	}
 	review = validateReview(review, diffLines)
 	review.Body = m.agentReviewBody(s, review.Body)
+	for i := range review.Comments {
+		review.Comments[i].Body = m.agentReviewCommentBody(s, review.Comments[i].Body)
+	}
 	pending := session.PendingDelivery{
 		Kind: session.PendingReview, HeadSHA: headSHA, Review: &review,
 	}

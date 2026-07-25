@@ -61,6 +61,20 @@ Every poll tick codey scans the authenticated GitHub user's activity feed for a 
 
 **What the reviewing agent is given:** the PR head clone, plus the discussion around the change — the PR's description and full comment history (conversation comments, review summaries, and inline review comments), followed by the description and full comment history of the issues the PR description links to. Linked issues are resolved from references in the PR body (`Closes #7`, `owner/repo#7`, or an issue URL), which covers the `Closes #N` line codey writes for issue-driven PRs; up to 5 are pulled in, and references to pull requests, to the PR itself, or to issues the token can't see are skipped. Quoted bodies are truncated and very long threads keep their most recent 40 comments, so review context stays bounded. Fetching a linked issue is best-effort: if it fails, the review still runs with the context that was gathered.
 
+**Who posted what is tagged:** three parties post through one host account — the repository's humans, the codey session working the PR or issue, and a codey review agent — so the author name distinguishes none of them. The hidden markers do: `<!-- codey -->` on everything a session posts, and the per-session review marker on a review and its inline comments. Those markers are removed from any body quoted into a prompt, along with the blank line each leaves behind, and replaced by a tag on the quoted line:
+
+```
+Opened by: pliu (codey session)
+- pliu: still not capped                                     ← the human
+- pliu (codey session): Addressed.                           ← the session working the PR
+- pliu (codey review, COMMENTED): Cap looks right now.       ← a review agent
+- pliu (codey review, inline, retry.go:40): off by one
+```
+
+Like the `OUTDATED` tag these stay bare and are explained above the listing, and each tag is explained only when something quoted actually carries it. The explanation is written for whoever is reading: a resumed PR/issue session is told that `codey session` is *itself* — its own earlier posts quoted back to it, not something to "address" — and that a `codey review` is another agent's feedback on its work. The review prompt, whose agent is a separate conversation from everyone in the thread, gets the same two tags described in the third person, plus a note that an earlier codey review is not a second opinion to defer to.
+
+Only the prompt rendering changes: the fetched bodies keep their markers, so the filtering that depends on them (skipping codey's own comments while polling, recognizing an already-posted review after a restart) is unchanged. The visible attribution footers (`_Reply by \`claude\`._`) stay too. This applies everywhere a body is quoted: review context, historic comments quoted back to a PR session (a codey review posted on a codey-managed PR is deliberately *not* filtered out — it's feedback to address), and issue answers.
+
 **Stale inline comments are flagged:** quoted comments are rendered compactly — `- carol (inline, retry.go:40): cap this` — and an inline comment GitHub no longer anchors to the current diff (the code it was written about has been changed since) is tagged `- carol (inline, retry.go:12, OUTDATED): ...`, at the line it was originally written against. The tag itself is bare; what it means is spelled out once, above the quoted discussion, so the review can tell prior feedback that has plausibly already been addressed from feedback that still points at the change as it stands, and is told to confirm against the current code rather than trusting the tag alone. The same tag and explanation appear when historic comments are quoted back to a normal PR session.
 
 **Token type matters for private repos:** GitHub's activity feed omits private-repo events when the credential is a fine-grained PAT (`github_pat_…`), regardless of the token's repo access — so review triggers on **private** repos are only discovered with a **classic PAT** (`ghp_…`, `repo` scope). Public-repo triggers work with either token type.

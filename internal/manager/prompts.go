@@ -2,6 +2,8 @@ package manager
 
 import (
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/pliu/codey/internal/session"
@@ -66,7 +68,10 @@ func issueFeedbackPrompt(answers []session.Feedback) string {
 	var b strings.Builder
 	b.WriteString("There are new comments on the issue, responding to you:\n\n")
 	for _, f := range answers {
-		fmt.Fprintf(&b, "- %s: %s\n", f.Author, f.Body)
+		b.WriteString(feedbackLine(f, 0) + "\n")
+	}
+	if legend := codeyLegend(codeyTagsUsed(feedbackBodies(answers)), sessionVoice); legend != "" {
+		b.WriteString("\n" + legend + "\n")
 	}
 	b.WriteString(`
 Decide again, with the same rules as before:
@@ -105,6 +110,9 @@ func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, n
 	if hasOutdatedComments(feedback) {
 		b.WriteString("- " + outdatedLegend + " Check the current code before deciding whether it still needs anything.\n")
 	}
+	if legend := codeyLegend(codeyTagsUsed(feedbackBodies(feedback)), sessionVoice); legend != "" {
+		b.WriteString("- " + legend + "\n")
+	}
 	if len(commits) > 0 {
 		fmt.Fprintf(&b, `- Review the new commits (inspect them with read-only git, e.g. git diff %s..%s). Check for bugs, regressions, and consistency with the pull request's intent. Do NOT modify the new code - give your feedback and concrete suggestions in your reply instead.
 `, textutil.ShortSHA(oldSHA), textutil.ShortSHA(newSHA))
@@ -114,22 +122,193 @@ func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, n
 	return b.String()
 }
 
+// codeyMarkerRe matches the hidden HTML comments codey stamps into the bodies
+// it posts: commentMarker and the per-session reviewMarker. They exist for
+// codey's own bookkeeping — the poller filters its replies by commentMarker,
+// and startup recovery finds an already-posted review by reviewMarker — and
+// mean nothing to an agent reading the discussion, so they are stripped
+// wherever a body is quoted into a prompt. Stripping deliberately happens here
+// rather than at fetch time: withoutCodeyComments and ReviewWithMarkerExists
+// both match on the raw bodies and must keep seeing the markers.
+var codeyMarkerRe = regexp.MustCompile(`(?s)<!--\s*codey\b.*?-->`)
+
+// blankRunRe matches the run of blank lines a stripped marker leaves behind,
+// which collapses back to a single paragraph break.
+var blankRunRe = regexp.MustCompile(`\n{3,}`)
+
+// stripCodeyMarkers removes codey's hidden markers from a body so quoted text
+// reads as the prose that was actually written.
+func stripCodeyMarkers(body string) string {
+	if !strings.Contains(body, "<!--") {
+		return body
+	}
+	return blankRunRe.ReplaceAllString(codeyMarkerRe.ReplaceAllString(body, ""), "\n\n")
+}
+
+// codeyReviewMarkerRe matches the per-session marker that a review and its
+// inline comments carry, distinguishing a one-shot review session's output from
+// the PR/issue session's own comments.
+var codeyReviewMarkerRe = regexp.MustCompile(`(?s)<!--\s*codey review session:.*?-->`)
+
+// The tags that replace the hidden marker a quoted body loses to
+// stripCodeyMarkers. Three parties post under one host account, and only the
+// marker tells them apart: the repository's humans (untagged), the session
+// working the pull request or issue, and a one-shot review session. Each tag
+// stays bare, like the OUTDATED tag, and is explained once above the listing.
+const (
+	codeySessionTag = "codey session"
+	codeyReviewTag  = "codey review"
+)
+
+// codeyAuthor identifies which codey actor posted a body, returning "" for one
+// codey did not post. commentMarker is checked first because it appears in
+// everything a PR/issue session posts and is deliberately absent from reviews,
+// so it is the more reliable of the two signals.
+func codeyAuthor(body string) string {
+	if !strings.Contains(body, "<!--") {
+		return ""
+	}
+	switch {
+	case strings.Contains(body, commentMarker):
+		return codeySessionTag
+	case codeyReviewMarkerRe.MatchString(body):
+		return codeyReviewTag
+	case codeyMarkerRe.MatchString(body):
+		// Marker-shaped but not one of the two known forms (an older or newer
+		// marker): still codey's, and the session is the safer attribution.
+		return codeySessionTag
+	}
+	return ""
+}
+
+// promptVoice is who the prompt being built is addressed to, which decides how
+// its tag legend refers to the codey session working the pull request or issue.
+type promptVoice int
+
+const (
+	// sessionVoice is for the prompts that resume that session: anything tagged
+	// codey session is the reading agent's own earlier output, and a codey
+	// review is feedback on its work.
+	sessionVoice promptVoice = iota
+	// outsiderVoice is for the review prompt, whose agent is a separate
+	// conversation from everyone quoted in it.
+	outsiderVoice
+)
+
+// codeyTagDescription explains one attribution tag in both voices. The wording
+// describes who posted rather than which marker matched, because that is the
+// distinction the reading agent has to act on: a session must recognize its own
+// words instead of trying to "address" them, and must recognize that a review
+// tagged with its account is someone else's feedback on its work.
+type codeyTagDescription struct{ toSession, toOutsider string }
+
+var codeyTagDescriptions = map[string]codeyTagDescription{
+	codeySessionTag: {
+		toSession:  "`codey session` is you: your own earlier posts on this pull request or issue, quoted back to you",
+		toOutsider: "`codey session` is the codey session working this pull request or issue — the agent that wrote the change and replies to feedback on it",
+	},
+	codeyReviewTag: {
+		toSession:  "`codey review` is a codey review agent: a separate one-shot session that reviewed your work, so its comments are feedback for you to address, not your own words",
+		toOutsider: "`codey review` is a codey review agent: a separate one-shot session triggered to review the pull request, with its own conversation and no memory of the change being written",
+	},
+}
+
+// text returns the description in the given voice.
+func (d codeyTagDescription) text(voice promptVoice) string {
+	if voice == sessionVoice {
+		return d.toSession
+	}
+	return d.toOutsider
+}
+
+// codeyTagOrder fixes the order tags are explained in, so a prompt reads the
+// same way regardless of which comment happened to come first.
+var codeyTagOrder = []string{codeySessionTag, codeyReviewTag}
+
+// codeyTagsUsed returns the attribution tags the given bodies will render, in
+// codeyTagOrder, so a prompt explains exactly the tags it used and no others.
+func codeyTagsUsed(bodies []string) []string {
+	var tags []string
+	for _, tag := range codeyTagOrder {
+		for _, body := range bodies {
+			if codeyAuthor(body) == tag {
+				tags = append(tags, tag)
+				break
+			}
+		}
+	}
+	return tags
+}
+
+// codeyLegend explains the attribution tags in use, or returns "" when nothing
+// quoted is codey's. The lead-in states the problem the tags solve: every party
+// posts under one account, so the author name settles nothing.
+func codeyLegend(tags []string, voice promptVoice) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		parts = append(parts, codeyTagDescriptions[tag].text(voice))
+	}
+	return "codey posts through the same account the repository's humans use, so the author name does not say who wrote a comment; a tag does. " +
+		strings.Join(parts, "; ") + ". Anything untagged was written by a human."
+}
+
+// feedbackBodies collects the bodies of quoted comments, plus any extra bodies
+// (a pull request or issue description) quoted alongside them.
+func feedbackBodies(feedback []session.Feedback, extra ...string) []string {
+	bodies := make([]string, 0, len(feedback)+len(extra))
+	for _, f := range feedback {
+		bodies = append(bodies, f.Body)
+	}
+	return append(bodies, extra...)
+}
+
 // feedbackLine renders one comment or review for a prompt. limit caps the
 // body in bytes (0 = uncapped), keeping long threads quoted as context from
 // crowding out the instructions that follow them.
 func feedbackLine(f session.Feedback, limit int) string {
-	body := strings.TrimSpace(f.Body)
+	body := strings.TrimSpace(stripCodeyMarkers(f.Body))
 	if limit > 0 {
 		body = textutil.Truncate(body, limit)
 	}
+	if quals := feedbackQualifiers(f); len(quals) > 0 {
+		return fmt.Sprintf("- %s (%s): %s", f.Author, strings.Join(quals, ", "), body)
+	}
+	return fmt.Sprintf("- %s: %s", f.Author, body)
+}
+
+// feedbackQualifiers lists what a quoted line says about a comment besides its
+// author and text: which codey actor wrote it, if any, and what kind of comment
+// it is.
+func feedbackQualifiers(f session.Feedback) []string {
+	var quals []string
+	tag := codeyAuthor(f.Body)
+	if tag != "" {
+		quals = append(quals, tag)
+	}
 	switch f.Kind {
 	case session.KindReviewComment:
-		return fmt.Sprintf("- %s (inline, %s): %s", f.Author, reviewCommentLocation(f), body)
+		quals = append(quals, "inline", reviewCommentLocation(f))
 	case session.KindReview:
-		return fmt.Sprintf("- %s (review, %s): %s", f.Author, f.State, body)
-	default:
-		return fmt.Sprintf("- %s: %s", f.Author, body)
+		// "codey review, review, COMMENTED" says review twice; the tag already
+		// carries that this is a review.
+		if tag != codeyReviewTag {
+			quals = append(quals, "review")
+		}
+		quals = append(quals, f.State)
 	}
+	return quals
+}
+
+// authorLine renders the "Opened by" line of a pull request or issue, tagging
+// a description codey wrote for the same reason feedbackLine tags a comment.
+func authorLine(author, body string) string {
+	if tag := codeyAuthor(body); tag != "" {
+		return fmt.Sprintf("%s (%s)", author, tag)
+	}
+	return author
 }
 
 // reviewCommentLocation renders where an inline comment sits as the usual
@@ -189,6 +368,18 @@ func quotedComments(comments []session.Feedback) []session.Feedback {
 	return comments
 }
 
+// reviewQuotedBodies collects every body a review prompt actually quotes — the
+// pull request's description and trimmed comment history, and each linked
+// issue's — so attribution tags are explained from what the agent will see
+// rather than from what was fetched.
+func reviewQuotedBodies(conv session.PRConversation, linked []session.IssueConversation) []string {
+	bodies := feedbackBodies(quotedComments(conv.Feedback), conv.Body)
+	for _, iss := range linked {
+		bodies = append(bodies, feedbackBodies(quotedComments(iss.Comments), iss.Body)...)
+	}
+	return bodies
+}
+
 // writeConversation appends a comment history under heading, oldest first.
 func writeConversation(b *strings.Builder, heading string, comments []session.Feedback) {
 	if len(comments) == 0 {
@@ -215,9 +406,9 @@ func reviewPrompt(s session.Session, headSHA string, conv session.PRConversation
 		s.Owner, s.Repo, s.PRNumber, textutil.ShortSHA(headSHA))
 
 	if conv.Author != "" {
-		fmt.Fprintf(&b, "\nOpened by: %s\n", conv.Author)
+		fmt.Fprintf(&b, "\nOpened by: %s\n", authorLine(conv.Author, conv.Body))
 	}
-	if body := strings.TrimSpace(conv.Body); body != "" {
+	if body := strings.TrimSpace(stripCodeyMarkers(conv.Body)); body != "" {
 		fmt.Fprintf(&b, "\nDescription:\n%s\n", textutil.Truncate(body, reviewContextBodyLimit))
 	}
 	writeConversation(&b, "Discussion on the pull request so far (oldest first):", conv.Feedback)
@@ -226,9 +417,9 @@ func reviewPrompt(s session.Session, headSHA string, conv session.PRConversation
 		fmt.Fprintf(&b, "\nLinked issue %s/%s#%d (%s)\n",
 			iss.Owner, iss.Repo, iss.Number, iss.State)
 		if iss.Author != "" {
-			fmt.Fprintf(&b, "Opened by: %s\n", iss.Author)
+			fmt.Fprintf(&b, "Opened by: %s\n", authorLine(iss.Author, iss.Body))
 		}
-		if body := strings.TrimSpace(iss.Body); body != "" {
+		if body := strings.TrimSpace(stripCodeyMarkers(iss.Body)); body != "" {
 			fmt.Fprintf(&b, "\nDescription:\n%s\n", textutil.Truncate(body, reviewContextBodyLimit))
 		}
 		writeConversation(&b, fmt.Sprintf("Comments on issue #%d (oldest first):", iss.Number), iss.Comments)
@@ -239,6 +430,13 @@ func reviewPrompt(s session.Session, headSHA string, conv session.PRConversation
 	}
 	if hasOutdatedComments(quotedComments(conv.Feedback)) {
 		b.WriteString(outdatedLegend + " Untagged ones still point at the current diff, so they are likelier to be open. Confirm against the code as it stands: re-raise an earlier point only where the problem is still there.\n")
+	}
+	if tags := codeyTagsUsed(reviewQuotedBodies(conv, linked)); len(tags) > 0 {
+		b.WriteString(codeyLegend(tags, outsiderVoice))
+		if slices.Contains(tags, codeyReviewTag) {
+			b.WriteString(" An earlier codey review is not a second opinion to defer to — judge the code yourself.")
+		}
+		b.WriteString("\n")
 	}
 
 	b.WriteString(`
