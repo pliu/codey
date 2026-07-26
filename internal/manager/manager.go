@@ -590,7 +590,7 @@ func (m *Manager) runInitialTask(id string) {
 	// (clarify or implement); they have their own turn handler.
 	if s.IssueNumber != 0 && !s.NewRepo {
 		log.Printf("session %s: picking up issue %s/%s#%d on agent %q", id, s.Owner, s.Repo, s.IssueNumber, m.agentName(s))
-		startupLimit, err := m.handleIssueTurn(ctx, prov, s, issuePrompt(s), nil)
+		startupLimit, err := m.handleIssueTurn(ctx, prov, s, issuePrompt, nil)
 		if err != nil {
 			if le := agent.AsLimit(err); le != nil {
 				if startupLimit {
@@ -665,7 +665,7 @@ func (m *Manager) runInitialTask(id string) {
 		return
 	}
 
-	prompt := implementPrompt(s.Prompt, s.Branch)
+	prompt := implementPrompt(s)
 	if s.NewRepo {
 		prompt = designPrompt(s.Prompt, s.Owner+"/"+s.Repo, s.Branch)
 	}

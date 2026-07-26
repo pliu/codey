@@ -6,14 +6,93 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pliu/codey/internal/gitops"
 	"github.com/pliu/codey/internal/session"
 )
+
+// The sessions the prompts under test are built from: one watching a pull
+// request it opened, one still working a labeled issue.
+var (
+	prSession = session.Session{
+		ID: "abc123", Owner: "owner", Repo: "repo",
+		Branch: "codey/abc123", BaseBranch: "main", PRNumber: 12,
+	}
+	issueSession = session.Session{
+		ID: "abc123", Owner: "owner", Repo: "repo",
+		Branch: "codey/abc123", BaseBranch: "main", IssueNumber: 7,
+		Prompt: "Crash on empty config\n\nIt panics with no config file.",
+	}
+)
+
+// Every initial prompt has to say where the agent is: which repository, which
+// branch, and what that branch will be merged into. Without the base, an agent
+// cannot diff its own work against what reviewers will see.
+func TestInitialPromptsDescribeTheCheckout(t *testing.T) {
+	s := issueSession
+	s.Prompt = "Implement retry backoff"
+	for name, got := range map[string]string{
+		"implement": implementPrompt(s),
+		"issue":     issuePrompt(s),
+	} {
+		if !strings.Contains(got, "checkout of owner/repo, on branch codey/abc123, branched from main") {
+			t.Fatalf("%s prompt does not describe the checkout:\n%s", name, got)
+		}
+		if !strings.Contains(got, "Implement retry backoff") {
+			t.Fatalf("%s prompt lost the task:\n%s", name, got)
+		}
+	}
+
+	// A brand-new repository has no base branch resolved yet; the line degrades
+	// to naming the repo and branch rather than claiming a base of "".
+	fresh := session.Session{Owner: "owner", Repo: "new", Branch: "codey/abc123"}
+	if got := implementPrompt(fresh); !strings.Contains(got, "checkout of owner/new, on branch codey/abc123.") {
+		t.Fatalf("prompt without a base branch is wrong:\n%s", got)
+	}
+}
+
+// An issue prompt names the issue it is resolving, so the agent can look it up
+// and knows which discussion its questions will land in.
+func TestIssuePromptIdentifiesTheIssue(t *testing.T) {
+	got := issuePrompt(issueSession)
+	if !strings.Contains(got, "resolve issue owner/repo#7:") {
+		t.Fatalf("issue prompt should identify the issue:\n%s", got)
+	}
+	if !strings.Contains(got, "Crash on empty config") {
+		t.Fatalf("issue prompt should carry the issue title:\n%s", got)
+	}
+}
+
+// A resumed turn runs in a workspace that was deleted and re-cloned since the
+// agent last saw it, so both resumed prompts say so rather than letting the
+// conversation assume its old checkout is still there.
+func TestResumedPromptsAnnounceTheReclonedWorkspace(t *testing.T) {
+	const want = "re-cloned since your last turn"
+	work := workPrompt(prSession, []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "fix the typo"},
+	}, nil, "old", "new")
+	if !strings.Contains(work, want) || !strings.Contains(work, "head of branch codey/abc123") {
+		t.Fatalf("work prompt should describe the fresh checkout:\n%s", work)
+	}
+	if !strings.Contains(work, "pull request owner/repo#12") {
+		t.Fatalf("work prompt should identify the pull request:\n%s", work)
+	}
+
+	answers := issueFeedbackPrompt(issueSession, []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "yes, panic is fine"},
+	})
+	if !strings.Contains(answers, want) {
+		t.Fatalf("issue feedback prompt should describe the fresh checkout:\n%s", answers)
+	}
+	if !strings.Contains(answers, "comments on issue owner/repo#7") {
+		t.Fatalf("issue feedback prompt should identify the issue:\n%s", answers)
+	}
+}
 
 func TestWorkPromptSections(t *testing.T) {
 	fb := []session.Feedback{{Kind: "comment", Author: "alice", Body: "fix the typo", CreatedAt: time.Now()}}
 	commits := []session.Commit{{SHA: "abcdef1234567890", Author: "Bob", Subject: "tweak config"}}
 
-	onlyComments := workPrompt(fb, nil, "old", "new")
+	onlyComments := workPrompt(prSession, fb, nil, "old", "new")
 	if !strings.Contains(onlyComments, "fix the typo") || strings.Contains(onlyComments, "New commits") {
 		t.Fatalf("comments-only prompt wrong:\n%s", onlyComments)
 	}
@@ -26,7 +105,7 @@ func TestWorkPromptSections(t *testing.T) {
 		Kind: session.KindReviewComment, Author: "bob", Body: "name this",
 		Path: "retry.go", Line: 12, Outdated: true, CreatedAt: time.Now(),
 	})
-	withStale := workPrompt(stale, nil, "old", "new")
+	withStale := workPrompt(prSession, stale, nil, "old", "new")
 	if !strings.Contains(withStale, "- bob (inline, retry.go:12, OUTDATED): name this") {
 		t.Fatalf("an outdated inline comment should be tagged:\n%s", withStale)
 	}
@@ -34,7 +113,7 @@ func TestWorkPromptSections(t *testing.T) {
 		t.Fatalf("the prompt should explain what OUTDATED means:\n%s", withStale)
 	}
 
-	onlyCommits := workPrompt(nil, commits, "oldsha1234", "newsha1234")
+	onlyCommits := workPrompt(prSession, nil, commits, "oldsha1234", "newsha1234")
 	if !strings.Contains(onlyCommits, "tweak config") || strings.Contains(onlyCommits, "New comments") {
 		t.Fatalf("commits-only prompt wrong:\n%s", onlyCommits)
 	}
@@ -42,7 +121,7 @@ func TestWorkPromptSections(t *testing.T) {
 		t.Fatal("review prompt must forbid modifying external commits")
 	}
 
-	both := workPrompt(fb, commits, "old", "new")
+	both := workPrompt(prSession, fb, commits, "old", "new")
 	if !strings.Contains(both, "fix the typo") || !strings.Contains(both, "tweak config") {
 		t.Fatalf("combined prompt missing a section:\n%s", both)
 	}
@@ -59,6 +138,8 @@ func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
 			{Kind: session.KindReview, Author: "dave", State: "CHANGES_REQUESTED", Body: "needs a test"},
 		},
 	}
+	conv.Title = "Back off between retries"
+	conv.BaseRef = "main"
 	linked := []session.IssueConversation{{
 		Owner: "owner", Repo: "repo", Number: 7,
 		Author: "erin", State: "open", Body: "We retry immediately and get rate limited.",
@@ -69,6 +150,7 @@ func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
 
 	for _, want := range []string{
 		"owner/repo#12 at head commit abcdef1",
+		"Title: Back off between retries",
 		"Opened by: alice",
 		"Retries now back off exponentially.",
 		"- bob: why exponential?",
@@ -121,21 +203,81 @@ func TestReviewPromptWithoutContextKeepsInstructions(t *testing.T) {
 	}
 }
 
+// The reviewed change sits on a local branch the agent has no way to guess, and
+// its diff is only the same as GitHub's - and its line numbers only placeable -
+// when taken against the base the pull request targets.
+func TestReviewPromptLocatesTheChange(t *testing.T) {
+	s := session.Session{Owner: "owner", Repo: "repo", PRNumber: 12}
+	got := reviewPrompt(s, "abcdef1234567890",
+		session.PRConversation{BaseRef: "develop"}, nil)
+
+	for _, want := range []string{
+		"local branch " + gitops.PullRequestBranch(12),
+		"git diff origin/develop...HEAD",
+		"do not modify the repository",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("review prompt missing %q:\n%s", want, got)
+		}
+	}
+
+	// A provider that doesn't report the base still gets the branch, without a
+	// diff command against a base that isn't known.
+	bare := reviewPrompt(s, "abcdef1234567890", session.PRConversation{}, nil)
+	if !strings.Contains(bare, "local branch "+gitops.PullRequestBranch(12)) {
+		t.Fatalf("review prompt should always name the checked-out branch:\n%s", bare)
+	}
+	if strings.Contains(bare, "git diff origin/") {
+		t.Fatalf("without a base ref there is no diff command to give:\n%s", bare)
+	}
+}
+
+// A pull request may link several issues, which are background rather than the
+// change under review, so they are quoted on a tighter budget than the pull
+// request's own discussion.
+func TestReviewPromptQuotesLinkedIssuesMoreTightly(t *testing.T) {
+	iss := session.IssueConversation{
+		Owner: "owner", Repo: "repo", Number: 7, State: "open",
+		Body: strings.Repeat("b", prQuoteLimits.body),
+	}
+	for i := range prQuoteLimits.count {
+		iss.Comments = append(iss.Comments, session.Feedback{
+			Kind: session.KindComment, Author: "alice",
+			Body: fmt.Sprintf("comment %d ", i) + strings.Repeat("x", prQuoteLimits.comment),
+		})
+	}
+	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+		"abcdef1234567890", session.PRConversation{}, []session.IssueConversation{iss})
+
+	if strings.Contains(got, strings.Repeat("b", issueQuoteLimits.body+1)) {
+		t.Fatal("a linked issue's description should be truncated to the issue budget")
+	}
+	if strings.Contains(got, strings.Repeat("x", issueQuoteLimits.comment+1)) {
+		t.Fatal("a linked issue's comments should be truncated to the issue budget")
+	}
+	if !strings.Contains(got, fmt.Sprintf("(%d older comments omitted)", prQuoteLimits.count-issueQuoteLimits.count)) {
+		t.Fatalf("older linked-issue comments should be dropped with a note:\n%s", got)
+	}
+	if strings.Contains(got, "comment 0 ") || !strings.Contains(got, fmt.Sprintf("comment %d ", prQuoteLimits.count-1)) {
+		t.Fatal("the most recent linked-issue comments should be the ones kept")
+	}
+}
+
 func TestReviewPromptBoundsLongDiscussion(t *testing.T) {
-	conv := session.PRConversation{Body: strings.Repeat("b", reviewContextBodyLimit*2)}
-	for i := range reviewContextCommentCount + 5 {
+	conv := session.PRConversation{Body: strings.Repeat("b", prQuoteLimits.body*2)}
+	for i := range prQuoteLimits.count + 5 {
 		conv.Feedback = append(conv.Feedback, session.Feedback{
 			Kind: session.KindComment, Author: "alice",
-			Body: fmt.Sprintf("comment %d ", i) + strings.Repeat("x", reviewContextCommentLimit*2),
+			Body: fmt.Sprintf("comment %d ", i) + strings.Repeat("x", prQuoteLimits.comment*2),
 		})
 	}
 	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 1},
 		"abcdef1234567890", conv, nil)
 
-	if strings.Contains(got, strings.Repeat("b", reviewContextBodyLimit+1)) {
+	if strings.Contains(got, strings.Repeat("b", prQuoteLimits.body+1)) {
 		t.Fatal("long description was not truncated")
 	}
-	if strings.Contains(got, strings.Repeat("x", reviewContextCommentLimit+1)) {
+	if strings.Contains(got, strings.Repeat("x", prQuoteLimits.comment+1)) {
 		t.Fatal("long comment body was not truncated")
 	}
 	if !strings.Contains(got, "(5 older comments omitted)") {
@@ -154,7 +296,7 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 	// A codey review posted on a watched PR is feedback the implement session
 	// must address, so it reaches the prompt carrying its session marker — as do
 	// that review's inline comments.
-	work := workPrompt([]session.Feedback{
+	work := workPrompt(prSession, []session.Feedback{
 		{
 			Kind: session.KindReview, Author: "pliu", State: "COMMENTED",
 			Body:      "Looks good overall.\n\n" + reviewMarker(reviewSession) + "\n_Review by `claude`._",
@@ -187,7 +329,7 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 		t.Fatalf("work prompt should explain only the tag it used:\n%s", work)
 	}
 
-	answers := issueFeedbackPrompt([]session.Feedback{{
+	answers := issueFeedbackPrompt(issueSession, []session.Feedback{{
 		Kind: session.KindComment, Author: "alice",
 		Body: "Answering " + commentMarker + " your question",
 	}})
@@ -275,14 +417,14 @@ func TestReviewPromptExplainsOnlyTheTagsItUses(t *testing.T) {
 func TestCodeyLegendSpeaksToItsReader(t *testing.T) {
 	body := "Addressed.\n\n" + commentMarker + "\n_Reply by `claude`._"
 
-	work := workPrompt([]session.Feedback{
+	work := workPrompt(prSession, []session.Feedback{
 		{Kind: session.KindComment, Author: "pliu", Body: body, CreatedAt: time.Now()},
 	}, nil, "old", "new")
 	if !strings.Contains(work, "`codey session` is you") {
 		t.Fatalf("the session's own prompt should tell it the tag is itself:\n%s", work)
 	}
 
-	answers := issueFeedbackPrompt([]session.Feedback{{Kind: session.KindComment, Author: "pliu", Body: body}})
+	answers := issueFeedbackPrompt(issueSession, []session.Feedback{{Kind: session.KindComment, Author: "pliu", Body: body}})
 	if !strings.Contains(answers, "`codey session` is you") {
 		t.Fatalf("an issue session's prompt should tell it the tag is itself:\n%s", answers)
 	}
@@ -326,7 +468,7 @@ func TestCodeyAuthor(t *testing.T) {
 // Without codey's own output in the discussion, the tag and its explanation are
 // noise and stay out.
 func TestPromptsOmitCodeyTagWhenAbsent(t *testing.T) {
-	work := workPrompt([]session.Feedback{
+	work := workPrompt(prSession, []session.Feedback{
 		{Kind: session.KindComment, Author: "pliu", Body: "fix the typo", CreatedAt: time.Now()},
 	}, nil, "old", "new")
 	if strings.Contains(work, codeySessionTag) || strings.Contains(work, codeyReviewTag) {
@@ -371,3 +513,22 @@ func TestStripCodeyMarkers(t *testing.T) {
 }
 
 // --- issue-driven sessions -------------------------------------------------
+
+// The issue's title is usually where the request lives, so it belongs in the
+// task the agent is given (and, through it, in the commit and PR title).
+func TestIssueTask(t *testing.T) {
+	for _, tt := range []struct {
+		name, title, description, want string
+	}{
+		{"title and description", "Crash on empty config", "It panics.", "Crash on empty config\n\nIt panics."},
+		{"description only", "", "It panics.", "It panics."},
+		{"title only", "Crash on empty config", "", "Crash on empty config"},
+		{"surrounding whitespace", "  Crash  \n", "\n It panics. ", "Crash\n\nIt panics."},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := issueTask(tt.title, tt.description); got != tt.want {
+				t.Fatalf("issueTask(%q, %q) = %q, want %q", tt.title, tt.description, got, tt.want)
+			}
+		})
+	}
+}

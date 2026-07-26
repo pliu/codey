@@ -72,11 +72,21 @@ func Clone(url, dir, branch string) error {
 	return err
 }
 
+// PullRequestBranch is the local branch ClonePullRequest checks a pull request
+// out as. Prompts name it so a review agent can locate the change instead of
+// guessing which ref holds it.
+func PullRequestBranch(number int) string {
+	return fmt.Sprintf("codey-review-pr-%d", number)
+}
+
+// ClonePullRequest clones the repository (all branches, so the pull request's
+// base is available as origin/<base> for diffing) and checks the pull request
+// head out as PullRequestBranch(number).
 func ClonePullRequest(url, dir string, number int) error {
 	if err := Clone(url, dir, ""); err != nil {
 		return err
 	}
-	branch := fmt.Sprintf("codey-review-pr-%d", number)
+	branch := PullRequestBranch(number)
 	ref := fmt.Sprintf("pull/%d/head:%s", number, branch)
 	if _, err := run(dir, "fetch", "origin", ref); err != nil {
 		return err

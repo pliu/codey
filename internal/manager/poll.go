@@ -348,7 +348,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		revert()
 		return err
 	}
-	prompt := workPrompt(promptFeedback, newCommits, s.LastHeadSHA, headSHA)
+	prompt := workPrompt(s, promptFeedback, newCommits, s.LastHeadSHA, headSHA)
 	continuation := session.PendingAgentRun{
 		Kind:           session.PendingAgentFeedback,
 		OriginalPrompt: prompt,
