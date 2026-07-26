@@ -398,10 +398,10 @@ func TestReviewPromptCarriesPRAndLinkedIssueDiscussion(t *testing.T) {
 
 	for _, want := range []string{
 		"Explains the seed better.",
-		"- bob: please mention the defaults",
+		"<comment 1 by bob>\nplease mention the defaults\n</comment 1>",
 		"Linked issue #7 (open)",
 		"New users can't tell what the seed does.",
-		"- dave: an example would help",
+		"<comment 1 by dave>\nan example would help\n</comment 1>",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("review prompt missing %q:\n%s", want, prompt)
