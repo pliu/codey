@@ -80,20 +80,12 @@ func (m *Manager) runReviewTask(id string) {
 	}
 	conv.Feedback = withoutReviewTriggers(conv.Feedback, m.cfg.PRReviewTrigger)
 	prompt := reviewPrompt(s, conv, m.linkedIssues(ctx, prov, s, conv.Body))
-	res, checkpointed, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "review", prompt, "", session.PendingAgentRun{
+	res, _, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "review", prompt, "", session.PendingAgentRun{
 		Kind: session.PendingAgentReview, OriginalPrompt: prompt, HeadSHA: headSHA,
 	})
 	if err != nil {
 		if le := agent.AsLimit(err); le != nil {
-			if checkpointed {
-				m.pauseForLimit(le, s.ID, m.agentName(s))
-				return
-			}
-			if startupLimit {
-				m.restartAfterStartupLimit(le, s)
-			} else {
-				m.pauseForLimit(le, s.ID, m.agentName(s))
-			}
+			m.handleAgentLimit(le, s, startupLimit)
 			return
 		}
 		fail(err)

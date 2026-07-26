@@ -181,6 +181,26 @@ func (m *Manager) pauseForLimit(le *agent.LimitError, sessionID, agentName strin
 		sessionID, agentName, until.UTC().Format(time.RFC3339))
 }
 
+// handleAgentLimit is what a one-shot task does when its agent turn came back
+// throttled: restart the session on another agent if the limit rejected it at
+// startup, otherwise hold this agent until its budget refreshes and let the
+// poll loop pick the work back up.
+//
+// Whether the turn was checkpointed does not enter into it. A checkpoint pins
+// the partially-completed turn to this agent and workspace, so it can only be
+// resumed after a pause — which is what the non-startup branch does anyway, and
+// runCheckpointableAgentTurn never reports a checkpoint and a startup limit
+// together (a startup limit returns before checkpointing). Callers that keep a
+// checkpointed workspace alive rather than reverting it, like runWorkUnit, need
+// the flag; deciding between these two responses does not.
+func (m *Manager) handleAgentLimit(le *agent.LimitError, s session.Session, startupLimit bool) {
+	if startupLimit {
+		m.restartAfterStartupLimit(le, s)
+		return
+	}
+	m.pauseForLimit(le, s.ID, m.agentName(s))
+}
+
 // restartAfterStartupLimit reacts to a limit that rejected an auto-selected
 // agent within the startup window. It pauses that agent, discards any provider
 // conversation/resume state the failed startup happened to return, clears the
@@ -557,11 +577,7 @@ func (m *Manager) runInitialTask(id string) {
 		startupLimit, err := m.handleIssueTurn(ctx, prov, s, issuePrompt, nil)
 		if err != nil {
 			if le := agent.AsLimit(err); le != nil {
-				if startupLimit {
-					m.restartAfterStartupLimit(le, s)
-				} else {
-					m.pauseForLimit(le, s.ID, m.agentName(s))
-				}
+				m.handleAgentLimit(le, s, startupLimit)
 				return
 			}
 			fail(err)
@@ -633,23 +649,12 @@ func (m *Manager) runInitialTask(id string) {
 	if s.NewRepo {
 		prompt = designPrompt(s.Prompt, s.Owner+"/"+s.Repo, s.Branch)
 	}
-	res, checkpointed, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "initial", prompt, "", session.PendingAgentRun{
+	res, _, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "initial", prompt, "", session.PendingAgentRun{
 		Kind: session.PendingAgentInitial, OriginalPrompt: prompt,
 	})
 	if err != nil {
 		if le := agent.AsLimit(err); le != nil {
-			// A returned conversation ID pins this partially-completed turn to
-			// the same agent and workspace. Without one, retain the established
-			// fresh-retry/reassignment behavior.
-			if checkpointed {
-				m.pauseForLimit(le, s.ID, m.agentName(s))
-				return
-			}
-			if startupLimit {
-				m.restartAfterStartupLimit(le, s)
-			} else {
-				m.pauseForLimit(le, s.ID, m.agentName(s))
-			}
+			m.handleAgentLimit(le, s, startupLimit)
 			return
 		}
 		fail(err)
