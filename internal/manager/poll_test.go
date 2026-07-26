@@ -231,23 +231,15 @@ func TestRetryablePushErrorRetriesWithoutRegenerating(t *testing.T) {
 		defer close(pollDone)
 		m.PollOnce()
 	}()
-	deadline := time.Now().Add(10 * time.Second)
-	persistedBeforeRetry := false
-	for time.Now().Before(deadline) {
+	waitCond(t, "the feedback push to be persisted before its retry", func() bool {
 		countRaw, readErr := os.ReadFile(filepath.Join(fake.bare, "hooks", "pre-receive.count"))
 		cur, ok, getErr := st.Get(s.ID)
 		if getErr != nil {
 			t.Fatal(getErr)
 		}
-		if readErr == nil && strings.TrimSpace(string(countRaw)) == "1" && ok && cur.PendingDelivery != nil && cur.PendingDelivery.Push {
-			persistedBeforeRetry = true
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !persistedBeforeRetry {
-		t.Fatal("feedback push was not persisted before its retry")
-	}
+		return readErr == nil && strings.TrimSpace(string(countRaw)) == "1" &&
+			ok && cur.PendingDelivery != nil && cur.PendingDelivery.Push
+	})
 	select {
 	case <-pollDone:
 	case <-time.After(20 * time.Second):
@@ -636,23 +628,13 @@ func TestReviewTriggerOnlyCommentDoesNotStartImplementWork(t *testing.T) {
 	}
 
 	// Drive the review task to completion (async via startReview).
-	deadline := time.Now().Add(15 * time.Second)
-	var review session.Session
-	for time.Now().Before(deadline) {
+	pollUntil(t, m, "the triggered review session to complete", func() bool {
 		list, _ := st.List()
-		for _, x := range list {
-			if x.Mode == session.ModeReview && x.ReviewTriggerCommentID == 501 {
-				review = x
-				if x.Status == session.StatusReviewed {
-					goto done
-				}
-			}
-		}
-		m.PollOnce()
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatalf("expected a completed review session for the trigger comment, last=%+v", review)
-done:
+		return slices.ContainsFunc(list, func(x session.Session) bool {
+			return x.Mode == session.ModeReview && x.ReviewTriggerCommentID == 501 &&
+				x.Status == session.StatusReviewed
+		})
+	})
 	if len(fake.postedReviews) != 1 {
 		t.Fatalf("expected one posted review, got %d", len(fake.postedReviews))
 	}
@@ -1057,21 +1039,7 @@ func TestRetryablePushExhaustsElapsedCapAndResumesOnLaterPoll(t *testing.T) {
 	}
 
 	// Later polls retry only the delivery until the push goes through.
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		m.PollOnce()
-		cur, _, err = st.Get(s.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cur.Status == session.StatusWatching {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if cur.Status != session.StatusWatching {
-		t.Fatalf("delivery never completed, status %q error %q", cur.Status, cur.Error)
-	}
+	cur = pollUntilStatus(t, m, st, s.ID, session.StatusWatching)
 	if calls.Load() != 1 {
 		t.Fatalf("agent should not rerun for deferred push delivery, ran %d times", calls.Load())
 	}

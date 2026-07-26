@@ -399,24 +399,95 @@ func (s *stubAgent) Run(ctx context.Context, wd, p, r, state string) (*agent.Res
 	return s.fn(ctx, wd, p, r, state)
 }
 
+// waitTimeout and waitTick pace every polling wait below. The work these tests
+// observe runs in goroutines, so an assertion about a session's persisted state
+// has to wait for it rather than read it straight after the call that started
+// it.
+const (
+	waitTimeout = 20 * time.Second
+	waitTick    = 25 * time.Millisecond
+)
+
+// waitFor polls probe until it reports a value, failing the test after
+// waitTimeout with "timed out waiting for <what>".
+func waitFor[T any](t *testing.T, what string, probe func() (T, bool)) T {
+	t.Helper()
+	deadline := time.Now().Add(waitTimeout)
+	for {
+		if v, ok := probe(); ok {
+			return v
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(waitTick)
+	}
+}
+
+// waitCond waits for a condition that has no value to hand back.
+func waitCond(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	waitFor(t, what, func() (struct{}, bool) { return struct{}{}, cond() })
+}
+
+// pollUntil drives the poll loop while waiting, for the conditions that only
+// come true because a later tick picks the work back up — a usage-limit pause
+// lifting, or a failed task being relaunched.
+func pollUntil(t *testing.T, m *Manager, what string, cond func() bool) {
+	t.Helper()
+	waitCond(t, what, func() bool {
+		m.PollOnce()
+		return cond()
+	})
+}
+
+// waitPaused waits for an agent's gate to register a usage-limit pause.
+func waitPaused(t *testing.T, m *Manager, agentName string) {
+	t.Helper()
+	waitCond(t, "agent "+agentName+" to be paused on a usage limit", func() bool {
+		_, paused := m.gateFor(agentName).paused()
+		return paused
+	})
+}
+
+// waitSession polls every stored session until one matches, which is how a test
+// finds a session it did not create itself: issue- and trigger-driven sessions
+// are discovered by the poll loop, which picks their IDs.
+func waitSession(t *testing.T, st store.Store, what string, match func(session.Session) bool) session.Session {
+	t.Helper()
+	return waitFor(t, what, func() (session.Session, bool) {
+		list, err := st.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range list {
+			if match(s) {
+				return s, true
+			}
+		}
+		return session.Session{}, false
+	})
+}
+
+// waitStatus waits for one known session to reach a status, failing early if it
+// errors out on the way to something else.
 func waitStatus(t *testing.T, st store.Store, id string, want session.Status) session.Session {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
+	return waitFor(t, fmt.Sprintf("session %s to reach status %q", id, want), func() (session.Session, bool) {
 		s, ok, err := st.Get(id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ok && s.Status == want {
-			return s
-		}
-		if ok && s.Status == session.StatusError {
+		switch {
+		case !ok:
+			return s, false
+		case s.Status == want:
+			return s, true
+		case s.Status == session.StatusError:
 			t.Fatalf("session entered error state: %s", s.Error)
 		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for status %q", want)
-	return session.Session{}
+		return s, false
+	})
 }
 
 // pollAndWait runs one poll tick and waits for every task it launched to
@@ -436,32 +507,21 @@ func pollAndWait(t *testing.T, m *Manager) {
 // waitIdle waits until no launched task is in flight.
 func waitIdle(t *testing.T, m *Manager) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
+	waitCond(t, "launched tasks to finish", func() bool {
 		m.inflightMu.Lock()
-		n := len(m.inflight)
-		m.inflightMu.Unlock()
-		if n == 0 {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("timed out waiting for launched tasks to finish")
+		defer m.inflightMu.Unlock()
+		return len(m.inflight) == 0
+	})
 }
 
+// waitInitialIdle waits for one session's task to release its inflight slot.
 func waitInitialIdle(t *testing.T, m *Manager, id string) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
+	waitCond(t, "initial task "+id+" to finish", func() bool {
 		m.inflightMu.Lock()
-		inflight := m.inflight[id]
-		m.inflightMu.Unlock()
-		if !inflight {
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for initial task %s to finish", id)
+		defer m.inflightMu.Unlock()
+		return !m.inflight[id]
+	})
 }
 
 // startSession runs the initial implement-and-open-PR flow to completion and
@@ -624,22 +684,13 @@ func TestPendingPRDeliveryRecoversWithoutRerunningAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(20 * time.Second)
-	persisted := false
-	for time.Now().Before(deadline) {
+	waitCond(t, "the pending PR delivery to be persisted", func() bool {
 		cur, ok, getErr := st.Get(s.ID)
 		if getErr != nil {
 			t.Fatal(getErr)
 		}
-		if ok && cur.Status == session.StatusWorking && cur.PendingDelivery != nil && cur.ConsecutiveErrors == 1 {
-			persisted = true
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if !persisted {
-		t.Fatal("timed out waiting for persisted pending PR delivery")
-	}
+		return ok && cur.Status == session.StatusWorking && cur.PendingDelivery != nil && cur.ConsecutiveErrors == 1
+	})
 	waitInitialIdle(t, m, s.ID)
 	cur, _, err := st.Get(s.ID)
 	if err != nil {
@@ -672,19 +723,14 @@ func TestInitialTaskFailsWhenAgentProducesNoChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Poll relaunches until MaxConsecutiveErrors flips the session to error.
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
+	pollUntil(t, m, "the no-changes failure", func() bool {
 		cur, ok, _ := st.Get(s.ID)
-		if ok && cur.Status == session.StatusError {
-			if !strings.Contains(cur.Error, "agent produced no changes") {
-				t.Fatalf("error = %q, want agent-agnostic no-changes message", cur.Error)
-			}
-			return
-		}
-		m.PollOnce()
-		time.Sleep(25 * time.Millisecond)
+		return ok && cur.Status == session.StatusError
+	})
+	cur, _, _ := st.Get(s.ID)
+	if !strings.Contains(cur.Error, "agent produced no changes") {
+		t.Fatalf("error = %q, want agent-agnostic no-changes message", cur.Error)
 	}
-	t.Fatal("timed out waiting for no-changes failure")
 }
 
 func TestCloseDuringInitialPRCreationStaysClosed(t *testing.T) {
@@ -1003,16 +1049,11 @@ func TestPerSessionWebhookReceivesAllEvents(t *testing.T) {
 	s = waitStatus(t, st, s.ID, session.StatusWatching)
 	waitForEvents := func(want int) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
+		waitCond(t, fmt.Sprintf("%d webhook deliveries", want), func() bool {
 			mu.Lock()
-			n := len(got)
-			mu.Unlock()
-			if n >= want {
-				return
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
+			defer mu.Unlock()
+			return len(got) >= want
+		})
 	}
 	// Status changes immediately before emit, so wait for the opened delivery
 	// before advancing the fake PR to its terminal state.
@@ -1312,15 +1353,9 @@ func TestEmitsErrorEvent(t *testing.T) {
 
 	// The clone fails every attempt, so the session retries (driven by the poll
 	// loop) until MaxConsecutiveErrors, then emits the error event and gives up.
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if slices.Contains(rec.types(), session.EventError) {
-			return
-		}
-		m.PollOnce()
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatal("expected an error event")
+	pollUntil(t, m, "an error event", func() bool {
+		return slices.Contains(rec.types(), session.EventError)
+	})
 }
 
 // TestInitialTaskRetriesTransientFailure verifies that a one-off agent failure
@@ -1346,25 +1381,20 @@ func TestInitialTaskRetriesTransientFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
+	pollUntil(t, m, "the retried initial task to succeed", func() bool {
 		cur, ok, _ := st.Get(s.ID)
-		if ok && cur.Status == session.StatusWatching {
-			if calls.Load() < 2 {
-				t.Fatalf("expected a retry, agent ran %d time(s)", calls.Load())
-			}
-			if cur.ConsecutiveErrors != 0 {
-				t.Fatalf("expected error counter reset after success, got %d", cur.ConsecutiveErrors)
-			}
-			return
-		}
 		if ok && cur.Status == session.StatusError {
 			t.Fatalf("session errored instead of retrying: %s", cur.Error)
 		}
-		m.PollOnce()
-		time.Sleep(25 * time.Millisecond)
+		return ok && cur.Status == session.StatusWatching
+	})
+	cur, _, _ := st.Get(s.ID)
+	if calls.Load() < 2 {
+		t.Fatalf("expected a retry, agent ran %d time(s)", calls.Load())
 	}
-	t.Fatal("timed out waiting for the retried initial task to succeed")
+	if cur.ConsecutiveErrors != 0 {
+		t.Fatalf("expected error counter reset after success, got %d", cur.ConsecutiveErrors)
+	}
 }
 
 // newTestManagerEmitError starts a session whose initial clone fails.

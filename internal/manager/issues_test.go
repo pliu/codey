@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,21 +20,8 @@ import (
 // polling until it appears.
 func waitForIssueSession(t *testing.T, st store.Store, issueNum int) session.Session {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		list, err := st.List()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, s := range list {
-			if s.IssueNumber == issueNum {
-				return s
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatalf("no session created for issue #%d", issueNum)
-	return session.Session{}
+	return waitSession(t, st, fmt.Sprintf("a session for issue #%d", issueNum),
+		func(s session.Session) bool { return s.IssueNumber == issueNum })
 }
 
 func TestIssueAgentDirectiveSelectsAgentAndStripsDescription(t *testing.T) {

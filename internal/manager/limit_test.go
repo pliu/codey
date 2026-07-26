@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,35 +18,27 @@ import (
 
 func waitPendingAgentRun(t *testing.T, st store.Store, id string) session.Session {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
+	return waitFor(t, "a checkpointed continuation on session "+id, func() (session.Session, bool) {
 		s, ok, err := st.Get(id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ok && s.PendingAgentRun != nil {
-			return s
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("timed out waiting for pending agent continuation")
-	return session.Session{}
+		return s, ok && s.PendingAgentRun != nil
+	})
 }
 
+// pollUntilStatus drives the poll loop itself, for the waits that only resolve
+// because a later tick picks the work back up (a lifted usage-limit pause).
 func pollUntilStatus(t *testing.T, m *Manager, st store.Store, id string, want session.Status) session.Session {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
+	return waitFor(t, fmt.Sprintf("session %s to reach status %q while polling", id, want), func() (session.Session, bool) {
 		m.PollOnce()
-		if s, ok, err := st.Get(id); err != nil {
+		s, ok, err := st.Get(id)
+		if err != nil {
 			t.Fatal(err)
-		} else if ok && s.Status == want {
-			return s
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	t.Fatalf("timed out polling for status %q", want)
-	return session.Session{}
+		return s, ok && s.Status == want
+	})
 }
 
 // TestInitialTaskRetriesAfterLimit: when the agent reports a usage limit on the
@@ -75,16 +68,7 @@ func TestInitialTaskRetriesAfterLimit(t *testing.T) {
 	}
 
 	// Wait for the limit to register as a pause on the claude agent.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, paused := m.gateFor("claude").paused(); paused {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if _, paused := m.gateFor("claude").paused(); !paused {
-		t.Fatal("claude should be paused after the limit")
-	}
+	waitPaused(t, m, "claude")
 	// The session must still be pending (not failed) and have no PR yet.
 	cur, _, _ := st.Get(s.ID)
 	if cur.Status != session.StatusWorking || cur.PRNumber != 0 {
@@ -92,21 +76,13 @@ func TestInitialTaskRetriesAfterLimit(t *testing.T) {
 	}
 
 	// Drive polls until the cooldown elapses and the retry opens the PR.
-	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		m.PollOnce()
-		if cur, ok, _ := st.Get(s.ID); ok && cur.Status == session.StatusWatching {
-			if cur.PRNumber == 0 {
-				t.Fatal("retried session should have opened a PR")
-			}
-			if atomic.LoadInt32(&calls) < 2 {
-				t.Fatalf("agent should have been retried, calls=%d", calls)
-			}
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
+	cur = pollUntilStatus(t, m, st, s.ID, session.StatusWatching)
+	if cur.PRNumber == 0 {
+		t.Fatal("retried session should have opened a PR")
 	}
-	t.Fatal("session never recovered after the usage limit lifted")
+	if atomic.LoadInt32(&calls) < 2 {
+		t.Fatalf("agent should have been retried, calls=%d", calls)
+	}
 }
 
 func TestInitialLimitResumesConversationAndWorkspace(t *testing.T) {
@@ -309,17 +285,7 @@ func TestPausedAgentSkipsPolling(t *testing.T) {
 	}
 
 	// Once the pause elapses, the same comment is picked up.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		m.PollOnce()
-		if called.Load() {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !called.Load() {
-		t.Fatal("work unit should run after the pause lifts")
-	}
+	pollUntil(t, m, "the work unit to run once the pause lifts", called.Load)
 	waitStatus(t, st, s.ID, session.StatusWatching)
 }
 
@@ -354,37 +320,20 @@ func TestIssueSessionRetriesAfterLimit(t *testing.T) {
 	s := waitForIssueSession(t, st, 11)
 
 	// The limit must register as a pause, not a failure.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, paused := m.gateFor("claude").paused(); paused {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if _, paused := m.gateFor("claude").paused(); !paused {
-		t.Fatal("claude should be paused after the issue turn hit a limit")
-	}
+	waitPaused(t, m, "claude")
 	cur, _, _ := st.Get(s.ID)
 	if cur.Status != session.StatusWorking || cur.PRNumber != 0 {
 		t.Fatalf("issue session should stay pending after a limit, got status=%s pr=%d", cur.Status, cur.PRNumber)
 	}
 
 	// Drive polls until the cooldown elapses and the retry opens the PR.
-	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		m.PollOnce()
-		if cur, ok, _ := st.Get(s.ID); ok && cur.Status == session.StatusWatching {
-			if cur.PRNumber == 0 {
-				t.Fatal("retried issue session should have opened a PR")
-			}
-			if atomic.LoadInt32(&calls) < 2 {
-				t.Fatalf("agent should have been retried, calls=%d", calls)
-			}
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
+	cur = pollUntilStatus(t, m, st, s.ID, session.StatusWatching)
+	if cur.PRNumber == 0 {
+		t.Fatal("retried issue session should have opened a PR")
 	}
-	t.Fatal("issue session never recovered after the usage limit lifted")
+	if atomic.LoadInt32(&calls) < 2 {
+		t.Fatalf("agent should have been retried, calls=%d", calls)
+	}
 }
 
 func TestIssueLimitResumesConversationAndWorkspace(t *testing.T) {
@@ -528,21 +477,10 @@ func TestReviewLimitResumesConversationAndWorkspace(t *testing.T) {
 
 func waitForReviewTriggerPendingAgent(t *testing.T, st store.Store, triggerID int64) session.Session {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		list, err := st.List()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, s := range list {
-			if s.ReviewTriggerCommentID == triggerID && s.PendingAgentRun != nil {
-				return s
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for review trigger %d continuation", triggerID)
-	return session.Session{}
+	return waitSession(t, st, fmt.Sprintf("review trigger %d to checkpoint a continuation", triggerID),
+		func(s session.Session) bool {
+			return s.ReviewTriggerCommentID == triggerID && s.PendingAgentRun != nil
+		})
 }
 
 // TestStartupLimitRestartsFreshOnAnotherAgent: an auto-selected session whose
@@ -589,33 +527,26 @@ func TestStartupLimitRestartsFreshOnAnotherAgent(t *testing.T) {
 		t.Fatalf("expected an auto-selected claude session, got agent=%q auto=%v", s.Agent, s.AgentAutoSelected)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if cur, ok, _ := st.Get(s.ID); ok && cur.Status == session.StatusWatching {
-			if cur.Agent != "codex" {
-				t.Fatalf("session should have switched to codex, got agent=%q", cur.Agent)
-			}
-			if cur.PRNumber == 0 {
-				t.Fatal("reassigned session should have opened a PR")
-			}
-			if _, paused := m.gateFor("claude").paused(); !paused {
-				t.Fatal("the throttled claude agent should still be paused")
-			}
-			if cur.AgentSessionID != "cs-1" || cur.AgentResumeState != "" || cur.PendingAgentRun != nil {
-				t.Fatalf("replacement session retained rejected provider state: %+v", cur)
-			}
-			runs, err := st.ListAgentRuns(s.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(runs) != 2 || runs[0].Agent != "claude" || runs[1].Agent != "codex" {
-				t.Fatalf("agent runs = %+v, want claude then codex", runs)
-			}
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
+	cur := waitStatus(t, st, s.ID, session.StatusWatching)
+	if cur.Agent != "codex" {
+		t.Fatalf("session should have switched to codex, got agent=%q", cur.Agent)
 	}
-	t.Fatal("session never opened a PR after first-run reassignment")
+	if cur.PRNumber == 0 {
+		t.Fatal("reassigned session should have opened a PR")
+	}
+	if _, paused := m.gateFor("claude").paused(); !paused {
+		t.Fatal("the throttled claude agent should still be paused")
+	}
+	if cur.AgentSessionID != "cs-1" || cur.AgentResumeState != "" || cur.PendingAgentRun != nil {
+		t.Fatalf("replacement session retained rejected provider state: %+v", cur)
+	}
+	runs, err := st.ListAgentRuns(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 2 || runs[0].Agent != "claude" || runs[1].Agent != "codex" {
+		t.Fatalf("agent runs = %+v, want claude then codex", runs)
+	}
 }
 
 func TestLimitAfterStartupWindowStaysWithOriginalAgent(t *testing.T) {

@@ -41,22 +41,8 @@ func TestPRReviewTriggerClaimsOldCommentOnce(t *testing.T) {
 	}
 
 	m.PollOnce()
-	deadline := time.Now().Add(15 * time.Second)
-	var review session.Session
-	for time.Now().Before(deadline) {
-		list, _ := st.List()
-		for _, s := range list {
-			if s.Mode == session.ModeReview && s.ReviewTriggerCommentID == 777 {
-				review = s
-				if s.Status == session.StatusReviewed {
-					goto done
-				}
-			}
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("expected scan to claim old trigger comment 777, last=%+v", review)
-done:
+	waitForReviewTriggerStatus(t, st, 777, session.StatusReviewed)
+
 	// The feed returns the same comment again; it must not be claimed twice.
 	m.PollOnce()
 	n := 0
@@ -102,18 +88,8 @@ func TestPRReviewTriggerClaimsCommentDeliveredLateByEventFeed(t *testing.T) {
 		Comment: session.Comment{ID: 888, Author: "codey-bot", Body: "/codey review claude", CreatedAt: posted},
 	}}
 	m.PollOnce()
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		list, _ := st.List()
-		for _, s := range list {
-			// Wait for completion so temp-dir cleanup doesn't race the clone.
-			if s.Mode == session.ModeReview && s.ReviewTriggerCommentID == 888 && s.Status == session.StatusReviewed {
-				return
-			}
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatal("late-delivered trigger comment 888 was never claimed")
+	// Wait for completion so temp-dir cleanup doesn't race the clone.
+	waitForReviewTriggerStatus(t, st, 888, session.StatusReviewed)
 }
 
 func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T) {
@@ -148,24 +124,9 @@ func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T)
 	}
 
 	m.PollOnce()
-	var reviewSession session.Session
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		list, err := st.List()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, s := range list {
-			if s.Mode == session.ModeReview {
-				reviewSession = s
-				break
-			}
-		}
-		if reviewSession.ID != "" && reviewSession.Status == session.StatusReviewed {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	reviewSession := waitSession(t, st, "the review session to complete", func(s session.Session) bool {
+		return s.Mode == session.ModeReview && s.Status == session.StatusReviewed
+	})
 	if reviewSession.Status != session.StatusReviewed {
 		t.Fatalf("review session not completed: %+v", reviewSession)
 	}
@@ -257,21 +218,10 @@ func TestReviewPostRetryDoesNotRerunAgent(t *testing.T) {
 
 func waitForReviewTriggerStatus(t *testing.T, st store.Store, triggerID int64, want session.Status) session.Session {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		list, err := st.List()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, s := range list {
-			if s.Mode == session.ModeReview && s.ReviewTriggerCommentID == triggerID && s.Status == want {
-				return s
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for review trigger %d status %q", triggerID, want)
-	return session.Session{}
+	return waitSession(t, st, fmt.Sprintf("review trigger %d to reach status %q", triggerID, want),
+		func(s session.Session) bool {
+			return s.Mode == session.ModeReview && s.ReviewTriggerCommentID == triggerID && s.Status == want
+		})
 }
 
 func TestParseReviewTrigger(t *testing.T) {
