@@ -510,6 +510,16 @@ func linkedIssueRef(s session.Session, iss session.IssueConversation) string {
 	return fmt.Sprintf("%s/%s#%d", iss.Owner, iss.Repo, iss.Number)
 }
 
+// shellSafeRefRe matches the ref names that may be pasted into the runnable git
+// command the review prompt hands over. Git allows far more than this in a
+// branch name — git-check-ref-format rejects spaces, `~^:?*[\` and control
+// characters, which leaves `;`, `$`, backticks, quotes, `&` and `|` all legal —
+// and the review agent runs its shell unattended, so interpolating an arbitrary
+// ref into a command it is told to run is how a diff becomes something else.
+// Refs outside this set are still named, just never as a command to run. A
+// leading `-` is excluded too: that is a ref git would read as an option.
+var shellSafeRefRe = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._/-]*$`)
+
 // reviewCheckoutLine tells the review agent where the change actually is. The
 // workspace is a full clone with the pull request head fetched into its own
 // local branch, which no amount of exploring makes obvious, and the three-dot
@@ -518,8 +528,12 @@ func linkedIssueRef(s session.Session, iss session.IssueConversation) string {
 // wrong ref has its inline comments dropped as unplaceable.
 func reviewCheckoutLine(s session.Session, baseRef string) string {
 	branch := gitops.PullRequestBranch(s.PRNumber)
-	if baseRef == "" {
+	switch {
+	case baseRef == "":
 		return fmt.Sprintf("The pull request head is checked out as local branch %s (HEAD).", branch)
+	case !shellSafeRefRe.MatchString(baseRef):
+		return fmt.Sprintf("The pull request head is checked out as local branch %s (HEAD); it targets the branch %q, which the clone has under origin/. Three-dot-diff HEAD against it to get the change under review, and anchor inline comments to that diff's line numbers. Quote the branch name yourself if you put it in a command - it contains characters a shell would interpret.",
+			branch, baseRef)
 	}
 	return fmt.Sprintf("The pull request head is checked out as local branch %s (HEAD); it targets %s, which the clone has as origin/%s. `git diff origin/%s...HEAD` (three dots) is the change under review, and its line numbers are the ones inline comments must use.",
 		branch, baseRef, baseRef, baseRef)
