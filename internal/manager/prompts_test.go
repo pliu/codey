@@ -687,3 +687,35 @@ func TestIssueChangeTitle(t *testing.T) {
 		t.Fatalf("issueChangeTitle = %q, want the issue-number fallback", got)
 	}
 }
+
+// Every message codey posts was written by an agent and is read by agents, so
+// each prompt that produces one - a pull request description, an issue comment,
+// a reply, a review - tells the agent what to leave out of it. A prompt that
+// forgets is the one whose output arrives narrated.
+func TestPostedMessagePromptsSuppressFiller(t *testing.T) {
+	comment := []session.Feedback{{Kind: session.KindComment, Author: "alice", Body: "fix the typo"}}
+	for name, got := range map[string]string{
+		"implement":      implementPrompt(issueSession),
+		"design":         designPrompt("a link shortener", "owner/new", "codey/abc123"),
+		"issue":          issuePrompt(issueSession),
+		"issue feedback": issueFeedbackPrompt(comment),
+		"work":           workPrompt(comment, nil, "old", "new"),
+		"review": reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+			session.PRConversation{Title: "Back off between retries", BaseRef: "main"}, nil),
+	} {
+		if !strings.Contains(got, outputStyle) {
+			t.Fatalf("%s prompt does not say to leave out filler:\n%s", name, got)
+		}
+	}
+}
+
+// A review's summary and its inline comments go into the same conversation, and
+// a point made in both is a point the reader reads twice and the session
+// answering the review has to reconcile.
+func TestReviewPromptKeepsTheSummaryOffTheInlineComments(t *testing.T) {
+	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+		session.PRConversation{BaseRef: "main"}, nil)
+	if !strings.Contains(got, reviewSummaryRule) {
+		t.Fatalf("review prompt should forbid restating inline comments in the summary:\n%s", got)
+	}
+}
