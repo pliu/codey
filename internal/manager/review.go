@@ -78,7 +78,7 @@ func (m *Manager) runReviewTask(id string) {
 		fail(err)
 		return
 	}
-	prompt := reviewPrompt(s, headSHA, conv, m.linkedIssues(ctx, prov, s, conv.Body))
+	prompt := reviewPrompt(s, conv, m.linkedIssues(ctx, prov, s, conv.Body))
 	res, checkpointed, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "review", prompt, "", session.PendingAgentRun{
 		Kind: session.PendingAgentReview, OriginalPrompt: prompt, HeadSHA: headSHA,
 	})

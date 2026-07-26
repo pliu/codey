@@ -134,17 +134,16 @@ func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
 		Comments: []session.Feedback{{Kind: session.KindComment, Author: "frank", Body: "cap at one minute"}},
 	}}
 
-	got := reviewPrompt(s, "abcdef1234567890", conv, linked)
+	got := reviewPrompt(s, conv, linked)
 
 	for _, want := range []string{
-		"owner/repo#12 at head commit abcdef1",
 		"Title: Back off between retries",
 		"Opened by: alice",
 		"Retries now back off exponentially.",
 		"- bob: why exponential?",
 		"- carol (inline, retry.go:40): cap this",
 		"- dave (review, CHANGES_REQUESTED): needs a test",
-		"Linked issue owner/repo#7 (open)",
+		"Linked issue #7 (open)",
 		"We retry immediately and get rate limited.",
 		"- frank: cap at one minute",
 		"Produce only valid JSON",
@@ -152,6 +151,19 @@ func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("review prompt missing %q:\n%s", want, got)
 		}
+	}
+
+	// The pull request is identified by being the one checked out, not by a
+	// number the agent has no use for.
+	if strings.Contains(got, "owner/repo#12") {
+		t.Fatalf("the reviewed pull request needs no identifier:\n%s", got)
+	}
+
+	// An issue in another repository is the one case where "#7" would point at
+	// the wrong issue, so there the repository is spelled out.
+	linked[0].Owner, linked[0].Repo = "other", "lib"
+	if cross := reviewPrompt(s, conv, linked); !strings.Contains(cross, "Linked issue other/lib#7 (open)") {
+		t.Fatalf("a cross-repository issue should be qualified:\n%s", cross)
 	}
 }
 
@@ -162,8 +174,7 @@ func TestReviewPromptMarksOutdatedInlineComments(t *testing.T) {
 			{Kind: session.KindReviewComment, Author: "dave", Body: "name this", Path: "retry.go", Line: 12, Outdated: true},
 		},
 	}
-	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
-		"abcdef1234567890", conv, nil)
+	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12}, conv, nil)
 
 	if !strings.Contains(got, "- carol (inline, retry.go:40): cap this") {
 		t.Fatalf("a current inline comment should render unmarked:\n%s", got)
@@ -177,15 +188,13 @@ func TestReviewPromptMarksOutdatedInlineComments(t *testing.T) {
 
 	// With nothing outdated, the explanation is noise and stays out.
 	conv.Feedback = conv.Feedback[:1]
-	if got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
-		"abcdef1234567890", conv, nil); strings.Contains(got, "OUTDATED") {
+	if got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12}, conv, nil); strings.Contains(got, "OUTDATED") {
 		t.Fatalf("no comment is outdated, so the prompt should not mention it:\n%s", got)
 	}
 }
 
 func TestReviewPromptWithoutContextKeepsInstructions(t *testing.T) {
-	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 3},
-		"abcdef1234567890", session.PRConversation{}, nil)
+	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 3}, session.PRConversation{}, nil)
 	if !strings.Contains(got, "Produce only valid JSON") || strings.Contains(got, "Discussion on the pull request") {
 		t.Fatalf("prompt for a PR with no discussion is wrong:\n%s", got)
 	}
@@ -196,7 +205,7 @@ func TestReviewPromptWithoutContextKeepsInstructions(t *testing.T) {
 // when taken against the base the pull request targets.
 func TestReviewPromptLocatesTheChange(t *testing.T) {
 	s := session.Session{Owner: "owner", Repo: "repo", PRNumber: 12}
-	got := reviewPrompt(s, "abcdef1234567890",
+	got := reviewPrompt(s,
 		session.PRConversation{BaseRef: "develop"}, nil)
 
 	for _, want := range []string{
@@ -211,7 +220,7 @@ func TestReviewPromptLocatesTheChange(t *testing.T) {
 
 	// A provider that doesn't report the base still gets the branch, without a
 	// diff command against a base that isn't known.
-	bare := reviewPrompt(s, "abcdef1234567890", session.PRConversation{}, nil)
+	bare := reviewPrompt(s, session.PRConversation{}, nil)
 	if !strings.Contains(bare, "local branch "+gitops.PullRequestBranch(12)) {
 		t.Fatalf("review prompt should always name the checked-out branch:\n%s", bare)
 	}
@@ -235,8 +244,7 @@ func TestReviewPromptQuotesLinkedIssuesInFull(t *testing.T) {
 			Body: fmt.Sprintf("comment %d ", i) + strings.Repeat("x", issueQuoteLimits.comment/2),
 		})
 	}
-	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
-		"abcdef1234567890", session.PRConversation{}, []session.IssueConversation{iss})
+	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12}, session.PRConversation{}, []session.IssueConversation{iss})
 
 	// A description and comments within budget arrive whole, at the same width
 	// the pull request's own discussion is quoted at.
@@ -276,8 +284,7 @@ func TestReviewPromptBoundsLongDiscussion(t *testing.T) {
 			Body: fmt.Sprintf("comment %d ", i) + strings.Repeat("x", prQuoteLimits.comment*2),
 		})
 	}
-	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 1},
-		"abcdef1234567890", conv, nil)
+	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 1}, conv, nil)
 
 	if strings.Contains(got, strings.Repeat("b", prQuoteLimits.body+1)) {
 		t.Fatal("long description was not truncated")
@@ -369,8 +376,7 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 		Body:     "We retry immediately.",
 		Comments: []session.Feedback{{Kind: session.KindComment, Author: "pliu", Body: "Which cap?\n\n" + commentMarker}},
 	}}
-	review := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
-		"abcdef1234567890", conv, linked)
+	review := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12}, conv, linked)
 	if strings.Contains(review, "<!--") {
 		t.Fatalf("review prompt should not quote codey's hidden markers:\n%s", review)
 	}
@@ -403,8 +409,7 @@ func TestReviewPromptExplainsOnlyTheTagsItUses(t *testing.T) {
 			{Kind: session.KindComment, Author: "pliu", Body: "why exponential?"},
 		},
 	}
-	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
-		"abcdef1234567890", conv, nil)
+	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12}, conv, nil)
 
 	if !strings.Contains(got, codeyTagDescriptions[codeySessionTag].toOutsider) {
 		t.Fatalf("the session tag should be explained:\n%s", got)
@@ -435,7 +440,6 @@ func TestCodeyLegendSpeaksToItsReader(t *testing.T) {
 	}
 
 	review := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
-		"abcdef1234567890",
 		session.PRConversation{Author: "pliu", Body: "Retries now back off.", Feedback: []session.Feedback{
 			{Kind: session.KindComment, Author: "pliu", Body: body},
 		}}, nil)
@@ -481,7 +485,6 @@ func TestPromptsOmitCodeyTagWhenAbsent(t *testing.T) {
 	}
 
 	review := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
-		"abcdef1234567890",
 		session.PRConversation{Author: "pliu", Body: "Retries now back off.", Feedback: []session.Feedback{
 			{Kind: session.KindComment, Author: "pliu", Body: "why exponential?"},
 		}},

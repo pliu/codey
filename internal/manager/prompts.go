@@ -439,10 +439,9 @@ func writeConversation(b *strings.Builder, heading string, comments []session.Fe
 // comment history, plus the description and comments of the issues the PR
 // links to — because intent, prior review rounds, and the requirements stated
 // on an issue are what tell a reviewer whether the diff is right.
-func reviewPrompt(s session.Session, headSHA string, conv session.PRConversation, linked []session.IssueConversation) string {
+func reviewPrompt(s session.Session, conv session.PRConversation, linked []session.IssueConversation) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Review pull request %s/%s#%d at head commit %s.\n",
-		s.Owner, s.Repo, s.PRNumber, textutil.ShortSHA(headSHA))
+	b.WriteString("Review this pull request.\n")
 
 	if title := strings.TrimSpace(conv.Title); title != "" {
 		fmt.Fprintf(&b, "Title: %s\n", title)
@@ -456,8 +455,7 @@ func reviewPrompt(s session.Session, headSHA string, conv session.PRConversation
 	writeConversation(&b, "Discussion on the pull request so far (oldest first):", conv.Feedback, prQuoteLimits)
 
 	for _, iss := range linked {
-		fmt.Fprintf(&b, "\nLinked issue %s/%s#%d (%s)\n",
-			iss.Owner, iss.Repo, iss.Number, iss.State)
+		fmt.Fprintf(&b, "\nLinked issue %s (%s)\n", linkedIssueRef(s, iss), iss.State)
 		if iss.Author != "" {
 			fmt.Fprintf(&b, "Opened by: %s\n", authorLine(iss.Author, iss.Body))
 		}
@@ -499,6 +497,17 @@ Rules:
 - The review is always submitted as a comment (never approve or request changes).
 - This is a read-only review: inspect the code but do not modify the repository or push anything - edits here are discarded.`)
 	return b.String()
+}
+
+// linkedIssueRef labels a quoted issue. The number is what ties the quote to
+// the "Closes #7" the agent just read in the description above it, so it stays;
+// the repository is spelled out only when the issue is in a different one,
+// where "#7" alone would point at the wrong issue.
+func linkedIssueRef(s session.Session, iss session.IssueConversation) string {
+	if iss.Owner == s.Owner && iss.Repo == s.Repo {
+		return fmt.Sprintf("#%d", iss.Number)
+	}
+	return fmt.Sprintf("%s/%s#%d", iss.Owner, iss.Repo, iss.Number)
 }
 
 // reviewCheckoutLine tells the review agent where the change actually is. The
