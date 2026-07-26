@@ -89,14 +89,18 @@ func TestWorkPromptSections(t *testing.T) {
 	}
 
 	// An inline comment says what it is attached to, which is what the session
-	// needs to find the code the comment is about.
-	inline := append(fb, session.Feedback{
+	// needs to find the code the comment is about. A stale one is tagged, so its
+	// line number does not read as a current one, and the tag is explained once.
+	stale := append(fb, session.Feedback{
 		Kind: session.KindReviewComment, Author: "bob", Body: "name this",
-		Path: "retry.go", Line: 12, CreatedAt: time.Now(),
+		Path: "retry.go", Line: 12, Outdated: true, CreatedAt: time.Now(),
 	})
-	withInline := workPrompt(inline, nil, "old", "new")
-	if !strings.Contains(withInline, "<comment 2 (inline, retry.go:12)>\nname this\n</comment 2>") {
-		t.Fatalf("an inline comment should say where it sits:\n%s", withInline)
+	withStale := workPrompt(stale, nil, "old", "new")
+	if !strings.Contains(withStale, "<comment 2 (inline, retry.go:12, OUTDATED)>\nname this\n</comment 2>") {
+		t.Fatalf("an outdated inline comment should be tagged:\n%s", withStale)
+	}
+	if !strings.Contains(withStale, "OUTDATED marks an inline comment whose code has changed since") {
+		t.Fatalf("the prompt should explain what OUTDATED means:\n%s", withStale)
 	}
 
 	onlyCommits := workPrompt(nil, commits, "oldsha1234", "newsha1234")
@@ -592,12 +596,13 @@ func TestCommentBlockLegendOnlyWhenCommentsAreQuoted(t *testing.T) {
 	}
 }
 
-// The prompts that resume a session quote the comments it has to act on and
-// nothing about them: no author, no codey tag, no OUTDATED marker, and none of
-// the legends that would explain those. The session's response to a comment is
-// the same whoever wrote it, and its own posts never reach it. A review agent,
-// reading a whole history it was not part of, gets all of it.
-func TestSessionPromptsQuoteCommentsUnannotated(t *testing.T) {
+// The prompts that resume a session say nothing about who wrote the comments it
+// has to act on: no author, no codey tag, and no legend explaining either. Its
+// response to a comment is the same whoever wrote it, and its own posts never
+// reach it. What a comment is attached to does stay, OUTDATED included, since
+// that is what sends it to the right code. A review agent, reading a whole
+// history it was not part of, gets all of it.
+func TestSessionPromptsQuoteCommentsWithoutAttribution(t *testing.T) {
 	reviewSession := session.Session{ID: "abc123", ReviewTriggerCommentID: 77}
 	fb := []session.Feedback{
 		{Kind: session.KindComment, Author: "alice", Body: "fix the typo", CreatedAt: time.Now()},
@@ -615,13 +620,12 @@ func TestSessionPromptsQuoteCommentsUnannotated(t *testing.T) {
 		if !strings.Contains(tt.got, "<comment 1>\nfix the typo\n</comment 1>") {
 			t.Fatalf("%s prompt should quote a comment bare:\n%s", tt.name, tt.got)
 		}
-		// The location stays: it says what the comment is attached to.
-		if !strings.Contains(tt.got, "<comment 2 (inline, retry.go:12)>\ncap this\n</comment 2>") {
-			t.Fatalf("%s prompt should quote an inline comment with only its location:\n%s", tt.name, tt.got)
+		if !strings.Contains(tt.got, "<comment 2 (inline, retry.go:12, OUTDATED)>\ncap this\n</comment 2>") {
+			t.Fatalf("%s prompt should keep where an inline comment sits:\n%s", tt.name, tt.got)
 		}
-		for _, unwanted := range []string{"alice", "pliu", codeySessionTag, codeyReviewTag, "OUTDATED"} {
+		for _, unwanted := range []string{"alice", "pliu", codeySessionTag, codeyReviewTag} {
 			if strings.Contains(tt.got, unwanted) {
-				t.Fatalf("%s prompt should not annotate a comment with %q:\n%s", tt.name, unwanted, tt.got)
+				t.Fatalf("%s prompt should not attribute a comment to %q:\n%s", tt.name, unwanted, tt.got)
 			}
 		}
 	}

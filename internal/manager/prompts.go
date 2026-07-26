@@ -129,6 +129,9 @@ func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, n
 `)
 		b.WriteString("- " + commentBlockLegend(sessionVoice) + "\n")
 	}
+	if hasOutdatedComments(feedback) {
+		b.WriteString("- " + outdatedLegend + " Check the current code before deciding whether it still needs anything.\n")
+	}
 	if len(commits) > 0 {
 		fmt.Fprintf(&b, `- Review the new commits (inspect them with read-only git, e.g. git diff %s..%s). Check for bugs, regressions, and consistency with the pull request's intent. Do NOT modify the new code - give your feedback and concrete suggestions in your reply instead.
 `, textutil.ShortSHA(oldSHA), textutil.ShortSHA(newSHA))
@@ -227,9 +230,9 @@ const (
 	// request or issue. What they quote is the comments that arrived since that
 	// session's last turn, with its own posts already filtered out: work waiting
 	// to be done, not a discussion to be interpreted. So a comment is quoted as
-	// its text and, for an inline or review comment, what it is attached to -
-	// nothing about who wrote it (see feedbackBlock) or which codey actor did
-	// (see feedbackQualifiers), because none of that changes the response.
+	// its text and what it is attached to, and nothing about who wrote it (see
+	// feedbackBlock) or which codey actor did (see feedbackQualifiers), because
+	// neither changes the response.
 	sessionVoice promptVoice = iota
 	// outsiderVoice is for the review prompt, whose agent is a separate
 	// conversation from everyone quoted in it. It reads a whole discussion it
@@ -355,10 +358,11 @@ func writeFeedback(b *strings.Builder, comments []session.Feedback, limit int, v
 }
 
 // feedbackQualifiers lists what a quoted line says about a comment besides its
-// author and text: what kind of comment it is, and - to an outsider only -
-// which codey actor wrote it. A session gets the kind because that says what
-// the comment is attached to, which it needs whoever wrote it; it does not get
-// the tag, because a comment it has been handed to address is work either way.
+// author and text: what kind of comment it is and where it sits, and - to an
+// outsider only - which codey actor wrote it. Both readers get the kind and the
+// location, which are what send them to the right code; only the reviewer gets
+// the attribution tag, because a comment a session has been handed to address
+// is work either way.
 func feedbackQualifiers(f session.Feedback, voice promptVoice) []string {
 	var quals []string
 	var tag string
@@ -369,7 +373,7 @@ func feedbackQualifiers(f session.Feedback, voice promptVoice) []string {
 	}
 	switch f.Kind {
 	case session.KindReviewComment:
-		quals = append(quals, "inline", reviewCommentLocation(f, voice))
+		quals = append(quals, "inline", reviewCommentLocation(f))
 	case session.KindReview:
 		// "codey review, review, COMMENTED" says review twice; the tag already
 		// carries that this is a review.
@@ -394,21 +398,20 @@ func authorLine(author, body string) string {
 // path:line, tagging one whose diff hunk the pull request no longer has as
 // OUTDATED: its line number is the one it was written against rather than a
 // current one, and the code it asked about has moved on. The tag stays bare
-// because the prompt that quotes these lines explains it once, above the
+// because the prompts that quote these lines explain it once, above the
 // listing, rather than spending the words on every comment.
 //
-// It is a reviewer's marker. A reviewer is handed a whole history and has to
-// work out which of it still stands; a session is handed the comments that
-// arrived since its last turn and has to act on each one, which means looking
-// at the code as it is now regardless.
-func reviewCommentLocation(f session.Feedback, voice promptVoice) string {
+// Unlike the attribution tags, this one goes to both readers: it qualifies the
+// location, which either reader is about to go and look at, and without it a
+// stale line number reads as a current one.
+func reviewCommentLocation(f session.Feedback) string {
 	loc := f.Path
 	if loc == "" {
 		loc = "unknown location"
 	} else if f.Line > 0 {
 		loc = fmt.Sprintf("%s:%d", loc, f.Line)
 	}
-	if f.Outdated && voice == outsiderVoice {
+	if f.Outdated {
 		loc += ", OUTDATED"
 	}
 	return loc
