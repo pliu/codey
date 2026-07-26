@@ -167,6 +167,36 @@ func TestReviewPromptIncludesConversationAndLinkedIssues(t *testing.T) {
 	}
 }
 
+func TestReviewPromptOmitsTheTriggerComment(t *testing.T) {
+	s := session.Session{
+		Owner: "owner", Repo: "repo", PRNumber: 12,
+		ReviewTriggerCommentID: 77,
+	}
+	conv := session.PRConversation{Feedback: []session.Feedback{
+		{ID: 76, Kind: session.KindComment, Author: "alice", Body: "please check the retry cap"},
+		{ID: 77, Kind: session.KindComment, Author: "alice", Body: "/codey review"},
+		// IDs belong to separate provider object types. Only a top-level
+		// conversation comment can be the trigger, so another kind is retained.
+		{ID: 77, Kind: session.KindReview, Author: "bob", State: "COMMENTED", Body: "prior review"},
+	}}
+
+	got := reviewPrompt(s, conv, nil)
+	if strings.Contains(got, "/codey review") {
+		t.Fatalf("review prompt should omit its trigger comment:\n%s", got)
+	}
+	for _, want := range []string{
+		"- alice: please check the retry cap",
+		"- bob (review, COMMENTED): prior review",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("review prompt lost %q while removing its trigger:\n%s", want, got)
+		}
+	}
+	if len(conv.Feedback) != 3 {
+		t.Fatal("building a prompt should not mutate the fetched conversation")
+	}
+}
+
 func TestReviewPromptMarksOutdatedInlineComments(t *testing.T) {
 	conv := session.PRConversation{
 		Feedback: []session.Feedback{

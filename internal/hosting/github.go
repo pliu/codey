@@ -361,6 +361,7 @@ func (c *GitHub) listIssueComments(ctx context.Context, owner, repo string, numb
 				continue
 			}
 			out = append(out, session.Feedback{
+				ID:        cm.GetID(),
 				Kind:      session.KindComment,
 				Author:    cm.GetUser().GetLogin(),
 				Body:      cm.GetBody(),
@@ -409,6 +410,7 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 				line = cm.GetOriginalLine()
 			}
 			out = append(out, session.Feedback{
+				ID:        cm.GetID(),
 				Kind:      session.KindReviewComment,
 				Author:    cm.GetUser().GetLogin(),
 				Body:      cm.GetBody(),
@@ -437,6 +439,7 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 				continue
 			}
 			out = append(out, session.Feedback{
+				ID:        r.GetID(),
 				Kind:      session.KindReview,
 				Author:    r.GetUser().GetLogin(),
 				Body:      r.GetBody(),

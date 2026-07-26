@@ -180,7 +180,7 @@ func TestGitHubPRConversationGathersFullHistory(t *testing.T) {
 	var sinceParams []string
 	mux.HandleFunc("GET /repos/o/r/issues/12/comments", func(w http.ResponseWriter, r *http.Request) {
 		sinceParams = append(sinceParams, r.URL.Query().Get("since"))
-		fmt.Fprint(w, `[{"body":"why exponential?","created_at":"2024-01-01T00:00:00Z","user":{"login":"bob"}}]`)
+		fmt.Fprint(w, `[{"id":101,"body":"why exponential?","created_at":"2024-01-01T00:00:00Z","user":{"login":"bob"}}]`)
 	})
 	mux.HandleFunc("GET /repos/o/r/pulls/12/comments", func(w http.ResponseWriter, r *http.Request) {
 		sinceParams = append(sinceParams, r.URL.Query().Get("since"))
@@ -203,6 +203,9 @@ func TestGitHubPRConversationGathersFullHistory(t *testing.T) {
 	}
 	if conv.Feedback[0].Author != "bob" || conv.Feedback[2].Author != "dave" {
 		t.Fatalf("comment history not oldest first: %+v", conv.Feedback)
+	}
+	if conv.Feedback[0].ID != 101 {
+		t.Fatalf("conversation comment ID = %d, want 101", conv.Feedback[0].ID)
 	}
 	// The full history must be requested without a `since` cutoff.
 	for _, since := range sinceParams {

@@ -272,6 +272,7 @@ const (
 
 // Feedback is one piece of PR feedback the coding agent should address.
 type Feedback struct {
+	ID        int64  // hosting-provider object ID; namespaces may differ by Kind
 	Kind      string // one of the Kind* constants
 	Author    string
 	Body      string

@@ -434,6 +434,20 @@ func writeConversation(b *strings.Builder, heading string, comments []session.Fe
 	}
 }
 
+// withoutReviewTriggerComment removes the top-level comment that requested
+// this review. The command starts the review but says nothing about the change,
+// so quoting it back as part of the discussion only distracts the reviewer.
+// Match by provider ID rather than body because trigger text is configurable
+// and identical commands can legitimately request separate reviews.
+func withoutReviewTriggerComment(feedback []session.Feedback, triggerID int64) []session.Feedback {
+	if triggerID == 0 {
+		return feedback
+	}
+	return slices.DeleteFunc(slices.Clone(feedback), func(f session.Feedback) bool {
+		return f.Kind == session.KindComment && f.ID == triggerID
+	})
+}
+
 // reviewPrompt builds the one-shot review task. The agent gets the discussion
 // around the change as well as the change itself — the PR's description and
 // comment history, plus the description and comments of the issues the PR
@@ -441,6 +455,7 @@ func writeConversation(b *strings.Builder, heading string, comments []session.Fe
 // on an issue are what tell a reviewer whether the diff is right.
 func reviewPrompt(s session.Session, conv session.PRConversation, linked []session.IssueConversation) string {
 	var b strings.Builder
+	conv.Feedback = withoutReviewTriggerComment(conv.Feedback, s.ReviewTriggerCommentID)
 	b.WriteString("Review this pull request.\n")
 
 	if title := strings.TrimSpace(conv.Title); title != "" {
