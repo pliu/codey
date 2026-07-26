@@ -78,6 +78,7 @@ func (m *Manager) runReviewTask(id string) {
 		fail(err)
 		return
 	}
+	conv.Feedback, _ = splitReviewTriggerFeedback(conv.Feedback, m.cfg.PRReviewTrigger)
 	prompt := reviewPrompt(s, conv, m.linkedIssues(ctx, prov, s, conv.Body))
 	res, checkpointed, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "review", prompt, "", session.PendingAgentRun{
 		Kind: session.PendingAgentReview, OriginalPrompt: prompt, HeadSHA: headSHA,
