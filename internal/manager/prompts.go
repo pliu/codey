@@ -434,11 +434,10 @@ func writeConversation(b *strings.Builder, heading string, comments []session.Fe
 	}
 }
 
-// withoutReviewTriggerComment removes the top-level comment that requested
-// this review. The command starts the review but says nothing about the change,
-// so quoting it back as part of the discussion only distracts the reviewer.
-// Match by provider ID rather than body because trigger text is configurable
-// and identical commands can legitimately request separate reviews.
+// withoutReviewTriggerComment removes the exact top-level comment that
+// requested this review. runReviewTask also removes every comment matching the
+// configured trigger; the ID check remains a fallback when configuration has
+// changed since the review session was created.
 func withoutReviewTriggerComment(feedback []session.Feedback, triggerID int64) []session.Feedback {
 	if triggerID == 0 {
 		return feedback

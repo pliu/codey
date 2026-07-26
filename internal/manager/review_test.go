@@ -374,6 +374,8 @@ func TestReviewPromptCarriesPRAndLinkedIssueDiscussion(t *testing.T) {
 			Body:   "Explains the seed better.\n\nCloses #7 and follows up on #2",
 			Feedback: []session.Feedback{
 				{Kind: session.KindComment, Author: "bob", Body: "please mention the defaults"},
+				{ID: 403, Kind: session.KindComment, Author: "codey-bot", Body: "/codey review claude"},
+				{ID: 404, Kind: session.KindComment, Author: "codey-bot", Body: "/codey review"},
 			},
 		},
 		issueConversations: map[int]session.IssueConversation{
@@ -404,6 +406,9 @@ func TestReviewPromptCarriesPRAndLinkedIssueDiscussion(t *testing.T) {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("review prompt missing %q:\n%s", want, prompt)
 		}
+	}
+	if strings.Contains(prompt, "/codey review") {
+		t.Fatalf("review prompt should omit current and prior trigger comments:\n%s", prompt)
 	}
 	// The PR's own number is skipped, and #2 is resolved but contributes
 	// nothing because the provider reports it as not an issue.

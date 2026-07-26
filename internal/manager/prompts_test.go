@@ -192,8 +192,8 @@ func TestReviewPromptOmitsTheTriggerComment(t *testing.T) {
 			t.Fatalf("review prompt lost %q while removing its trigger:\n%s", want, got)
 		}
 	}
-	if len(conv.Feedback) != 3 {
-		t.Fatal("building a prompt should not mutate the fetched conversation")
+	if conv.Feedback[1].Body != "/codey review" || conv.Feedback[2].Kind != session.KindReview {
+		t.Fatalf("building a prompt should not mutate the fetched conversation: %+v", conv.Feedback)
 	}
 }
 
