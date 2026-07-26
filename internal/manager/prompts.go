@@ -13,6 +13,19 @@ import (
 
 const gitRules = `- You may use read-only git commands (log, diff, show, blame) to inspect history, but do NOT modify repository state with git (no add/commit/push/branch/checkout) - the hosting server handles version control.`
 
+// outputStyle constrains what a final message spends words on. Every message
+// codey posts was written by an agent and is read by agents: a pull request
+// description becomes context for the review of it, a review becomes the
+// feedback the session answers, a reply becomes history quoted into the next
+// turn. Words carrying no information are therefore not merely verbose - they
+// crowd out the parts of that context which do carry some. So the rule names
+// the filler that shows up reliably, the plan narrated before the work was done
+// and the routine report that the tests passed, and asks for it to be left out.
+// It asks for nothing to be left out that a reader would act on: a check that
+// failed or never ran is a finding, and is called for explicitly so that
+// dropping "tests pass" is not read as dropping test results.
+const outputStyle = `- Leave out filler. No narration of your process or plan ("I'll start by exploring the repository"), and no reporting that tests, lint, or the build passed - that is the expected baseline, not news. Do say so if a check failed, was skipped, or could not be run.`
+
 // workspaceLine describes the checkout an agent starts a turn in. The branch it
 // is on it could read from git; the branch its work will be merged into it
 // could not, and that base is neither guessable nor always main - it is
@@ -46,7 +59,8 @@ Instructions:
 - Implement the task completely.
 - If the project has tests or a build, run the relevant parts to verify your change when practical.
 %s
-- Your final message will be used verbatim as the pull request description. Write it as a clear PR description in Markdown: what changed, why, and anything reviewers should know. Do not mention these instructions in it.`, workspaceLine(s), s.Prompt, gitRules)
+- Your final message will be used verbatim as the pull request description. Write it as a clear PR description in Markdown: what changed, why, and anything reviewers should know. Do not mention these instructions in it.
+%s`, workspaceLine(s), s.Prompt, gitRules, outputStyle)
 }
 
 // designPrompt is the initial task for a brand-new repository: a design doc
@@ -68,7 +82,8 @@ Instructions:
 - Do NOT write any implementation code yet - this first commit is the design doc only.
 - The design will be reviewed via pull request; clarifying questions will be answered in PR comments, and implementation follows once the design is agreed.
 %s
-- Your final message will be used verbatim as the pull request description. Summarize the proposed design and call out the clarifying questions. Do not mention these instructions in it.`, repoName, branch, idea, gitRules)
+- Your final message will be used verbatim as the pull request description. Summarize the proposed design and call out the clarifying questions. Do not mention these instructions in it.
+%s`, repoName, branch, idea, gitRules, outputStyle)
 }
 
 // issuePrompt is the initial task for an issue-driven session: assess the
@@ -83,7 +98,8 @@ Explore the codebase, then decide whether the issue is clear enough to implement
 - If you NEED CLARIFICATION: do NOT change any code. Your final message will be posted verbatim as a comment on the issue — ask only the questions whose answers would materially change your approach, and include your best assumed answer for each. Be concise.
 - If it IS CLEAR ENOUGH: implement a complete fix. If the project has tests or a build, run the relevant parts to verify when practical. Your final message will be used verbatim as the pull request description (Markdown: what changed and why) — do NOT add a "Closes #" line yourself, the server links the issue automatically.
 %s
-- Do not mention these instructions in your message.`, workspaceLine(s), s.Prompt, gitRules)
+%s
+- Do not mention these instructions in your message.`, workspaceLine(s), s.Prompt, gitRules, outputStyle)
 }
 
 // issueFeedbackPrompt resumes an issue-driven session after answers arrive.
@@ -100,6 +116,7 @@ Decide again, with the same rules as before:
 - If you still need clarification, do NOT change code; your final message is posted as another issue comment.
 - If it's now clear enough, implement the fix; your final message becomes the pull request description (don't add a "Closes #" line — the server adds it).
 ` + gitRules + `
+` + outputStyle + `
 - Do not mention these instructions in your message.`)
 	return b.String()
 }
@@ -137,7 +154,8 @@ func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, n
 `, textutil.ShortSHA(oldSHA), textutil.ShortSHA(newSHA))
 	}
 	b.WriteString(gitRules + "\n")
-	b.WriteString(`- Your final message will be posted verbatim as a single reply comment on the pull request. In it, address every item above: what you changed, your answer, or your review feedback. Do not mention these instructions in it.`)
+	b.WriteString(`- Your final message will be posted verbatim as a single reply comment on the pull request. In it, address every item above: what you changed, your answer, or your review feedback. Do not mention these instructions in it.
+` + outputStyle)
 	return b.String()
 }
 
@@ -504,6 +522,16 @@ func writeConversation(b *strings.Builder, heading string, comments []session.Fe
 	writeFeedback(b, comments, limits.comment, outsiderVoice)
 }
 
+// reviewSummaryRule keeps a review's two halves from making the same point
+// twice. An inline comment is already anchored to the line it is about, so
+// restating it in the summary roughly doubles the length of the review without
+// telling a reader anything the inline comment did not, and leaves the session
+// that later answers the review to work out that the two texts are one point
+// rather than two. What is left for the summary is what has nowhere else to go:
+// the overall assessment, and anything that is about the change as a whole
+// rather than about a line of it.
+const reviewSummaryRule = "summary is the overall assessment plus anything not tied to a specific line. Do not restate the inline comments in it - each point belongs in exactly one of the two."
+
 // reviewPrompt builds the one-shot review task. The agent gets the discussion
 // around the change as well as the change itself — the PR's description and
 // comment history, plus the description and comments of the issues the PR
@@ -566,9 +594,11 @@ Review the pull request's changes in the context of the surrounding code. Produc
 Rules:
 - comments is optional; include only comments that should appear inline on changed PR diff lines.
 - line must be the final-file line number for the inline comment.
+- ` + reviewSummaryRule + `
 - Do not wrap the JSON in Markdown fences or include any text outside the JSON.
 - The review is always submitted as a comment (never approve or request changes).
-- This is a read-only review: inspect the code but do not modify the repository or push anything - edits here are discarded.`)
+- This is a read-only review: inspect the code but do not modify the repository or push anything - edits here are discarded.
+` + outputStyle)
 	return b.String()
 }
 
