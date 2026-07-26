@@ -88,13 +88,15 @@ func TestWorkPromptSections(t *testing.T) {
 		t.Fatalf("nothing is outdated, so the prompt should not mention it:\n%s", onlyComments)
 	}
 
-	// A stale inline comment is tagged, and the tag is explained once.
+	// An inline comment says what it is attached to, which is what the session
+	// needs to find the code the comment is about. A stale one is tagged, so its
+	// line number does not read as a current one, and the tag is explained once.
 	stale := append(fb, session.Feedback{
 		Kind: session.KindReviewComment, Author: "bob", Body: "name this",
 		Path: "retry.go", Line: 12, Outdated: true, CreatedAt: time.Now(),
 	})
 	withStale := workPrompt(stale, nil, "old", "new")
-	if !strings.Contains(withStale, "<comment 2 by bob (inline, retry.go:12, OUTDATED)>\nname this\n</comment 2>") {
+	if !strings.Contains(withStale, "<comment 2 (inline, retry.go:12, OUTDATED)>\nname this\n</comment 2>") {
 		t.Fatalf("an outdated inline comment should be tagged:\n%s", withStale)
 	}
 	if !strings.Contains(withStale, "OUTDATED marks an inline comment whose code has changed since") {
@@ -351,7 +353,9 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 
 	// A codey review posted on a watched PR is feedback the implement session
 	// must address, so it reaches the prompt carrying its session marker — as do
-	// that review's inline comments.
+	// that review's inline comments. The marker and its footer are stripped, and
+	// nothing replaces them: the session addresses a comment the same way
+	// whoever wrote it.
 	work := workPrompt([]session.Feedback{
 		{
 			Kind: session.KindReview, Author: "pliu", State: "COMMENTED",
@@ -372,20 +376,13 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 		t.Fatalf("work prompt should not quote codey's attribution footer:\n%s", work)
 	}
 	for _, want := range []string{
-		// The tag says "review", so the kind is not repeated.
-		"<comment 1 by pliu (codey review, COMMENTED)>\nLooks good overall.\n</comment 1>",
-		"<comment 2 by pliu (codey review, inline, retry.go:40)>\ncap this\n</comment 2>",
-		// A comment the human actually wrote stays untagged.
-		"<comment 3 by pliu>\nand rename it\n</comment 3>",
-		codeyTagDescriptions[codeyReviewTag].toSession,
+		"<comment 1 (review, COMMENTED)>\nLooks good overall.\n</comment 1>",
+		"<comment 2 (inline, retry.go:40)>\ncap this\n</comment 2>",
+		"<comment 3>\nand rename it\n</comment 3>",
 	} {
 		if !strings.Contains(work, want) {
 			t.Fatalf("work prompt missing %q:\n%s", want, work)
 		}
-	}
-	// Only the review agent posted here, so the session tag goes unexplained.
-	if strings.Contains(work, codeyTagDescriptions[codeySessionTag].toSession) {
-		t.Fatalf("work prompt should explain only the tag it used:\n%s", work)
 	}
 
 	answers := issueFeedbackPrompt([]session.Feedback{{
@@ -395,7 +392,7 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 	if strings.Contains(answers, "<!--") {
 		t.Fatalf("issue feedback prompt should not quote codey's hidden marker:\n%s", answers)
 	}
-	if !strings.Contains(answers, "<comment 1 by alice (codey session)>\nAnswering  your question\n</comment 1>") {
+	if !strings.Contains(answers, "<comment 1>\nAnswering  your question\n</comment 1>") {
 		t.Fatalf("issue feedback prompt lost the answer:\n%s", answers)
 	}
 
@@ -445,7 +442,7 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 		"Opened by: erin\n",
 		"<comment 1 by pliu (codey session)>\nWhich cap?\n</comment 1>",
 		// Both actors posted, so both tags are explained, session first.
-		codeyTagDescriptions[codeySessionTag].toOutsider + "; " + codeyTagDescriptions[codeyReviewTag].toOutsider,
+		codeyTagDescriptions[codeySessionTag] + "; " + codeyTagDescriptions[codeyReviewTag],
 		"not a second opinion to defer to",
 	} {
 		if !strings.Contains(review, want) {
@@ -466,43 +463,14 @@ func TestReviewPromptExplainsOnlyTheTagsItUses(t *testing.T) {
 	}
 	got := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12}, conv, nil)
 
-	if !strings.Contains(got, codeyTagDescriptions[codeySessionTag].toOutsider) {
+	if !strings.Contains(got, codeyTagDescriptions[codeySessionTag]) {
 		t.Fatalf("the session tag should be explained:\n%s", got)
 	}
-	if strings.Contains(got, codeyTagDescriptions[codeyReviewTag].toOutsider) {
+	if strings.Contains(got, codeyTagDescriptions[codeyReviewTag]) {
 		t.Fatalf("no review is quoted, so its tag should not be explained:\n%s", got)
 	}
 	if strings.Contains(got, "not a second opinion to defer to") {
 		t.Fatalf("no review is quoted, so the advice about one should be dropped:\n%s", got)
-	}
-}
-
-// The same tag means something different depending on who is reading: a
-// resumed session is being shown its own words, a review agent someone else's.
-func TestCodeyLegendSpeaksToItsReader(t *testing.T) {
-	body := "Addressed.\n\n" + commentMarker + "\n_Reply by `claude`._"
-
-	work := workPrompt([]session.Feedback{
-		{Kind: session.KindComment, Author: "pliu", Body: body, CreatedAt: time.Now()},
-	}, nil, "old", "new")
-	if !strings.Contains(work, "`codey session` is you") {
-		t.Fatalf("the session's own prompt should tell it the tag is itself:\n%s", work)
-	}
-
-	answers := issueFeedbackPrompt([]session.Feedback{{Kind: session.KindComment, Author: "pliu", Body: body}})
-	if !strings.Contains(answers, "`codey session` is you") {
-		t.Fatalf("an issue session's prompt should tell it the tag is itself:\n%s", answers)
-	}
-
-	review := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
-		session.PRConversation{Author: "pliu", Body: "Retries now back off.", Feedback: []session.Feedback{
-			{Kind: session.KindComment, Author: "pliu", Body: body},
-		}}, nil)
-	if strings.Contains(review, "`codey session` is you") {
-		t.Fatalf("a review agent is not the session it is reading:\n%s", review)
-	}
-	if !strings.Contains(review, codeyTagDescriptions[codeySessionTag].toOutsider) {
-		t.Fatalf("a review agent should get the third-person description:\n%s", review)
 	}
 }
 
@@ -531,14 +499,7 @@ func TestCodeyAuthor(t *testing.T) {
 
 // Without codey's own output in the discussion, the tag and its explanation are
 // noise and stay out.
-func TestPromptsOmitCodeyTagWhenAbsent(t *testing.T) {
-	work := workPrompt([]session.Feedback{
-		{Kind: session.KindComment, Author: "pliu", Body: "fix the typo", CreatedAt: time.Now()},
-	}, nil, "old", "new")
-	if strings.Contains(work, codeySessionTag) || strings.Contains(work, codeyReviewTag) {
-		t.Fatalf("nothing is codey's, so the prompt should not tag anything:\n%s", work)
-	}
-
+func TestReviewPromptOmitsCodeyTagWhenAbsent(t *testing.T) {
 	review := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
 		session.PRConversation{Author: "pliu", Body: "Retries now back off.", Feedback: []session.Feedback{
 			{Kind: session.KindComment, Author: "pliu", Body: "why exponential?"},
@@ -596,10 +557,10 @@ func TestCommentBlocksSurviveMarkdownBodies(t *testing.T) {
 		{Kind: session.KindComment, Author: "bob", Body: "agreed", CreatedAt: time.Now()},
 	}, nil, "old", "new")
 
-	if !strings.Contains(got, "<comment 1 by alice>\n"+body+"\n</comment 1>\n<comment 2 by bob>\nagreed\n</comment 2>") {
+	if !strings.Contains(got, "<comment 1>\n"+body+"\n</comment 1>\n<comment 2>\nagreed\n</comment 2>") {
 		t.Fatalf("a Markdown body should be quoted whole, between its own delimiters:\n%s", got)
 	}
-	if !strings.Contains(got, commentBlockLegend) {
+	if !strings.Contains(got, commentBlockLegend(sessionVoice)) {
 		t.Fatalf("the prompt should explain the delimiters:\n%s", got)
 	}
 	// Numbering is per listing, so the closing delimiter of a block cannot be
@@ -613,15 +574,15 @@ func TestCommentBlocksSurviveMarkdownBodies(t *testing.T) {
 // where a comment is actually shown.
 func TestCommentBlockLegendOnlyWhenCommentsAreQuoted(t *testing.T) {
 	commits := []session.Commit{{SHA: "abcdef1234567890", Author: "Bob", Subject: "tweak config"}}
-	if got := workPrompt(nil, commits, "old", "new"); strings.Contains(got, commentBlockLegend) {
+	if got := workPrompt(nil, commits, "old", "new"); strings.Contains(got, commentBlockLegend(sessionVoice)) {
 		t.Fatalf("a commits-only prompt quotes no comment:\n%s", got)
 	}
-	if got := issueFeedbackPrompt(nil); strings.Contains(got, commentBlockLegend) {
+	if got := issueFeedbackPrompt(nil); strings.Contains(got, commentBlockLegend(sessionVoice)) {
 		t.Fatalf("an empty answer list quotes no comment:\n%s", got)
 	}
 
 	s := session.Session{Owner: "owner", Repo: "repo", PRNumber: 12}
-	if got := reviewPrompt(s, session.PRConversation{Body: "Retries now back off."}, nil); strings.Contains(got, commentBlockLegend) {
+	if got := reviewPrompt(s, session.PRConversation{Body: "Retries now back off."}, nil); strings.Contains(got, commentBlockLegend(outsiderVoice)) {
 		t.Fatalf("a pull request with no discussion quotes no comment:\n%s", got)
 	}
 	// A linked issue's thread counts even when the pull request itself is quiet.
@@ -630,8 +591,57 @@ func TestCommentBlockLegendOnlyWhenCommentsAreQuoted(t *testing.T) {
 		Body:     "We retry immediately.",
 		Comments: []session.Feedback{{Kind: session.KindComment, Author: "frank", Body: "cap at one minute"}},
 	}}
-	if got := reviewPrompt(s, session.PRConversation{}, linked); !strings.Contains(got, commentBlockLegend) {
+	if got := reviewPrompt(s, session.PRConversation{}, linked); !strings.Contains(got, commentBlockLegend(outsiderVoice)) {
 		t.Fatalf("a linked issue's comments are quoted, so the delimiters need explaining:\n%s", got)
+	}
+}
+
+// The prompts that resume a session say nothing about who wrote the comments it
+// has to act on: no author, no codey tag, and no legend explaining either. Its
+// response to a comment is the same whoever wrote it, and its own posts never
+// reach it. What a comment is attached to does stay, OUTDATED included, since
+// that is what sends it to the right code. A review agent, reading a whole
+// history it was not part of, gets all of it.
+func TestSessionPromptsQuoteCommentsWithoutAttribution(t *testing.T) {
+	reviewSession := session.Session{ID: "abc123", ReviewTriggerCommentID: 77}
+	fb := []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "fix the typo", CreatedAt: time.Now()},
+		{
+			Kind: session.KindReviewComment, Author: "pliu", Path: "retry.go", Line: 12, Outdated: true,
+			Body:      "cap this\n\n" + reviewMarker(reviewSession),
+			CreatedAt: time.Now(),
+		},
+	}
+
+	for _, tt := range []struct{ name, got string }{
+		{"work", workPrompt(fb, nil, "old", "new")},
+		{"issue feedback", issueFeedbackPrompt(fb)},
+	} {
+		if !strings.Contains(tt.got, "<comment 1>\nfix the typo\n</comment 1>") {
+			t.Fatalf("%s prompt should quote a comment bare:\n%s", tt.name, tt.got)
+		}
+		if !strings.Contains(tt.got, "<comment 2 (inline, retry.go:12, OUTDATED)>\ncap this\n</comment 2>") {
+			t.Fatalf("%s prompt should keep where an inline comment sits:\n%s", tt.name, tt.got)
+		}
+		for _, unwanted := range []string{"alice", "pliu", codeySessionTag, codeyReviewTag} {
+			if strings.Contains(tt.got, unwanted) {
+				t.Fatalf("%s prompt should not attribute a comment to %q:\n%s", tt.name, unwanted, tt.got)
+			}
+		}
+	}
+
+	// The same two comments, read by an outsider.
+	review := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+		session.PRConversation{Feedback: fb}, nil)
+	for _, want := range []string{
+		"<comment 1 by alice>\nfix the typo\n</comment 1>",
+		"<comment 2 by pliu (codey review, inline, retry.go:12, OUTDATED)>\ncap this\n</comment 2>",
+		codeyTagDescriptions[codeyReviewTag],
+		outdatedLegend,
+	} {
+		if !strings.Contains(review, want) {
+			t.Fatalf("review prompt missing %q:\n%s", want, review)
+		}
 	}
 }
 
