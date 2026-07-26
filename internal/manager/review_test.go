@@ -374,8 +374,8 @@ func TestReviewPromptCarriesPRAndLinkedIssueDiscussion(t *testing.T) {
 			Body:   "Explains the seed better.\n\nCloses #7 and follows up on #2",
 			Feedback: []session.Feedback{
 				{Kind: session.KindComment, Author: "bob", Body: "please mention the defaults"},
-				{ID: 403, Kind: session.KindComment, Author: "codey-bot", Body: "/codey review claude"},
-				{ID: 404, Kind: session.KindComment, Author: "codey-bot", Body: "/codey review"},
+				{Kind: session.KindComment, Author: "codey-bot", Body: "/codey review claude"},
+				{Kind: session.KindComment, Author: "codey-bot", Body: "/codey review"},
 			},
 		},
 		issueConversations: map[int]session.IssueConversation{

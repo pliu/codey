@@ -434,19 +434,6 @@ func writeConversation(b *strings.Builder, heading string, comments []session.Fe
 	}
 }
 
-// withoutReviewTriggerComment removes the exact top-level comment that
-// requested this review. runReviewTask also removes every comment matching the
-// configured trigger; the ID check remains a fallback when configuration has
-// changed since the review session was created.
-func withoutReviewTriggerComment(feedback []session.Feedback, triggerID int64) []session.Feedback {
-	if triggerID == 0 {
-		return feedback
-	}
-	return slices.DeleteFunc(slices.Clone(feedback), func(f session.Feedback) bool {
-		return f.Kind == session.KindComment && f.ID == triggerID
-	})
-}
-
 // reviewPrompt builds the one-shot review task. The agent gets the discussion
 // around the change as well as the change itself — the PR's description and
 // comment history, plus the description and comments of the issues the PR
@@ -454,7 +441,6 @@ func withoutReviewTriggerComment(feedback []session.Feedback, triggerID int64) [
 // on an issue are what tell a reviewer whether the diff is right.
 func reviewPrompt(s session.Session, conv session.PRConversation, linked []session.IssueConversation) string {
 	var b strings.Builder
-	conv.Feedback = withoutReviewTriggerComment(conv.Feedback, s.ReviewTriggerCommentID)
 	b.WriteString("Review this pull request.\n")
 
 	if title := strings.TrimSpace(conv.Title); title != "" {
