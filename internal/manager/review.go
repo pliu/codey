@@ -78,7 +78,7 @@ func (m *Manager) runReviewTask(id string) {
 		fail(err)
 		return
 	}
-	conv.Feedback, _ = splitReviewTriggerFeedback(conv.Feedback, m.cfg.PRReviewTrigger)
+	conv.Feedback = withoutReviewTriggers(conv.Feedback, m.cfg.PRReviewTrigger)
 	prompt := reviewPrompt(s, conv, m.linkedIssues(ctx, prov, s, conv.Body))
 	res, checkpointed, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "review", prompt, "", session.PendingAgentRun{
 		Kind: session.PendingAgentReview, OriginalPrompt: prompt, HeadSHA: headSHA,
@@ -223,10 +223,6 @@ func (m *Manager) linkedIssues(ctx context.Context, prov hosting.Provider, s ses
 		out = append(out, conv)
 	}
 	return out
-}
-
-func reviewMarker(s session.Session) string {
-	return fmt.Sprintf("<!-- codey review session: %s trigger_comment: %d -->", s.ID, s.ReviewTriggerCommentID)
 }
 
 // pollReviewTriggers scans each provider's event feed for trigger comments by
@@ -409,51 +405,29 @@ func parseReviewResult(raw string) (session.Review, error) {
 }
 
 // embeddedStructuredReview finds a complete JSON object inside an otherwise
-// non-JSON agent response. Braces inside JSON strings are ignored. Recovered
-// objects must contain a field from the requested review schema, preventing a
-// stray object in the surrounding explanation from being treated as a review.
+// non-JSON agent response. Every "{" is tried as the start of one, and the
+// decoder reads exactly one value from there and ignores whatever follows, so
+// braces inside strings and trailing prose take care of themselves. A recovered
+// object must carry a field from the requested review schema, so a stray object
+// in the surrounding explanation is not mistaken for a review.
 func embeddedStructuredReview(raw string) (structuredReview, bool) {
 	for start := 0; start < len(raw); start++ {
-		if raw[start] != '{' {
+		next := strings.IndexByte(raw[start:], '{')
+		if next < 0 {
+			break
+		}
+		start += next
+
+		var object json.RawMessage
+		if json.NewDecoder(strings.NewReader(raw[start:])).Decode(&object) != nil {
 			continue
 		}
-		depth := 0
-		inString := false
-		escaped := false
-		for end := start; end < len(raw); end++ {
-			ch := raw[end]
-			if inString {
-				if escaped {
-					escaped = false
-					continue
-				}
-				switch ch {
-				case '\\':
-					escaped = true
-				case '"':
-					inString = false
-				}
-				continue
-			}
-			switch ch {
-			case '"':
-				inString = true
-			case '{':
-				depth++
-			case '}':
-				depth--
-				if depth == 0 {
-					candidate := []byte(raw[start : end+1])
-					var fields map[string]json.RawMessage
-					var sr structuredReview
-					if json.Unmarshal(candidate, &fields) == nil &&
-						(fields["summary"] != nil || fields["comments"] != nil) &&
-						json.Unmarshal(candidate, &sr) == nil {
-						return sr, true
-					}
-					end = len(raw)
-				}
-			}
+		var fields map[string]json.RawMessage
+		var sr structuredReview
+		if json.Unmarshal(object, &fields) == nil &&
+			(fields["summary"] != nil || fields["comments"] != nil) &&
+			json.Unmarshal(object, &sr) == nil {
+			return sr, true
 		}
 	}
 	return structuredReview{}, false
@@ -489,14 +463,7 @@ func validateReview(r session.Review, diffLines map[string]map[int]bool) session
 		b.WriteString(strings.TrimSpace(r.Body))
 		b.WriteString("\n\nUnplaced inline comments:\n")
 		for _, c := range unplaced {
-			loc := c.Path
-			if c.Line > 0 {
-				loc = fmt.Sprintf("%s:%d", loc, c.Line)
-			}
-			if loc == "" {
-				loc = "unknown location"
-			}
-			fmt.Fprintf(&b, "- %s: %s\n", loc, c.Body)
+			fmt.Fprintf(&b, "- %s: %s\n", commentLocation(c.Path, c.Line), c.Body)
 		}
 		r.Body = strings.TrimSpace(b.String())
 	}

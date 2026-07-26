@@ -12,6 +12,9 @@
 //   - issues.go: label-driven issue sessions.
 //   - review.go: one-shot PR review sessions triggered by comments.
 //   - prompts.go: the prompt templates sent to coding agents.
+//   - quoting.go: how a comment history is rendered into those prompts.
+//   - markers.go: the markers and footers codey stamps its own posts with, and
+//     the filtering and stripping that read them back.
 package manager
 
 import (
@@ -38,10 +41,6 @@ import (
 	"github.com/pliu/codey/internal/textutil"
 	"github.com/pliu/go-utils/set"
 )
-
-// commentMarker tags every comment/PR body codey posts, so the poller can
-// ignore its own output even if author matching fails.
-const commentMarker = "<!-- codey -->"
 
 type Config struct {
 	WorkspaceDir         string
@@ -125,41 +124,6 @@ func (m *Manager) agentName(s session.Session) string {
 		return s.Agent
 	}
 	return m.agents.Default()
-}
-
-// agentReplyBody formats an agent-authored issue or PR conversation reply.
-// Naming the agent in the visible footer makes the author clear when sessions
-// are distributed across multiple providers. The marker remains in every
-// reply so the poller can filter codey's own comments.
-func (m *Manager) agentReplyBody(s session.Session, body string) string {
-	return fmt.Sprintf("%s\n\n%s\n_Reply by `%s`._", body, commentMarker, m.agentName(s))
-}
-
-// agentPRBody formats the pull request description from the agent's final
-// message. Like agentReplyBody, it names the agent so the PR conversation
-// (whose first post is the description) shows who implemented the change.
-func (m *Manager) agentPRBody(s session.Session, body, footer string) string {
-	return fmt.Sprintf("%s\n\n%s\n_%s via `%s`._", body, commentMarker, footer, m.agentName(s))
-}
-
-// agentReviewBody formats the conversation-level summary of a one-shot pull
-// request review. The visible footer identifies which agent performed the
-// review, while the hidden marker preserves restart-safe deduplication.
-// The review marker deliberately does not contain commentMarker: a review
-// posted on a codey-managed PR is meant to be picked up by that PR's implement
-// session as feedback to address, not filtered out as codey's own output.
-func (m *Manager) agentReviewBody(s session.Session, body string) string {
-	return fmt.Sprintf("%s\n\n%s\n_Review by `%s`._", strings.TrimSpace(body), reviewMarker(s), m.agentName(s))
-}
-
-// agentReviewCommentBody stamps one inline comment of a review with the same
-// session marker its summary carries, so a session that later quotes the
-// comment can attribute it to codey rather than to the human whose account it
-// was posted under. It carries no visible footer: the comments hang off a
-// review whose summary already names the agent, and repeating that on every
-// line would bury the review itself.
-func (m *Manager) agentReviewCommentBody(s session.Session, body string) string {
-	return fmt.Sprintf("%s\n\n%s", strings.TrimSpace(body), reviewMarker(s))
 }
 
 // availableAgents returns the agents that can take work right now: discovered
@@ -788,19 +752,6 @@ func commitIfDirty(workdir, message, baseRef string) (ahead int, err error) {
 		}
 	}
 	return gitops.AheadCount(workdir, baseRef)
-}
-
-// withoutCodeyComments drops feedback that carries codey's own marker so the
-// poller never treats its replies as user activity.
-func withoutCodeyComments(all []session.Feedback) []session.Feedback {
-	var out []session.Feedback
-	for _, f := range all {
-		if strings.Contains(f.Body, commentMarker) {
-			continue
-		}
-		out = append(out, f)
-	}
-	return out
 }
 
 // feedbackFromAllowedUsers partitions PR feedback by its author allowlist.

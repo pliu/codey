@@ -474,29 +474,6 @@ func TestReviewPromptExplainsOnlyTheTagsItUses(t *testing.T) {
 	}
 }
 
-func TestCodeyAuthor(t *testing.T) {
-	s := session.Session{ID: "abc123", ReviewTriggerCommentID: 77}
-	for _, tt := range []struct {
-		name, body, want string
-	}{
-		{"a human comment", "please cap this", ""},
-		{"an unrelated html comment", "a <!-- note --> b", ""},
-		{"a session reply", "done\n\n" + commentMarker + "\n_Reply by `claude`._", codeySessionTag},
-		{"a review summary", "ok\n\n" + reviewMarker(s) + "\n_Review by `claude`._", codeyReviewTag},
-		{"a review's inline comment", "cap this\n\n" + reviewMarker(s), codeyReviewTag},
-		// commentMarker is on everything a session posts and never on a review,
-		// so it decides when a body somehow carries both.
-		{"both markers", "quoted\n\n" + reviewMarker(s) + "\n\n" + commentMarker, codeySessionTag},
-		{"an unrecognized codey marker", "hm\n\n<!-- codey future thing -->", codeySessionTag},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := codeyAuthor(tt.body); got != tt.want {
-				t.Fatalf("codeyAuthor(%q) = %q, want %q", tt.body, got, tt.want)
-			}
-		})
-	}
-}
-
 // Without codey's own output in the discussion, the tag and its explanation are
 // noise and stay out.
 func TestReviewPromptOmitsCodeyTagWhenAbsent(t *testing.T) {
@@ -514,36 +491,6 @@ func TestReviewPromptOmitsCodeyTagWhenAbsent(t *testing.T) {
 	}
 	if !strings.Contains(review, "Opened by: pliu\n") {
 		t.Fatalf("an untagged author should render bare:\n%s", review)
-	}
-}
-
-func TestStripCodeyStamps(t *testing.T) {
-	for _, tt := range []struct {
-		name, in, want string
-	}{
-		{"no marker is untouched", "plain body", "plain body"},
-		{"unrelated html comment stays", "a <!-- note --> b", "a <!-- note --> b"},
-		{"marker-shaped word is not a marker", "<!-- codeyish -->", "<!-- codeyish -->"},
-		{"comment marker and its footer", "done\n\n<!-- codey -->\n_Reply by `claude`._", "done\n\n"},
-		{"pull request footer", "shipped\n\n<!-- codey -->\n_Opened by codey session `abc` via `codex`._", "shipped\n\n"},
-		{"review marker and its footer", "ok\n\n<!-- codey review session: x trigger_comment: 1 -->\n_Review by `claude`._", "ok\n\n"},
-		{"review marker without a footer", "ok\n\n<!-- codey review session: x trigger_comment: 1 -->", "ok\n\n"},
-		{"carriage returns from the host", "done\r\n\r\n<!-- codey -->\r\n_Reply by `claude`._", "done\r\n\r\n"},
-		{"body that is only a marker and footer", "<!-- codey -->\n_Reply by `claude`._", ""},
-		// An italic line the author wrote is theirs, not codey's footer: only the
-		// one directly after a marker goes.
-		{"italics elsewhere stay", "_emphatically_ done\n\n<!-- codey -->\n_Reply by `claude`._", "_emphatically_ done\n\n"},
-		{"italics after prose stay", "done\n\n_and tested_", "done\n\n_and tested_"},
-		// Only a whole italic line counts as a footer: a line that merely starts
-		// with emphasis is the author's prose and is kept.
-		{"prose after a marker stays", "done\n\n<!-- codey -->\n_almost_ a footer", "done\n\n_almost_ a footer"},
-		{"footer followed by more prose", "done\n\n<!-- codey -->\n_Reply by `claude`._\nps: also fixed the test", "done\n\nps: also fixed the test"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := stripCodeyStamps(tt.in); got != tt.want {
-				t.Fatalf("stripCodeyStamps(%q) = %q, want %q", tt.in, got, tt.want)
-			}
-		})
 	}
 }
 
@@ -645,49 +592,6 @@ func TestSessionPromptsQuoteCommentsWithoutAttribution(t *testing.T) {
 	}
 }
 
-// --- issue-driven sessions -------------------------------------------------
-
-// The issue's title is usually where the request lives, so it belongs in the
-// task the agent is given (and, through it, in the commit and PR title).
-func TestIssueTask(t *testing.T) {
-	for _, tt := range []struct {
-		name, title, description, want string
-	}{
-		{"title and description", "Crash on empty config", "It panics.", "Crash on empty config\n\nIt panics."},
-		{"description only", "", "It panics.", "It panics."},
-		{"title only", "Crash on empty config", "", "Crash on empty config"},
-		{"surrounding whitespace", "  Crash  \n", "\n It panics. ", "Crash\n\nIt panics."},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := issueTask(tt.title, tt.description); got != tt.want {
-				t.Fatalf("issueTask(%q, %q) = %q, want %q", tt.title, tt.description, got, tt.want)
-			}
-		})
-	}
-}
-
-// The commit and PR title come off the front of the task, which is why
-// issueTask puts the issue's title there.
-func TestIssueChangeTitle(t *testing.T) {
-	s := session.Session{IssueNumber: 7, Prompt: issueTask("Crash on empty config", "It panics.")}
-	if got := issueChangeTitle(s); got != "Crash on empty config" {
-		t.Fatalf("issueChangeTitle = %q, want the issue title", got)
-	}
-
-	// An issue with no title falls back to its description rather than to the
-	// blank title a bare title+"\n\n"+body concatenation would produce.
-	s.Prompt = issueTask("", "It panics.")
-	if got := issueChangeTitle(s); got != "It panics." {
-		t.Fatalf("issueChangeTitle = %q, want the description", got)
-	}
-
-	// Nothing to derive from at all still names the issue it is addressing.
-	s.Prompt = ""
-	if got := issueChangeTitle(s); got != "Address issue #7" {
-		t.Fatalf("issueChangeTitle = %q, want the issue-number fallback", got)
-	}
-}
-
 // Every message codey posts was written by an agent and is read by agents, so
 // each prompt that produces one - a pull request description, an issue comment,
 // a reply, a review - tells the agent what to leave out of it. A prompt that
@@ -706,6 +610,29 @@ func TestPostedMessagePromptsSuppressFiller(t *testing.T) {
 		if !strings.Contains(got, outputStyle) {
 			t.Fatalf("%s prompt does not say to leave out filler:\n%s", name, got)
 		}
+	}
+}
+
+// A comment handed to a session is an argument, not an order: the session has
+// just read the code closely enough to know when one is wrong, and a change
+// made against its own judgment helps nobody. Every prompt that hands it
+// comments says so.
+func TestResumedPromptsAskForJudgmentNotCompliance(t *testing.T) {
+	comments := []session.Feedback{{Kind: session.KindComment, Author: "alice", Body: "drop the retry cap"}}
+	for name, got := range map[string]string{
+		"work":           workPrompt(comments, nil, "old", "new"),
+		"issue feedback": issueFeedbackPrompt(comments),
+	} {
+		if !strings.Contains(got, feedbackJudgment) {
+			t.Fatalf("%s prompt does not ask the session to weigh comments on their merits:\n%s", name, got)
+		}
+	}
+
+	// With no comments to weigh, the rule has nothing to apply to: a work unit
+	// reviewing only new commits is not being handed anyone's feedback.
+	commits := []session.Commit{{SHA: "abcdef1234567890", Author: "Bob", Subject: "tweak config"}}
+	if got := workPrompt(nil, commits, "old", "new"); strings.Contains(got, feedbackJudgment) {
+		t.Fatalf("a commits-only prompt quotes no comment to weigh:\n%s", got)
 	}
 }
 

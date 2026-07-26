@@ -740,7 +740,7 @@ func TestReviewTriggerStrippedFromMixedFeedbackPrompt(t *testing.T) {
 	}
 }
 
-func TestSplitReviewTriggerFeedback(t *testing.T) {
+func TestWithoutReviewTriggers(t *testing.T) {
 	in := []session.Feedback{
 		{Kind: session.KindComment, Body: "fix the bug"},
 		{Kind: session.KindComment, Body: "/codey review"},
@@ -748,20 +748,15 @@ func TestSplitReviewTriggerFeedback(t *testing.T) {
 		{Kind: session.KindReviewComment, Body: "/codey review", Path: "a.go", Line: 1},
 		{Kind: session.KindComment, Body: "/codey reviewer"}, // not a match (no space after trigger)
 	}
-	actionable, triggers := splitReviewTriggerFeedback(in, "/codey review")
-	if len(triggers) != 2 {
-		t.Fatalf("triggers = %d, want 2: %+v", len(triggers), triggers)
-	}
-	if len(actionable) != 3 {
-		t.Fatalf("actionable = %d, want 3: %+v", len(actionable), actionable)
+	// Only the two top-level triggers go: an inline comment is not a trigger
+	// wherever it points, and "/codey reviewer" is a different command.
+	if got := withoutReviewTriggers(in, "/codey review"); len(got) != 3 {
+		t.Fatalf("kept %d of %d comments, want 3: %+v", len(got), len(in), got)
 	}
 	// Default trigger when config is empty.
-	_, triggers = splitReviewTriggerFeedback(
-		[]session.Feedback{{Kind: session.KindComment, Body: "/codey review"}},
-		"",
-	)
-	if len(triggers) != 1 {
-		t.Fatalf("empty config should still strip /codey review, got %d", len(triggers))
+	bare := []session.Feedback{{Kind: session.KindComment, Body: "/codey review"}}
+	if got := withoutReviewTriggers(bare, ""); len(got) != 0 {
+		t.Fatalf("empty config should still strip /codey review, got %+v", got)
 	}
 }
 

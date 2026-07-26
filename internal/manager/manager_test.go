@@ -893,18 +893,6 @@ func TestRerunPropagatesResumeUpdateError(t *testing.T) {
 	}
 }
 
-func TestWithoutCodeyComments(t *testing.T) {
-	in := []session.Feedback{
-		{Author: "alice", Body: "please fix"},
-		{Author: "codey", Body: "done\n\n" + commentMarker},
-		{Author: "bob", Body: "also this"},
-	}
-	got := withoutCodeyComments(in)
-	if len(got) != 2 || got[0].Author != "alice" || got[1].Author != "bob" {
-		t.Fatalf("withoutCodeyComments = %+v", got)
-	}
-}
-
 func stringSet(items ...string) *set.Set[string] {
 	out := set.NewSet[string]()
 	for _, item := range items {
@@ -1151,69 +1139,6 @@ func TestPickAgentHonorsDiscovery(t *testing.T) {
 	m.randIntn = func(int) int { t.Fatal("randIntn must not be called when nothing is discovered"); return 0 }
 	if got := m.pickAgent(""); got != "claude" {
 		t.Fatalf("nothing discovered fallback: got %q, want claude (default)", got)
-	}
-}
-
-func TestAgentReplyBodyNamesResolvedAgent(t *testing.T) {
-	m, _ := newTestManager(t, &fakeProvider{})
-
-	for _, tt := range []struct {
-		name string
-		s    session.Session
-		want string
-	}{
-		{name: "selected agent", s: session.Session{Agent: "codex"}, want: "Reply by `codex`"},
-		{name: "legacy session uses default", s: session.Session{}, want: "Reply by `claude`"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			got := m.agentReplyBody(tt.s, "Done.")
-			if !strings.Contains(got, tt.want) {
-				t.Fatalf("agent reply = %q, want it to contain %q", got, tt.want)
-			}
-			if !strings.Contains(got, commentMarker) {
-				t.Fatalf("agent reply missing marker: %q", got)
-			}
-		})
-	}
-}
-
-func TestAgentPRBodyNamesResolvedAgent(t *testing.T) {
-	m, _ := newTestManager(t, &fakeProvider{})
-	got := m.agentPRBody(session.Session{Agent: "codex", ID: "abc"}, "Implemented the feature.", "Opened by codey session `abc`")
-	if !strings.Contains(got, "Implemented the feature.") {
-		t.Fatalf("missing description: %q", got)
-	}
-	if !strings.Contains(got, commentMarker) {
-		t.Fatalf("missing marker: %q", got)
-	}
-	if !strings.Contains(got, "Opened by codey session `abc` via `codex`") {
-		t.Fatalf("PR body should name the agent: %q", got)
-	}
-}
-
-func TestAgentReviewBodyNamesResolvedAgent(t *testing.T) {
-	m, _ := newTestManager(t, &fakeProvider{})
-
-	for _, tt := range []struct {
-		name string
-		s    session.Session
-		want string
-	}{
-		{name: "selected agent", s: session.Session{ID: "review-1", Agent: "grok", ReviewTriggerCommentID: 123}, want: "Review by `grok`"},
-		{name: "legacy session uses default", s: session.Session{ID: "review-2", ReviewTriggerCommentID: 456}, want: "Review by `claude`"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			got := m.agentReviewBody(tt.s, "Looks good. ")
-			if !strings.Contains(got, "Looks good.") {
-				t.Fatalf("missing review summary: %q", got)
-			}
-			if !strings.Contains(got, reviewMarker(tt.s)) {
-				t.Fatalf("review missing marker: %q", got)
-			}
-			if !strings.Contains(got, tt.want) {
-				t.Fatalf("review body = %q, want it to contain %q", got, tt.want)
-			}
-		})
 	}
 }
 
