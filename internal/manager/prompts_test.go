@@ -94,7 +94,7 @@ func TestWorkPromptSections(t *testing.T) {
 		Path: "retry.go", Line: 12, Outdated: true, CreatedAt: time.Now(),
 	})
 	withStale := workPrompt(stale, nil, "old", "new")
-	if !strings.Contains(withStale, "<comment 2 by bob (inline, retry.go:12, OUTDATED)>\nname this\n</comment 2>") {
+	if !strings.Contains(withStale, "<comment 2 (inline, retry.go:12, OUTDATED)>\nname this\n</comment 2>") {
 		t.Fatalf("an outdated inline comment should be tagged:\n%s", withStale)
 	}
 	if !strings.Contains(withStale, "OUTDATED marks an inline comment whose code has changed since") {
@@ -373,10 +373,10 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 	}
 	for _, want := range []string{
 		// The tag says "review", so the kind is not repeated.
-		"<comment 1 by pliu (codey review, COMMENTED)>\nLooks good overall.\n</comment 1>",
-		"<comment 2 by pliu (codey review, inline, retry.go:40)>\ncap this\n</comment 2>",
+		"<comment 1 (codey review, COMMENTED)>\nLooks good overall.\n</comment 1>",
+		"<comment 2 (codey review, inline, retry.go:40)>\ncap this\n</comment 2>",
 		// A comment the human actually wrote stays untagged.
-		"<comment 3 by pliu>\nand rename it\n</comment 3>",
+		"<comment 3>\nand rename it\n</comment 3>",
 		codeyTagDescriptions[codeyReviewTag].toSession,
 	} {
 		if !strings.Contains(work, want) {
@@ -395,7 +395,7 @@ func TestPromptsStripCodeyMarkersAndTagAuthorship(t *testing.T) {
 	if strings.Contains(answers, "<!--") {
 		t.Fatalf("issue feedback prompt should not quote codey's hidden marker:\n%s", answers)
 	}
-	if !strings.Contains(answers, "<comment 1 by alice (codey session)>\nAnswering  your question\n</comment 1>") {
+	if !strings.Contains(answers, "<comment 1 (codey session)>\nAnswering  your question\n</comment 1>") {
 		t.Fatalf("issue feedback prompt lost the answer:\n%s", answers)
 	}
 
@@ -596,10 +596,10 @@ func TestCommentBlocksSurviveMarkdownBodies(t *testing.T) {
 		{Kind: session.KindComment, Author: "bob", Body: "agreed", CreatedAt: time.Now()},
 	}, nil, "old", "new")
 
-	if !strings.Contains(got, "<comment 1 by alice>\n"+body+"\n</comment 1>\n<comment 2 by bob>\nagreed\n</comment 2>") {
+	if !strings.Contains(got, "<comment 1>\n"+body+"\n</comment 1>\n<comment 2>\nagreed\n</comment 2>") {
 		t.Fatalf("a Markdown body should be quoted whole, between its own delimiters:\n%s", got)
 	}
-	if !strings.Contains(got, commentBlockLegend) {
+	if !strings.Contains(got, commentBlockLegend(sessionVoice)) {
 		t.Fatalf("the prompt should explain the delimiters:\n%s", got)
 	}
 	// Numbering is per listing, so the closing delimiter of a block cannot be
@@ -613,15 +613,15 @@ func TestCommentBlocksSurviveMarkdownBodies(t *testing.T) {
 // where a comment is actually shown.
 func TestCommentBlockLegendOnlyWhenCommentsAreQuoted(t *testing.T) {
 	commits := []session.Commit{{SHA: "abcdef1234567890", Author: "Bob", Subject: "tweak config"}}
-	if got := workPrompt(nil, commits, "old", "new"); strings.Contains(got, commentBlockLegend) {
+	if got := workPrompt(nil, commits, "old", "new"); strings.Contains(got, commentBlockLegend(sessionVoice)) {
 		t.Fatalf("a commits-only prompt quotes no comment:\n%s", got)
 	}
-	if got := issueFeedbackPrompt(nil); strings.Contains(got, commentBlockLegend) {
+	if got := issueFeedbackPrompt(nil); strings.Contains(got, commentBlockLegend(sessionVoice)) {
 		t.Fatalf("an empty answer list quotes no comment:\n%s", got)
 	}
 
 	s := session.Session{Owner: "owner", Repo: "repo", PRNumber: 12}
-	if got := reviewPrompt(s, session.PRConversation{Body: "Retries now back off."}, nil); strings.Contains(got, commentBlockLegend) {
+	if got := reviewPrompt(s, session.PRConversation{Body: "Retries now back off."}, nil); strings.Contains(got, commentBlockLegend(outsiderVoice)) {
 		t.Fatalf("a pull request with no discussion quotes no comment:\n%s", got)
 	}
 	// A linked issue's thread counts even when the pull request itself is quiet.
@@ -630,8 +630,35 @@ func TestCommentBlockLegendOnlyWhenCommentsAreQuoted(t *testing.T) {
 		Body:     "We retry immediately.",
 		Comments: []session.Feedback{{Kind: session.KindComment, Author: "frank", Body: "cap at one minute"}},
 	}}
-	if got := reviewPrompt(s, session.PRConversation{}, linked); !strings.Contains(got, commentBlockLegend) {
+	if got := reviewPrompt(s, session.PRConversation{}, linked); !strings.Contains(got, commentBlockLegend(outsiderVoice)) {
 		t.Fatalf("a linked issue's comments are quoted, so the delimiters need explaining:\n%s", got)
+	}
+}
+
+// Who wrote a comment is a reviewer's concern, not a working session's. The
+// session does the same thing with a comment whoever wrote it, its own posts
+// never reach it, and the tag - not the login, which is shared - is what marks
+// the ones codey posted. A review agent, reading a discussion it was not part
+// of, does need to follow who asked what.
+func TestOnlyTheReviewPromptNamesCommentAuthors(t *testing.T) {
+	fb := []session.Feedback{{Kind: session.KindComment, Author: "alice", Body: "fix the typo", CreatedAt: time.Now()}}
+
+	for _, tt := range []struct{ name, got string }{
+		{"work", workPrompt(fb, nil, "old", "new")},
+		{"issue feedback", issueFeedbackPrompt(fb)},
+	} {
+		if strings.Contains(tt.got, "alice") {
+			t.Fatalf("%s prompt should not name a comment's author:\n%s", tt.name, tt.got)
+		}
+		if !strings.Contains(tt.got, "<comment 1>\nfix the typo\n</comment 1>") {
+			t.Fatalf("%s prompt should quote the comment without an author:\n%s", tt.name, tt.got)
+		}
+	}
+
+	review := reviewPrompt(session.Session{Owner: "owner", Repo: "repo", PRNumber: 12},
+		session.PRConversation{Feedback: fb}, nil)
+	if !strings.Contains(review, "<comment 1 by alice>\nfix the typo\n</comment 1>") {
+		t.Fatalf("a review agent reads a discussion between named parties:\n%s", review)
 	}
 }
 
