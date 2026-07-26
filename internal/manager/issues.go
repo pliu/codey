@@ -241,8 +241,8 @@ func (m *Manager) runIssueTurnTask(ctx context.Context, prov hosting.Provider, s
 		m.finishWatchTask(s, "issue turn", err)
 		return
 	}
-	_, err = m.handleIssueTurn(ctx, prov, s, func(s session.Session) string {
-		return issueFeedbackPrompt(s, answers)
+	_, err = m.handleIssueTurn(ctx, prov, s, func(session.Session) string {
+		return issueFeedbackPrompt(answers)
 	}, answers)
 	if err != nil {
 		if cur, ok, _ := m.store.Get(s.ID); !ok || (cur.PendingDelivery == nil && cur.PendingAgentRun == nil) {

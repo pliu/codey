@@ -137,8 +137,8 @@ func TestIssueClarifyThenImplement(t *testing.T) {
 	if !strings.Contains(firstPrompt, "please add it") || !strings.Contains(firstPrompt, "Add a --verbose flag") || !strings.Contains(firstPrompt, "CLARIFICATION") {
 		t.Fatalf("issue prompt wrong:\n%s", firstPrompt)
 	}
-	if !strings.Contains(firstPrompt, "resolve issue owner/repo#7") {
-		t.Fatalf("issue prompt should name the issue:\n%s", firstPrompt)
+	if !strings.Contains(firstPrompt, "branched from main") {
+		t.Fatalf("issue prompt should name the base branch resolved by the clone:\n%s", firstPrompt)
 	}
 	if len(fake.posted) != 1 || !strings.Contains(fake.posted[0], "What should --verbose default to?") {
 		t.Fatalf("clarifying question not posted to issue: %v", fake.posted)

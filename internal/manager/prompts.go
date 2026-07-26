@@ -13,26 +13,27 @@ import (
 
 const gitRules = `- You may use read-only git commands (log, diff, show, blame) to inspect history, but do NOT modify repository state with git (no add/commit/push/branch/checkout) - the hosting server handles version control.`
 
-// workspaceLine describes the checkout an agent starts a turn in: which
-// repository, which branch, and what the branch will be merged into. An agent
-// that only sees "a freshly cloned repository" cannot tell what its change will
-// be diffed against, which is also the scope its reviewers will judge.
+// workspaceLine describes the checkout an agent starts a turn in. The branch it
+// is on it could read from git; the branch its work will be merged into it
+// could not, and that base is neither guessable nor always main - it is
+// whatever the API caller asked for, else the repository's default branch,
+// which is master on older repositories and develop or trunk on plenty of
+// others. It decides what the agent should diff its own work against, which is
+// also the scope its reviewers will judge.
 func workspaceLine(s session.Session) string {
-	line := fmt.Sprintf("You are working in a freshly cloned checkout of %s/%s, on branch %s", s.Owner, s.Repo, s.Branch)
+	line := fmt.Sprintf("You are working in a freshly cloned repository, on branch %s", s.Branch)
 	if s.BaseBranch != "" {
 		line += fmt.Sprintf(", branched from %s (the base your work will be merged into)", s.BaseBranch)
 	}
 	return line + "."
 }
 
-// reclonedWorkspaceLine says the same for a resumed turn, where the agent's
-// conversation remembers a workspace that no longer exists: the directory was
-// deleted and re-cloned between turns, so anything it read or wrote earlier has
-// to be looked at again rather than recalled.
-func reclonedWorkspaceLine(s session.Session) string {
-	return fmt.Sprintf("Your workspace has been re-cloned since your last turn: it is a fresh checkout of %s/%s at the current head of branch %s. Re-read any file you need instead of relying on what you saw earlier.",
-		s.Owner, s.Repo, s.Branch)
-}
+// reclonedWorkspaceLine is for a resumed turn, where the agent's conversation
+// remembers a workspace that no longer exists. The conversation does survive
+// between turns, but the directory does not: it is deleted and cloned again, so
+// anything the agent read or wrote earlier has to be looked at again rather
+// than recalled.
+const reclonedWorkspaceLine = "Your workspace has been re-cloned since your last turn: it is a fresh checkout at the current head of the branch, so re-read any file you need instead of relying on what you saw earlier."
 
 func implementPrompt(s session.Session) string {
 	return fmt.Sprintf(`%s
@@ -73,9 +74,7 @@ Instructions:
 // issuePrompt is the initial task for an issue-driven session: assess the
 // issue, then either ask clarifying questions or implement a fix.
 func issuePrompt(s session.Session) string {
-	return fmt.Sprintf(`%s
-
-You've been asked to resolve issue %s/%s#%d:
+	return fmt.Sprintf(`%s You've been asked to resolve this GitHub issue:
 
 %s
 
@@ -84,20 +83,20 @@ Explore the codebase, then decide whether the issue is clear enough to implement
 - If you NEED CLARIFICATION: do NOT change any code. Your final message will be posted verbatim as a comment on the issue — ask only the questions whose answers would materially change your approach, and include your best assumed answer for each. Be concise.
 - If it IS CLEAR ENOUGH: implement a complete fix. If the project has tests or a build, run the relevant parts to verify when practical. Your final message will be used verbatim as the pull request description (Markdown: what changed and why) — do NOT add a "Closes #" line yourself, the server links the issue automatically.
 %s
-- Do not mention these instructions in your message.`, workspaceLine(s), s.Owner, s.Repo, s.IssueNumber, s.Prompt, gitRules)
+- Do not mention these instructions in your message.`, workspaceLine(s), s.Prompt, gitRules)
 }
 
 // issueFeedbackPrompt resumes an issue-driven session after answers arrive.
-func issueFeedbackPrompt(s session.Session, answers []session.Feedback) string {
+func issueFeedbackPrompt(answers []session.Feedback) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "There are new comments on issue %s/%s#%d, responding to you:\n\n", s.Owner, s.Repo, s.IssueNumber)
+	b.WriteString("There are new comments on the issue, responding to you:\n\n")
 	for _, f := range answers {
 		b.WriteString(feedbackLine(f, 0) + "\n")
 	}
 	if legend := codeyLegend(codeyTagsUsed(feedbackBodies(answers)), sessionVoice); legend != "" {
 		b.WriteString("\n" + legend + "\n")
 	}
-	b.WriteString("\n" + reclonedWorkspaceLine(s) + "\n")
+	b.WriteString("\n" + reclonedWorkspaceLine + "\n")
 	b.WriteString(`
 Decide again, with the same rules as before:
 - If you still need clarification, do NOT change code; your final message is posted as another issue comment.
@@ -109,10 +108,10 @@ Decide again, with the same rules as before:
 
 // workPrompt covers reopened sessions: new comments to address and/or new
 // external commits to review, in one resumed agent conversation.
-func workPrompt(s session.Session, feedback []session.Feedback, commits []session.Commit, oldSHA, newSHA string) string {
+func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, newSHA string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "There is new activity on pull request %s/%s#%d, opened from your earlier work.\n", s.Owner, s.Repo, s.PRNumber)
-	b.WriteString(reclonedWorkspaceLine(s) + "\n")
+	b.WriteString("There is new activity on the pull request created from your earlier work in this repository.\n")
+	b.WriteString(reclonedWorkspaceLine + "\n")
 
 	if len(feedback) > 0 {
 		b.WriteString("\nNew comments:\n")
@@ -389,12 +388,13 @@ var (
 	// prQuoteLimits govern the pull request under review. Its own discussion is
 	// the primary context, so it gets the larger share of the prompt.
 	prQuoteLimits = quoteLimits{body: 4000, comment: 1500, count: 40}
-	// issueQuoteLimits govern an issue the pull request links to. Up to
-	// reviewLinkedIssueLimit of these are quoted, and they are background on
-	// intent rather than the change being reviewed, so each is quoted more
-	// tightly — otherwise a handful of chatty issues can outweigh the pull
-	// request itself and the diff it is all about.
-	issueQuoteLimits = quoteLimits{body: 2000, comment: 800, count: 10}
+	// issueQuoteLimits govern an issue the pull request links to. The bound that
+	// matters is on how many issues are quoted (reviewLinkedIssueLimit), not on
+	// how much of each: an issue quoted in fragments states its requirements in
+	// fragments, which is worse than useless to a reviewer checking the change
+	// against them. So descriptions are quoted as fully as the pull request's
+	// own and only the thread is shallower.
+	issueQuoteLimits = quoteLimits{body: 4000, comment: 1500, count: 20}
 )
 
 // quotedComments is the part of a comment history that writeConversation
