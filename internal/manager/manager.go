@@ -6,8 +6,9 @@
 // session ID, so context carries across work units and server restarts.
 //
 // The package is split by concern:
-//   - manager.go: shared state, session creation, the initial implement task,
-//     and manual lifecycle operations (rerun, close, startup recovery).
+//   - manager.go: shared state, session creation, and manual lifecycle
+//     operations (rerun, close, startup recovery).
+//   - initial.go: a session's first turn - workspace, agent, pull request.
 //   - poll.go: the poll loop and the PR work unit (comments/commits -> reply).
 //   - issues.go: label-driven issue sessions.
 //   - review.go: one-shot PR review sessions triggered by comments.
@@ -483,12 +484,6 @@ func (m *Manager) startFreshSession(id string) {
 	m.startInitial(id)
 }
 
-// startInitial launches the initial implement-and-open-PR task for a pending
-// session (status working, no PR yet).
-func (m *Manager) startInitial(id string) {
-	m.launch(id, true, nil, m.runInitialTask)
-}
-
 // failTask counts one failed attempt at a session's task. Until the configured
 // MaxConsecutiveErrors threshold is reached, the session is left pending and
 // the poll loop relaunches it. At the threshold it flips to error and emits an
@@ -519,187 +514,6 @@ func (m *Manager) failTask(ctx context.Context, id, kind, eventTitle string, err
 	if cur, ok, _ := m.store.Get(id); ok {
 		m.emit(ctx, cur, session.EventError, eventTitle, gitops.RedactToken(err.Error()))
 	}
-}
-
-// runInitialTask clones the repo, has the coding agent implement the feature,
-// commits, pushes, opens the PR, then releases the workspace and starts watching.
-func (m *Manager) runInitialTask(id string) {
-	ctx := context.Background()
-	fail := func(err error) { m.failTask(ctx, id, "initial task", "Session failed", err) }
-
-	s, ok, err := m.store.Get(id)
-	if err != nil {
-		fail(err)
-		return
-	}
-	if !ok {
-		return
-	}
-	prov, err := m.provider(s)
-	if err != nil {
-		fail(err)
-		return
-	}
-
-	// An issue on an existing empty repository is the issue-driven equivalent
-	// of the UI's "create new repo" request. Persist the promotion before
-	// bootstrapping so retries and startup recovery stay on the design-first
-	// path after main has been initialized.
-	if s.IssueNumber != 0 && !s.NewRepo {
-		empty, err := gitops.RemoteIsEmpty(prov.CloneURL(s.Owner, s.Repo))
-		if err != nil {
-			fail(err)
-			return
-		}
-		if empty {
-			s.NewRepo = true
-			s.BaseBranch = "main"
-			updated, err := m.updateUnlessTerminal(id, func(x *session.Session) {
-				x.NewRepo = true
-				x.BaseBranch = "main"
-			})
-			if err != nil {
-				fail(err)
-				return
-			}
-			if !updated {
-				return
-			}
-			log.Printf("session %s: issue %s/%s#%d is on an empty repository; using the new-repo design flow",
-				id, s.Owner, s.Repo, s.IssueNumber)
-		}
-	}
-
-	// Issue-driven sessions on initialized repositories assess the issue first
-	// (clarify or implement); they have their own turn handler.
-	if s.IssueNumber != 0 && !s.NewRepo {
-		log.Printf("session %s: picking up issue %s/%s#%d on agent %q", id, s.Owner, s.Repo, s.IssueNumber, m.agentName(s))
-		startupLimit, err := m.handleIssueTurn(ctx, prov, s, issuePrompt, nil)
-		if err != nil {
-			if le := agent.AsLimit(err); le != nil {
-				m.handleAgentLimit(le, s, startupLimit)
-				return
-			}
-			fail(err)
-		}
-		return
-	}
-
-	log.Printf("session %s: implementing %q in %s/%s on agent %q", id, textutil.Truncate(s.Prompt, 80), s.Owner, s.Repo, m.agentName(s))
-
-	if err := clearWorkspace(s); err != nil {
-		fail(err)
-		return
-	}
-
-	if s.NewRepo {
-		// Create the GitHub repo (idempotent), clone it (empty on the first
-		// attempt), and initialize the base branch with an empty commit so
-		// the PR has something to target. The first content commit on the
-		// codey branch is the design doc.
-		if err := prov.EnsureRepo(ctx, s.Owner, s.Repo, s.Private); err != nil {
-			fail(err)
-			return
-		}
-		if err := gitops.Clone(prov.CloneURL(s.Owner, s.Repo), s.Workspace, ""); err != nil {
-			fail(err)
-			return
-		}
-		if gitops.RefExists(s.Workspace, "origin/"+s.BaseBranch) {
-			// A previous interrupted attempt already initialized the base.
-			if err := gitops.Checkout(s.Workspace, s.BaseBranch); err != nil {
-				fail(err)
-				return
-			}
-		} else {
-			if err := gitops.CheckoutB(s.Workspace, s.BaseBranch); err != nil {
-				fail(err)
-				return
-			}
-			if err := gitops.CommitEmpty(s.Workspace, "Initialize repository"); err != nil {
-				fail(err)
-				return
-			}
-			if err := gitops.Push(s.Workspace, s.BaseBranch); err != nil {
-				fail(err)
-				return
-			}
-		}
-	} else {
-		if err := gitops.Clone(prov.CloneURL(s.Owner, s.Repo), s.Workspace, s.BaseBranch); err != nil {
-			fail(err)
-			return
-		}
-		if s.BaseBranch == "" {
-			base, err := gitops.CurrentBranch(s.Workspace)
-			if err != nil {
-				fail(err)
-				return
-			}
-			s.BaseBranch = base
-			_, _ = m.updateUnlessTerminal(id, func(x *session.Session) { x.BaseBranch = base })
-		}
-	}
-	if err := gitops.CreateBranch(s.Workspace, s.Branch); err != nil {
-		fail(err)
-		return
-	}
-
-	prompt := implementPrompt(s)
-	if s.NewRepo {
-		prompt = designPrompt(s.Prompt, s.Owner+"/"+s.Repo, s.Branch)
-	}
-	res, _, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "initial", prompt, "", session.PendingAgentRun{
-		Kind: session.PendingAgentInitial, OriginalPrompt: prompt,
-	})
-	if err != nil {
-		if le := agent.AsLimit(err); le != nil {
-			m.handleAgentLimit(le, s, startupLimit)
-			return
-		}
-		fail(err)
-		return
-	}
-	if err := m.completeInitialTurn(ctx, prov, s, res); err != nil {
-		fail(err)
-	}
-}
-
-func (m *Manager) completeInitialTurn(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result) error {
-	title := titleFromPrompt(s.Prompt)
-	if s.NewRepo {
-		title = "Design: " + title
-	}
-	// Agents are told not to use git, but count commits ahead of base in case
-	// they committed anyway; zero commits and zero changes means nothing to PR.
-	ahead, err := commitIfDirty(s.Workspace, title, "origin/"+s.BaseBranch)
-	if err != nil {
-		return err
-	}
-	if ahead == 0 {
-		return fmt.Errorf("agent produced no changes; its report: %s", textutil.Truncate(res.Result, 500))
-	}
-	pushedSHA, err := gitops.HeadSHA(s.Workspace)
-	if err != nil {
-		return err
-	}
-
-	desc := res.Result
-	footer := "Opened by codey session `" + s.ID + "`"
-	if s.IssueNumber != 0 {
-		desc += fmt.Sprintf("\n\nCloses #%d", s.IssueNumber)
-		footer += fmt.Sprintf(" for issue #%d", s.IssueNumber)
-	}
-	body := m.agentPRBody(s, desc, footer)
-	pending := session.PendingDelivery{
-		Kind: session.PendingOpenPR, Title: title, Body: body,
-		HeadSHA: pushedSHA, Push: true,
-	}
-	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
-		return err
-	}
-	s.PendingDelivery = &pending
-	return m.deliverPending(ctx, prov, s)
 }
 
 // push refreshes the remote URL (in case the provider token rotated) and pushes.
