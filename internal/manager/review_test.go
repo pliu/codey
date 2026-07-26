@@ -397,7 +397,7 @@ func TestReviewPromptCarriesPRAndLinkedIssueDiscussion(t *testing.T) {
 	for _, want := range []string{
 		"Explains the seed better.",
 		"- bob: please mention the defaults",
-		"Linked issue owner/repo#7 (open)",
+		"Linked issue #7 (open)",
 		"New users can't tell what the seed does.",
 		"- dave: an example would help",
 	} {

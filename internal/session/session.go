@@ -202,8 +202,12 @@ type PullRequest struct {
 // one-shot reviews so the agent reviews the change in the context of the
 // discussion around it rather than the diff alone.
 type PRConversation struct {
-	Body     string
-	Author   string
+	Title  string
+	Body   string
+	Author string
+	// BaseRef is the branch the pull request targets, which is what its diff is
+	// computed against. A reviewer needs it to reproduce that diff locally.
+	BaseRef  string
 	Feedback []Feedback
 }
 

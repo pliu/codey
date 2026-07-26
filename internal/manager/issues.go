@@ -33,7 +33,7 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 		AgentAutoSelected: requestedAgent == "",
 		Owner:             iss.Owner,
 		Repo:              iss.Repo,
-		Prompt:            description,
+		Prompt:            issueTask(iss.Title, description),
 		IssueNumber:       iss.Number,
 		IssueURL:          iss.HTMLURL,
 		Branch:            "codey/" + id,
@@ -51,6 +51,23 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 	}
 	log.Printf("session %s: created for issue %s/%s#%d", id, iss.Owner, iss.Repo, iss.Number)
 	return s, true, nil
+}
+
+// issueTask is what an issue-driven session is asked to do: the issue's title
+// followed by its description. The title is where the request itself often
+// lives ("Crash on empty config"), so a prompt built from the description alone
+// can be missing the point of the issue entirely; it also gives the resulting
+// commit and pull request a real title via titleFromPrompt, instead of the
+// first line of the description.
+func issueTask(title, description string) string {
+	title, description = strings.TrimSpace(title), strings.TrimSpace(description)
+	if title == "" {
+		return description
+	}
+	if description == "" {
+		return title
+	}
+	return title + "\n\n" + description
 }
 
 // issueAgentDirective recognizes a configured agent name as the first word of
@@ -77,8 +94,11 @@ func (m *Manager) issueAgentDirective(body string) (agentName, remaining string)
 // resume the agent, then either post clarifying questions on the issue (no
 // code changes) or open a PR that closes the issue (code changes). handled is
 // the issue comments this turn is responding to (nil on the initial pickup),
-// used to advance the comment cursor.
-func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s session.Session, prompt string, handled []session.Feedback) (bool, error) {
+// used to advance the comment cursor. buildPrompt is called once the workspace
+// exists, so the prompt can describe the checkout the agent will find - notably
+// the base branch, which is only known after the clone resolves the
+// repository's default branch.
+func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s session.Session, buildPrompt func(session.Session) string, handled []session.Feedback) (bool, error) {
 	if err := freshWorkspace(prov, s, s.BaseBranch); err != nil {
 		return false, err
 	}
@@ -93,6 +113,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 	if err := gitops.CreateBranch(s.Workspace, s.Branch); err != nil {
 		return false, err
 	}
+	prompt := buildPrompt(s)
 	lastCheckedAt := lastCheckedAfterFeedback(s.LastCheckedAt, handled)
 	res, _, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "issue", prompt, s.AgentSessionID, session.PendingAgentRun{
 		Kind:           session.PendingAgentIssue,
@@ -220,7 +241,9 @@ func (m *Manager) runIssueTurnTask(ctx context.Context, prov hosting.Provider, s
 		m.finishWatchTask(s, "issue turn", err)
 		return
 	}
-	_, err = m.handleIssueTurn(ctx, prov, s, issueFeedbackPrompt(answers), answers)
+	_, err = m.handleIssueTurn(ctx, prov, s, func(session.Session) string {
+		return issueFeedbackPrompt(answers)
+	}, answers)
 	if err != nil {
 		if cur, ok, _ := m.store.Get(s.ID); !ok || (cur.PendingDelivery == nil && cur.PendingAgentRun == nil) {
 			// Leave the comment cursor unadvanced and return to watching so the

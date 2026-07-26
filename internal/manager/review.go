@@ -78,7 +78,7 @@ func (m *Manager) runReviewTask(id string) {
 		fail(err)
 		return
 	}
-	prompt := reviewPrompt(s, headSHA, conv, m.linkedIssues(ctx, prov, s, conv.Body))
+	prompt := reviewPrompt(s, conv, m.linkedIssues(ctx, prov, s, conv.Body))
 	res, checkpointed, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "review", prompt, "", session.PendingAgentRun{
 		Kind: session.PendingAgentReview, OriginalPrompt: prompt, HeadSHA: headSHA,
 	})
@@ -148,8 +148,11 @@ func (m *Manager) completeReviewSession(ctx context.Context, s session.Session, 
 
 // reviewLinkedIssueLimit caps how many issues referenced by a pull request
 // description are pulled into a review prompt, so a description that lists
-// many references costs a bounded number of API calls and prompt bytes.
-const reviewLinkedIssueLimit = 5
+// many references costs a bounded number of API calls and prompt bytes. Kept
+// low because each issue that is quoted is quoted in full (see
+// issueQuoteLimits): a pull request whose intent takes more than three issues
+// to explain is not one more quoted issue will settle.
+const reviewLinkedIssueLimit = 3
 
 // issueRefRe matches the ways a pull request description points at an issue:
 // a full issue URL, a cross-repo "owner/repo#12", or a bare "#12". Submatches

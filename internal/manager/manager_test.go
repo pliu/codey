@@ -39,6 +39,7 @@ type fakeProvider struct {
 	commits               []session.Commit // CompareCommits result
 	posted                []string
 	prCount               int
+	prTitles              []string // captured PR titles
 	prBodies              []string // captured PR bodies
 	createPRStarted       chan struct{}
 	continueCreatePR      chan struct{}
@@ -104,6 +105,7 @@ func (f *fakeProvider) CreatePR(ctx context.Context, owner, repo, title, body, h
 		return 0, "", err
 	}
 	f.prCount++
+	f.prTitles = append(f.prTitles, title)
 	f.prBodies = append(f.prBodies, body)
 	return f.prCount, "http://fake/pr/1", nil
 }
@@ -1222,6 +1224,10 @@ func TestInitialPRBodyNamesAgent(t *testing.T) {
 	if len(fake.prBodies) != 1 {
 		t.Fatalf("expected one PR body, got %d", len(fake.prBodies))
 	}
+	// A prompt-driven session titles its PR from the request it was given.
+	if len(fake.prTitles) != 1 || fake.prTitles[0] != "add a feature" {
+		t.Fatalf("PR title = %v, want the first line of the prompt", fake.prTitles)
+	}
 	body := fake.prBodies[0]
 	if !strings.Contains(body, "via `"+s.Agent+"`") {
 		t.Fatalf("PR body should name agent %q: %q", s.Agent, body)
@@ -1478,6 +1484,10 @@ func TestNewRepoDesignFlow(t *testing.T) {
 	}
 	if s.PRNumber != 1 {
 		t.Fatalf("PR not created: %+v", s)
+	}
+	// A design PR is marked as one in its title, ahead of the derived title.
+	if len(fake.prTitles) != 1 || fake.prTitles[0] != "Design: a tool that does a thing" {
+		t.Fatalf("PR title = %v, want the design-prefixed prompt title", fake.prTitles)
 	}
 	// main exists with the init commit; the codey branch carries DESIGN.md.
 	if gitOut(t, fake.bare, "rev-parse", "main") == "" {

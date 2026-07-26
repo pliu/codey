@@ -70,7 +70,9 @@ func TestIssueAgentDirectiveSelectsAgentAndStripsDescription(t *testing.T) {
 	if s.Agent != "codex" || s.AgentAutoSelected {
 		t.Fatalf("agent selection = %q auto=%v, want pinned codex", s.Agent, s.AgentAutoSelected)
 	}
-	if want := "Implement an LRU cache.\n\nKeep metrics."; s.Prompt != want {
+	// The directive is stripped; the title stays, since it is usually where the
+	// request itself is written.
+	if want := "Improve caching\n\nImplement an LRU cache.\n\nKeep metrics."; s.Prompt != want {
 		t.Fatalf("session prompt = %q, want %q", s.Prompt, want)
 	}
 }
@@ -132,8 +134,11 @@ func TestIssueClarifyThenImplement(t *testing.T) {
 	if s.PRNumber != 0 {
 		t.Fatalf("should not have a PR while clarifying: %+v", s)
 	}
-	if !strings.Contains(firstPrompt, "please add it") || strings.Contains(firstPrompt, "Add a --verbose flag") || !strings.Contains(firstPrompt, "CLARIFICATION") {
+	if !strings.Contains(firstPrompt, "please add it") || !strings.Contains(firstPrompt, "Add a --verbose flag") || !strings.Contains(firstPrompt, "CLARIFICATION") {
 		t.Fatalf("issue prompt wrong:\n%s", firstPrompt)
+	}
+	if !strings.Contains(firstPrompt, "branched from main") {
+		t.Fatalf("issue prompt should name the base branch resolved by the clone:\n%s", firstPrompt)
 	}
 	if len(fake.posted) != 1 || !strings.Contains(fake.posted[0], "What should --verbose default to?") {
 		t.Fatalf("clarifying question not posted to issue: %v", fake.posted)
@@ -195,8 +200,17 @@ func TestIssueImplementsDirectlyAndDedups(t *testing.T) {
 	s := waitForIssueSession(t, st, 9)
 	s = waitStatus(t, st, s.ID, session.StatusWatching)
 
-	if s.Prompt != "Correct the typo in the documentation." {
-		t.Fatalf("issue prompt should contain only the description, got %q", s.Prompt)
+	if want := "Fix the typo\n\nCorrect the typo in the documentation."; s.Prompt != want {
+		t.Fatalf("issue task = %q, want the title followed by the description %q", s.Prompt, want)
+	}
+	// The issue's title titles the PR (and the commit) - not the first line of
+	// its description, which is what a prompt built from the description alone
+	// silently falls back to.
+	if len(fake.prTitles) != 1 || fake.prTitles[0] != "Fix the typo" {
+		t.Fatalf("PR title = %v, want the issue title", fake.prTitles)
+	}
+	if subject := gitOut(t, fake.bare, "log", "-1", "--format=%s", s.Branch); subject != "Fix the typo" {
+		t.Fatalf("commit subject = %q, want the issue title", subject)
 	}
 	if len(fake.posted) != 0 {
 		t.Fatalf("no issue comment expected when implementing directly: %v", fake.posted)
