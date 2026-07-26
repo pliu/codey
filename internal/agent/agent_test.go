@@ -365,18 +365,32 @@ func TestCodexUnknownModelLeavesCostZero(t *testing.T) {
 }
 
 func TestGrokRun(t *testing.T) {
-	stubBin(t, "grok", `printf '{"text":"args: %s","stopReason":"EndTurn","sessionId":"sess-g1"}' "$*"`)
+	stubBin(t, "grok", `printf '{"text":"args: %s","stopReason":"EndTurn","sessionId":"sess-g1","total_cost_usd":0.19}' "$*"`)
 	res, err := Grok{Model: "grok-4.5"}.Run(context.Background(), t.TempDir(), "do it", "prev", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.SessionID != "sess-g1" {
+	if res.SessionID != "sess-g1" || res.CostUSD != 0.19 {
 		t.Fatalf("result = %+v", res)
 	}
 	for _, want := range []string{"-p do it", "--output-format json", "--yolo", "--resume prev", "--model grok-4.5"} {
 		if !strings.Contains(res.Result, want) {
 			t.Errorf("grok args missing %q: %s", want, res.Result)
 		}
+	}
+}
+
+func TestGrokFailedRunReturnsReportedCost(t *testing.T) {
+	// Failures may still include spend when the prompt reached the model.
+	stubBin(t, "grok", `printf '{"type":"error","message":"boom","sessionId":"sess-fail","text":"partial","total_cost_usd":0.07}'; exit 1`)
+	res, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", "", "")
+	if err == nil {
+		t.Fatal("grok error object should surface as an error")
+	} else if !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error should include the message: %v", err)
+	}
+	if res == nil || res.SessionID != "sess-fail" || res.Result != "partial" || res.CostUSD != 0.07 {
+		t.Fatalf("partial result = %+v", res)
 	}
 }
 

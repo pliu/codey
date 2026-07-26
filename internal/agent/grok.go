@@ -24,17 +24,20 @@ func (Grok) Name() string { return "grok" }
 func (Grok) Available() bool { return cliInstalled("grok") }
 
 // grokResult is the JSON the Grok CLI prints with --output-format json.
-// Success objects carry text/sessionId; failures use type "error" with message.
+// Success objects carry text/sessionId and per-prompt spend fields; failures
+// use type "error" with message (and may still include spend when billed).
 type grokResult struct {
-	Type      string `json:"type"`
-	Text      string `json:"text"`
-	SessionID string `json:"sessionId"`
-	Message   string `json:"message"`
+	Type         string  `json:"type"`
+	Text         string  `json:"text"`
+	SessionID    string  `json:"sessionId"`
+	Message      string  `json:"message"`
+	TotalCostUSD float64 `json:"total_cost_usd"`
 }
 
 // Run executes one Grok turn. Grok persists sessions on disk itself, so
 // --resume works across server restarts. --yolo auto-approves tool use
-// because this runs unattended. Resume state is unused: grok reports no cost.
+// because this runs unattended. Resume state is unused: each JSON result
+// already reports that prompt's own cost (not session-cumulative).
 func (g Grok) Run(ctx context.Context, workdir, prompt, resumeID, _ string) (*Result, error) {
 	// -p takes the prompt as its value (not a trailing positional like claude).
 	args := []string{"-p", prompt, "--output-format", "json", "--yolo"}
@@ -57,7 +60,11 @@ func (g Grok) Run(ctx context.Context, workdir, prompt, resumeID, _ string) (*Re
 	parseErr := json.Unmarshal(stdout.Bytes(), &res)
 	var result *Result
 	if parseErr == nil {
-		result = &Result{SessionID: res.SessionID, Result: res.Text}
+		result = &Result{
+			SessionID: res.SessionID,
+			Result:    res.Text,
+			CostUSD:   res.TotalCostUSD,
+		}
 	}
 
 	if runErr != nil {
