@@ -540,3 +540,25 @@ func TestIssueTask(t *testing.T) {
 		})
 	}
 }
+
+// The commit and PR title come off the front of the task, which is why
+// issueTask puts the issue's title there.
+func TestIssueChangeTitle(t *testing.T) {
+	s := session.Session{IssueNumber: 7, Prompt: issueTask("Crash on empty config", "It panics.")}
+	if got := issueChangeTitle(s); got != "Crash on empty config" {
+		t.Fatalf("issueChangeTitle = %q, want the issue title", got)
+	}
+
+	// An issue with no title falls back to its description rather than to the
+	// blank title a bare title+"\n\n"+body concatenation would produce.
+	s.Prompt = issueTask("", "It panics.")
+	if got := issueChangeTitle(s); got != "It panics." {
+		t.Fatalf("issueChangeTitle = %q, want the description", got)
+	}
+
+	// Nothing to derive from at all still names the issue it is addressing.
+	s.Prompt = ""
+	if got := issueChangeTitle(s); got != "Address issue #7" {
+		t.Fatalf("issueChangeTitle = %q, want the issue-number fallback", got)
+	}
+}

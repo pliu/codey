@@ -203,6 +203,15 @@ func TestIssueImplementsDirectlyAndDedups(t *testing.T) {
 	if want := "Fix the typo\n\nCorrect the typo in the documentation."; s.Prompt != want {
 		t.Fatalf("issue task = %q, want the title followed by the description %q", s.Prompt, want)
 	}
+	// The issue's title titles the PR (and the commit) - not the first line of
+	// its description, which is what a prompt built from the description alone
+	// silently falls back to.
+	if len(fake.prTitles) != 1 || fake.prTitles[0] != "Fix the typo" {
+		t.Fatalf("PR title = %v, want the issue title", fake.prTitles)
+	}
+	if subject := gitOut(t, fake.bare, "log", "-1", "--format=%s", s.Branch); subject != "Fix the typo" {
+		t.Fatalf("commit subject = %q, want the issue title", subject)
+	}
 	if len(fake.posted) != 0 {
 		t.Fatalf("no issue comment expected when implementing directly: %v", fake.posted)
 	}
