@@ -50,6 +50,7 @@ func (g Grok) Run(ctx context.Context, workdir, prompt, resumeID, _ string) (*Re
 
 	cmd := exec.CommandContext(ctx, "grok", args...)
 	cmd.Dir = workdir
+	cmd.Env = agentEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

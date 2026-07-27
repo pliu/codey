@@ -48,6 +48,7 @@ func (c ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID, _ string
 
 	cmd := exec.CommandContext(ctx, "claude", args...)
 	cmd.Dir = workdir
+	cmd.Env = agentEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

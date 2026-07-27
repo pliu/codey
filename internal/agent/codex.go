@@ -128,6 +128,7 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID, resumeState s
 
 	cmd := exec.CommandContext(ctx, "codex", args...)
 	cmd.Dir = workdir
+	cmd.Env = agentEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
