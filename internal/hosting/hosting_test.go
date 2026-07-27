@@ -212,9 +212,10 @@ func TestGitHubPRConversationGathersFullHistory(t *testing.T) {
 	}
 }
 
-// A review comment GitHub still reports a diff position for is anchored to the
-// current diff; one without a position was written against code the PR has
-// changed since, and only carries its original line.
+// A review comment GitHub still reports a current line for is anchored to the
+// current diff. Once the code changes, line becomes null and only original_line
+// remains. The deprecated position field is not useful for this distinction:
+// GitHub can omit it on a current comment and preserve it on an outdated one.
 func TestGitHubFeedbackMarksOutdatedReviewComments(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/o/r/issues/12/comments", func(w http.ResponseWriter, r *http.Request) {
@@ -222,8 +223,9 @@ func TestGitHubFeedbackMarksOutdatedReviewComments(t *testing.T) {
 	})
 	mux.HandleFunc("GET /repos/o/r/pulls/12/comments", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `[
-			{"body":"cap this","path":"retry.go","line":40,"original_line":38,"position":3,"created_at":"2024-01-01T00:00:00Z","user":{"login":"carol"}},
-			{"body":"name this","path":"retry.go","original_line":12,"original_position":4,"created_at":"2024-01-02T00:00:00Z","user":{"login":"dave"}}
+			{"body":"cap this","path":"retry.go","line":40,"original_line":38,"created_at":"2024-01-01T00:00:00Z","user":{"login":"carol"}},
+			{"body":"name this","path":"retry.go","original_line":12,"position":1,"original_position":4,"created_at":"2024-01-02T00:00:00Z","user":{"login":"dave"}},
+			{"body":"whole file","path":"retry.go","subject_type":"file","position":1,"created_at":"2024-01-03T00:00:00Z","user":{"login":"erin"}}
 		]`)
 	})
 	mux.HandleFunc("GET /repos/o/r/pulls/12/reviews", func(w http.ResponseWriter, r *http.Request) {
@@ -235,14 +237,17 @@ func TestGitHubFeedbackMarksOutdatedReviewComments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fb) != 2 {
-		t.Fatalf("feedback = %+v, want both review comments", fb)
+	if len(fb) != 3 {
+		t.Fatalf("feedback = %+v, want all three review comments", fb)
 	}
 	if fb[0].Outdated || fb[0].Line != 40 {
-		t.Fatalf("a positioned comment should be current at its line: %+v", fb[0])
+		t.Fatalf("a comment with a current line should not be outdated: %+v", fb[0])
 	}
 	if !fb[1].Outdated || fb[1].Line != 12 {
-		t.Fatalf("a comment without a position should be outdated at its original line: %+v", fb[1])
+		t.Fatalf("a comment without a current line should be outdated at its original line: %+v", fb[1])
+	}
+	if fb[2].Outdated || fb[2].Line != 0 {
+		t.Fatalf("a file-level comment should not be outdated: %+v", fb[2])
 	}
 }
 

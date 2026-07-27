@@ -23,7 +23,7 @@ const gitRules = `- You may use read-only git commands (log, diff, show, blame) 
 // It asks for nothing to be left out that a reader would act on: a check that
 // failed or never ran is a finding, and is called for explicitly so that
 // dropping "tests pass" is not read as dropping test results.
-const outputStyle = `- Leave out filler. No narration of your process or plan ("I'll start by exploring the repository"), and no reporting that tests, lint, or the build passed - that is the expected baseline, not news. Do say so if a check failed, was skipped, or could not be run.`
+const outputStyle = `- Be concise. No narration of your process or plan ("I'll start by exploring the repository"), and no reporting that tests, lint, or the build passed - that is the expected baseline, not news. Do say so if a check failed, was skipped, or could not be run.`
 
 // feedbackJudgment tells a resumed session that the comments it has been handed
 // are arguments rather than orders. Without it the default reading of "here is

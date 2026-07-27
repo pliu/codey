@@ -399,11 +399,12 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 			if !cm.GetCreatedAt().Time.After(since) {
 				continue
 			}
-			// GitHub clears a review comment's diff position once the hunk it
+			// GitHub clears a review comment's current line once the hunk it
 			// was anchored to is no longer part of the PR diff, i.e. the code
-			// it was written about has changed since. Such a comment has no
-			// current line either, so fall back to the line it was written
-			// against — an outdated comment still says where it was aimed.
+			// it was written about has changed since. The deprecated position
+			// field is not a reliable signal: GitHub may preserve it even when
+			// line is null. Fall back to the original line so an outdated
+			// comment still says where it was aimed.
 			line := cm.GetLine()
 			if line == 0 {
 				line = cm.GetOriginalLine()
@@ -415,7 +416,9 @@ func (c *GitHub) ListFeedbackSince(ctx context.Context, owner, repo string, numb
 				CreatedAt: cm.GetCreatedAt().Time,
 				Path:      cm.GetPath(),
 				Line:      line,
-				Outdated:  cm.Position == nil,
+				// A file-level comment has neither line, so require an
+				// original line before calling a missing current line stale.
+				Outdated: cm.Line == nil && cm.OriginalLine != nil,
 			})
 		}
 		return resp, nil
