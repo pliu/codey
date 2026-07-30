@@ -424,9 +424,19 @@ async function loadSessions() {
   } catch (e) { /* keep last view */ }
 }
 
+// sessionRepoURL prefers the original repo_url so registry.Resolve hits the
+// same provider the session was created on (bare owner/repo falls back to the
+// first registered provider once more than one is configured).
 function sessionRepoURL(s) {
+  const fromField = (s.repo_url || "").trim();
+  if (fromField) return fromField;
   if (s.owner && s.repo) return `${s.owner}/${s.repo}`;
-  return (s.repo_url || "").trim();
+  return "";
+}
+
+function sessionPRLabel(s) {
+  if (s.owner && s.repo) return `${s.owner}/${s.repo} #${s.pr_number}`;
+  return `${sessionRepoURL(s)} #${s.pr_number}`;
 }
 
 function renderSession(s) {
@@ -437,12 +447,12 @@ function renderSession(s) {
   const toggle = runs.length
     ? `<button class="ghost" data-toggle="${esc(s.id)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "Hide runs" : `Runs (${runs.length})`}</button>`
     : "";
-  const del = (s.status === "watching" || s.status === "working")
-    ? `<a href="#" data-del="${esc(s.id)}">close</a>` : "";
+  const active = s.status === "watching" || s.status === "working";
+  const del = active ? `<a href="#" data-del="${esc(s.id)}">close</a>` : "";
   const rerun = s.status === "error" ? `<a href="#" data-rerun="${esc(s.id)}">rerun</a>` : "";
-  // Sessions that already opened a PR (or are a review of one) can spawn a
-  // one-shot review without retyping the repo and number.
-  const review = s.pr_number
+  // Only offer the shortcut while the session is non-terminal: merged/closed
+  // PRs always fail CreateReviewSession, so the dialog would be a dead end.
+  const review = s.pr_number && active
     ? `<a href="#" data-review="${esc(s.id)}">review</a>` : "";
   const errLine = s.error ? `<div class="prompt" style="color:var(--err)">${esc(s.error)}</div>` : "";
   const agent = s.agent ? `<span class="agent" title="coding agent">${esc(s.agent)}</span>` : "";
@@ -531,7 +541,7 @@ $("sessions").addEventListener("click", async (e) => {
     openReviewDialog({
       repo_url: sessionRepoURL(s),
       pr_number: s.pr_number,
-      label: `${sessionRepoURL(s)} #${s.pr_number}`,
+      label: sessionPRLabel(s),
     });
   }
 });

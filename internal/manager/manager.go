@@ -429,10 +429,30 @@ type CreateReviewParams struct {
 	Agent      string // coding agent name; empty uses the default
 }
 
+// UpstreamError is a hosting-provider failure that is not a client input
+// mistake (network error, rate limit, 5xx, timeout). HTTP handlers map it to
+// 502 so callers can tell retryable upstream problems from bad requests.
+type UpstreamError struct {
+	Err error
+}
+
+func (e *UpstreamError) Error() string { return e.Err.Error() }
+func (e *UpstreamError) Unwrap() error { return e.Err }
+
+// IsUpstream reports whether err is (or wraps) an UpstreamError.
+func IsUpstream(err error) bool {
+	var u *UpstreamError
+	return errors.As(err, &u)
+}
+
 // CreateReviewSession starts a one-shot review of an open pull request. Unlike
 // comment-triggered reviews, this is requested explicitly (HTTP API) and does
-// not claim a trigger comment.
-func (m *Manager) CreateReviewSession(p CreateReviewParams) (session.Session, error) {
+// not claim a trigger comment. ctx bounds the provider call that checks the PR
+// is open (typically the HTTP request context).
+//
+// Errors: validation/input problems are plain errors; a missing PR wraps
+// hosting.ErrNotFound; other provider failures wrap *UpstreamError.
+func (m *Manager) CreateReviewSession(ctx context.Context, p CreateReviewParams) (session.Session, error) {
 	prov, owner, repo, err := m.registry.Resolve(p.RepoURL)
 	if err != nil {
 		return session.Session{}, err
@@ -452,9 +472,12 @@ func (m *Manager) CreateReviewSession(p CreateReviewParams) (session.Session, er
 				p.Agent, m.agents.Available())
 		}
 	}
-	state, headSHA, err := prov.PRInfo(context.Background(), owner, repo, p.PRNumber)
+	state, headSHA, err := prov.PRInfo(ctx, owner, repo, p.PRNumber)
 	if err != nil {
-		return session.Session{}, err
+		if errors.Is(err, hosting.ErrNotFound) {
+			return session.Session{}, err
+		}
+		return session.Session{}, &UpstreamError{Err: err}
 	}
 	if state != hosting.PROpen {
 		return session.Session{}, fmt.Errorf("pull request %s/%s#%d is %s, not open", owner, repo, p.PRNumber, state)

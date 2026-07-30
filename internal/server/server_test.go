@@ -2,6 +2,8 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -74,6 +76,22 @@ func TestCreateReviewSessionValidation(t *testing.T) {
 	}
 	if w := do(t, h, "POST", "/api/review-sessions", `{"repo_url":"o/r"}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("missing pr_number = %d", w.Code)
+	}
+}
+
+func TestCreateReviewHTTPStatus(t *testing.T) {
+	tests := []struct {
+		err  error
+		want int
+	}{
+		{errors.New("pr_number is required"), http.StatusBadRequest},
+		{fmt.Errorf("get PR #1: %w", hosting.ErrNotFound), http.StatusNotFound},
+		{&manager.UpstreamError{Err: errors.New("github 502")}, http.StatusBadGateway},
+	}
+	for _, tt := range tests {
+		if got := createReviewHTTPStatus(tt.err); got != tt.want {
+			t.Fatalf("createReviewHTTPStatus(%v) = %d, want %d", tt.err, got, tt.want)
+		}
 	}
 }
 

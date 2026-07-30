@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -478,7 +479,7 @@ func TestCreateReviewSessionAPI(t *testing.T) {
 		return &agent.Result{SessionID: "api-review", Result: `{"event":"COMMENT","summary":"LGTM","comments":[]}`}, nil
 	}
 
-	s, err := m.CreateReviewSession(CreateReviewParams{
+	s, err := m.CreateReviewSession(context.Background(), CreateReviewParams{
 		RepoURL:  "owner/repo",
 		PRNumber: 7,
 		Agent:    "codex",
@@ -511,23 +512,39 @@ func TestCreateReviewSessionAPI(t *testing.T) {
 func TestCreateReviewSessionAPIValidation(t *testing.T) {
 	fake := &fakeProvider{state: hosting.PRClosed, headSHA: "dead"}
 	m, _ := newTestManager(t, fake)
+	ctx := context.Background()
 
-	if _, err := m.CreateReviewSession(CreateReviewParams{RepoURL: "owner/repo"}); err == nil {
+	if _, err := m.CreateReviewSession(ctx, CreateReviewParams{RepoURL: "owner/repo"}); err == nil {
 		t.Fatal("missing pr_number should fail")
 	}
-	if _, err := m.CreateReviewSession(CreateReviewParams{RepoURL: "owner/repo", PRNumber: 1}); err == nil {
+	if _, err := m.CreateReviewSession(ctx, CreateReviewParams{RepoURL: "owner/repo", PRNumber: 1}); err == nil {
 		t.Fatal("closed PR should fail")
 	}
 	fake.state = hosting.PROpen
-	if _, err := m.CreateReviewSession(CreateReviewParams{
+	if _, err := m.CreateReviewSession(ctx, CreateReviewParams{
 		RepoURL: "owner/repo", PRNumber: 1, Agent: "nope",
 	}); err == nil {
 		t.Fatal("unknown agent should fail")
 	}
-	if _, err := m.CreateReviewSession(CreateReviewParams{
+	if _, err := m.CreateReviewSession(ctx, CreateReviewParams{
 		RepoURL: "owner/repo", PRNumber: 1, WebhookURL: "not-a-url",
 	}); err == nil {
 		t.Fatal("invalid webhook should fail")
+	}
+
+	fake.prInfoErr = fmt.Errorf("get PR #1: %w: 404", hosting.ErrNotFound)
+	_, err := m.CreateReviewSession(ctx, CreateReviewParams{RepoURL: "owner/repo", PRNumber: 1})
+	if !errors.Is(err, hosting.ErrNotFound) {
+		t.Fatalf("missing PR: err=%v, want ErrNotFound", err)
+	}
+	if IsUpstream(err) {
+		t.Fatal("missing PR must not be classified as upstream")
+	}
+
+	fake.prInfoErr = errors.New("github 502: bad gateway")
+	_, err = m.CreateReviewSession(ctx, CreateReviewParams{RepoURL: "owner/repo", PRNumber: 1})
+	if !IsUpstream(err) {
+		t.Fatalf("provider failure: err=%v, want UpstreamError", err)
 	}
 }
 

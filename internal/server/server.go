@@ -6,9 +6,11 @@ package server
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http"
 
+	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/manager"
 	"github.com/pliu/codey/internal/session"
 	"github.com/pliu/codey/internal/store"
@@ -85,14 +87,14 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 			return
 		}
-		s, err := m.CreateReviewSession(manager.CreateReviewParams{
+		s, err := m.CreateReviewSession(r.Context(), manager.CreateReviewParams{
 			RepoURL:    req.RepoURL,
 			PRNumber:   req.PRNumber,
 			WebhookURL: req.WebhookURL,
 			Agent:      req.Agent,
 		})
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeError(w, createReviewHTTPStatus(err), err.Error())
 			return
 		}
 		resp, err := makeSessionResponse(st, s)
@@ -205,4 +207,17 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// createReviewHTTPStatus maps CreateReviewSession errors to HTTP statuses:
+// missing PR → 404, provider/network failures → 502, validation/input → 400.
+func createReviewHTTPStatus(err error) int {
+	switch {
+	case errors.Is(err, hosting.ErrNotFound):
+		return http.StatusNotFound
+	case manager.IsUpstream(err):
+		return http.StatusBadGateway
+	default:
+		return http.StatusBadRequest
+	}
 }
