@@ -450,9 +450,9 @@ function renderSession(s) {
   const active = s.status === "watching" || s.status === "working";
   const del = active ? `<a href="#" data-del="${esc(s.id)}">close</a>` : "";
   const rerun = s.status === "error" ? `<a href="#" data-rerun="${esc(s.id)}">rerun</a>` : "";
-  // Only offer the shortcut while the session is non-terminal: merged/closed
-  // PRs always fail CreateReviewSession, so the dialog would be a dead end.
-  const review = s.pr_number && active
+  // Implement sessions with an open PR only: merged/closed PRs always fail
+  // CreateReviewSession, and review sessions already are a review.
+  const review = s.pr_number && active && s.mode !== "review"
     ? `<a href="#" data-review="${esc(s.id)}">review</a>` : "";
   const errLine = s.error ? `<div class="prompt" style="color:var(--err)">${esc(s.error)}</div>` : "";
   const agent = s.agent ? `<span class="agent" title="coding agent">${esc(s.agent)}</span>` : "";
