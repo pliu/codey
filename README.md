@@ -13,7 +13,7 @@ When the PR is merged (or closed), the session ends. Between work units a sessio
 
 ## Web UI
 
-Open `http://localhost:8080/` in a browser to view sessions and create new ones. The page lists every session with its status, PR link, total cost, and total agent runtime; sessions can be expanded to inspect every successful or failed agent run, including its prompt, output or error, cost, and runtime. It has a form for both the existing-repo and new-repo flows. A session that gave up (status `error`) shows a **rerun** link that retries it (see [Rerunning a failed session](#rerunning-a-failed-session)); otherwise the UI is view/create only — notifications go to your chat apps, below.
+Open `http://localhost:8080/` in a browser to view sessions and create new ones. The page lists every session with its status, PR link, total cost, and total agent runtime; sessions can be expanded to inspect every successful or failed agent run, including its prompt, output or error, cost, and runtime. It has forms for the existing-repo and new-repo implement flows, plus a **New review** form that starts a one-shot PR review (`POST /api/review-sessions`). Sessions that already have an attached PR also show a **review** shortcut that opens a dialog to pick the agent and start a review of that PR. A session that gave up (status `error`) shows a **rerun** link that retries it (see [Rerunning a failed session](#rerunning-a-failed-session)); otherwise the UI is view/create only — notifications go to your chat apps, below.
 
 ## Notifications (chat apps)
 
@@ -58,7 +58,7 @@ Notes:
 
 ## PR review triggers
 
-Every poll tick codey scans the authenticated GitHub user's activity feed for a matching **top-level PR conversation comment** they authored (the feed reflects comments within seconds, unlike the search index, but only retains ~300 events over 90 days). Only the authenticated user's own comments can trigger a review. The default trigger is `/codey review`; use `/codey review <agent>` to select a configured agent for that review. The bare trigger randomly selects a non-throttled agent, and an unknown agent name falls back to the same automatic selection. Each matching comment creates a one-shot review session: codey clones the PR head, asks the selected agent for a structured review, validates inline comment locations against the PR diff, and submits one GitHub PR review. Review sessions end after posting and do not watch the PR afterward. Set `PR_REVIEW_TRIGGER` to a different command to override the default, or explicitly set it to empty to disable review triggers.
+Every poll tick codey scans the authenticated GitHub user's activity feed for a matching **top-level PR conversation comment** they authored (the feed reflects comments within seconds, unlike the search index, but only retains ~300 events over 90 days). Only the authenticated user's own comments can trigger a review. The default trigger is `/codey review`; use `/codey review <agent>` to select a configured agent for that review. The bare trigger randomly selects a non-throttled agent, and an unknown agent name falls back to the same automatic selection. Each matching comment creates a one-shot review session: codey clones the PR head, asks the selected agent for a structured review, validates inline comment locations against the PR diff, and submits one GitHub PR review. Review sessions end after posting and do not watch the PR afterward. The same one-shot review can also be started from the web UI or `POST /api/review-sessions` (see [Create a review session](#create-a-review-session)) without a trigger comment. Set `PR_REVIEW_TRIGGER` to a different command to override the default, or explicitly set it to empty to disable review triggers.
 
 **What the reviewing agent is given:** the PR head clone — named explicitly, since the head is fetched into a local `codey-review-pr-{n}` branch and the prompt spells out the `git diff origin/{base}...HEAD` that reproduces the PR diff whose line numbers inline comments must use — plus the PR's title, description, and comment history (conversation comments other than review-trigger commands, review summaries, and inline review comments), followed by the description and full comment history of the issues the PR description links to. Linked issues are resolved from references in the PR body (`Closes #7`, `owner/repo#7`, or an issue URL), which covers the `Closes #N` line codey writes for issue-driven PRs; up to 3 are pulled in, and references to pull requests, to the PR itself, or to issues the token can't see are skipped. Quoted bodies are truncated and very long threads keep only their most recent comments, so review context stays bounded: each issue is quoted as fully as the PR itself (a requirement quoted in fragments is worse than useless), with a shallower thread — 20 comments against the PR's 40. Fetching a linked issue is best-effort: if it fails, the review still runs with the context that was gathered.
 
@@ -195,6 +195,20 @@ curl -X POST localhost:8080/api/sessions \
 
 With `new_repo: true`, codey creates the repository on GitHub (`private` defaults to `true`; the token needs repo-creation permission), initializes the base branch with an empty commit, and makes the **first content commit a design doc only** (`DESIGN.md`) — architecture, milestones, and a clarifying-questions section — opened as a PR. Answer the clarifying questions in PR comments; the session updates the design and, once you say the design is agreed, implements it on the same PR through the normal feedback loop.
 
+### Create a review session
+
+```sh
+curl -X POST localhost:8080/api/review-sessions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "repo_url": "owner/repo",
+    "pr_number": 42,
+    "agent": "codex"
+  }'
+```
+
+Starts a one-shot review of an open pull request without requiring a `/codey review` trigger comment. `repo_url` accepts the same forms as create-session; `pr_number` is required and must refer to an open PR. Optional `"agent"` and `"webhook_url"` behave like create-session. Returns `202` with the session record; the review runs asynchronously and the session ends with status `reviewed` after posting (same lifecycle as comment-triggered reviews).
+
 ### Inspect / manage
 
 ```sh
@@ -219,7 +233,7 @@ working -> watching <-> working -> merged | closed
    cleanup pending and retries it up to three times on later poll ticks without
    reopening the session.
 
-Review-trigger sessions use a shorter lifecycle: `working -> reviewed | error`. They are displayed as sessions, but they do not enter the normal PR `watching` loop after the review is submitted.
+One-shot review sessions (comment triggers, the web UI, or `POST /api/review-sessions`) use a shorter lifecycle: `working -> reviewed | error`. They are displayed as sessions, but they do not enter the normal PR `watching` loop after the review is submitted.
 
 ## Persistence & restart recovery
 

@@ -11,7 +11,8 @@ const (
 	// ModeImplement is the default feature/issue lifecycle: codey implements
 	// work, opens a PR, and watches that PR for follow-up feedback.
 	ModeImplement = "implement"
-	// ModeReview is a one-shot PR review triggered by a top-level PR comment.
+	// ModeReview is a one-shot PR review triggered by a top-level PR comment
+	// or requested via the create-review API.
 	ModeReview = "review"
 )
 

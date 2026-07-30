@@ -2,6 +2,8 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -60,6 +62,36 @@ func TestCreateSessionValidation(t *testing.T) {
 	}
 	if w := do(t, h, "POST", "/api/sessions", `{"repo_url":"o/r","prompt":"  "}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("empty prompt = %d", w.Code)
+	}
+}
+
+func TestCreateReviewSessionValidation(t *testing.T) {
+	h, _ := newTestServer(t)
+
+	if w := do(t, h, "POST", "/api/review-sessions", "{not json"); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid JSON = %d", w.Code)
+	}
+	if w := do(t, h, "POST", "/api/review-sessions", `{"repo_url":"???","pr_number":1}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad repo url = %d", w.Code)
+	}
+	if w := do(t, h, "POST", "/api/review-sessions", `{"repo_url":"o/r"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("missing pr_number = %d", w.Code)
+	}
+}
+
+func TestCreateReviewHTTPStatus(t *testing.T) {
+	tests := []struct {
+		err  error
+		want int
+	}{
+		{errors.New("pr_number is required"), http.StatusBadRequest},
+		{fmt.Errorf("get PR #1: %w", hosting.ErrNotFound), http.StatusNotFound},
+		{&manager.UpstreamError{Err: errors.New("github 502")}, http.StatusBadGateway},
+	}
+	for _, tt := range tests {
+		if got := createReviewHTTPStatus(tt.err); got != tt.want {
+			t.Fatalf("createReviewHTTPStatus(%v) = %d, want %d", tt.err, got, tt.want)
+		}
 	}
 }
 
@@ -225,9 +257,11 @@ func TestServesWebUI(t *testing.T) {
 	for _, want := range []string{
 		"expandedAgentRuns", "data-run-key", `addEventListener("toggle"`,
 		"renderedSessionKeys", "data-session-id", "updateRelativeTimes",
+		`id="review-form"`, `id="review-dialog"`, `data-review=`,
+		`/api/review-sessions`,
 	} {
 		if !strings.Contains(w.Body.String(), want) {
-			t.Fatalf("web UI missing run expansion persistence %q", want)
+			t.Fatalf("web UI missing %q", want)
 		}
 	}
 }

@@ -151,6 +151,20 @@
   a:hover { text-decoration: underline; }
   .empty { color: var(--muted); padding: 22px; text-align: center; font-size: 13px; }
   .err-msg { color: var(--err); font-size: 13px; min-height: 18px; }
+  dialog {
+    border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--panel2); color: var(--text); padding: 0;
+    box-shadow: var(--shadow); max-width: min(420px, calc(100vw - 32px));
+    width: 100%;
+  }
+  dialog::backdrop { background: rgba(0,0,0,0.55); backdrop-filter: blur(2px); }
+  dialog form { padding: 18px; }
+  dialog h3 {
+    margin: 0; padding: 15px 18px; font-size: 14px; font-weight: 650;
+    border-bottom: 1px solid var(--border-soft); letter-spacing: -0.01em;
+  }
+  dialog .dialog-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  dialog .dialog-actions .err-msg { flex: 1; min-width: 0; }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-thumb { background: #2a3140; border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
   ::-webkit-scrollbar-thumb:hover { background: #36405288; background-clip: padding-box; }
@@ -187,7 +201,7 @@
       </div>
       <div class="field">
         <label for="agent">Coding agent</label>
-        <select id="agent"></select>
+        <select id="agent" class="agent-select"></select>
       </div>
       <div class="row">
         <span class="check"><input type="checkbox" id="new-repo" /> <label for="new-repo" style="color:var(--text)">Create new repo (design doc first)</label></span>
@@ -196,6 +210,32 @@
       <div class="row">
         <button type="submit" id="submit">Create session</button>
         <span class="err-msg" id="form-err"></span>
+      </div>
+    </form>
+  </div>
+
+  <div class="panel">
+    <h2>New review</h2>
+    <form id="review-form">
+      <div class="field">
+        <label for="review-repo">Repository (owner/repo or URL)</label>
+        <input type="text" id="review-repo" placeholder="owner/repo" autocomplete="off" required />
+      </div>
+      <div class="field">
+        <label for="review-pr">Pull request number</label>
+        <input type="text" id="review-pr" inputmode="numeric" pattern="[1-9][0-9]*" placeholder="42" autocomplete="off" required />
+      </div>
+      <div class="field">
+        <label for="review-webhook">Webhook URL for this session (optional)</label>
+        <input type="text" id="review-webhook" placeholder="https://your-endpoint.example/hook (receives raw event JSON)" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="review-agent">Coding agent</label>
+        <select id="review-agent" class="agent-select"></select>
+      </div>
+      <div class="row">
+        <button type="submit" id="review-submit">Create review</button>
+        <span class="err-msg" id="review-form-err"></span>
       </div>
     </form>
   </div>
@@ -220,6 +260,22 @@
   </div>
 </main>
 
+<dialog id="review-dialog" aria-labelledby="review-dialog-title">
+  <h3 id="review-dialog-title">Review pull request</h3>
+  <form id="review-dialog-form">
+    <p class="muted" id="review-dialog-target" style="margin:0"></p>
+    <div class="field">
+      <label for="review-dialog-agent">Coding agent</label>
+      <select id="review-dialog-agent" class="agent-select"></select>
+    </div>
+    <div class="dialog-actions">
+      <button type="submit" id="review-dialog-submit">Start review</button>
+      <button type="button" class="ghost" id="review-dialog-cancel">Cancel</button>
+      <span class="err-msg" id="review-dialog-err"></span>
+    </div>
+  </form>
+</dialog>
+
 <script>
 const $ = (id) => document.getElementById(id);
 const expandedSessions = new Set();
@@ -229,6 +285,8 @@ const renderedSessionKeys = new Map();
 // status filter so the dropdown is stable even when a value has no matches.
 const KNOWN_STATUSES = ["working", "watching", "merged", "closed", "reviewed", "error"];
 let allSessions = [];
+// Pending target for the session-card review shortcut dialog.
+let pendingReview = null;
 
 function timeAgo(iso) {
   const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
@@ -366,6 +424,21 @@ async function loadSessions() {
   } catch (e) { /* keep last view */ }
 }
 
+// sessionRepoURL prefers the original repo_url so registry.Resolve hits the
+// same provider the session was created on (bare owner/repo falls back to the
+// first registered provider once more than one is configured).
+function sessionRepoURL(s) {
+  const fromField = (s.repo_url || "").trim();
+  if (fromField) return fromField;
+  if (s.owner && s.repo) return `${s.owner}/${s.repo}`;
+  return "";
+}
+
+function sessionPRLabel(s) {
+  if (s.owner && s.repo) return `${s.owner}/${s.repo} #${s.pr_number}`;
+  return `${sessionRepoURL(s)} #${s.pr_number}`;
+}
+
 function renderSession(s) {
   const issue = s.issue_url ? `<a href="${esc(s.issue_url)}" target="_blank" rel="noopener">issue #${s.issue_number}</a>` : "";
   const pr = s.pr_url ? `<a href="${esc(s.pr_url)}" target="_blank" rel="noopener">PR #${s.pr_number}</a>` : "";
@@ -374,9 +447,13 @@ function renderSession(s) {
   const toggle = runs.length
     ? `<button class="ghost" data-toggle="${esc(s.id)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "Hide runs" : `Runs (${runs.length})`}</button>`
     : "";
-  const del = (s.status === "watching" || s.status === "working")
-    ? `<a href="#" data-del="${esc(s.id)}">close</a>` : "";
+  const active = s.status === "watching" || s.status === "working";
+  const del = active ? `<a href="#" data-del="${esc(s.id)}">close</a>` : "";
   const rerun = s.status === "error" ? `<a href="#" data-rerun="${esc(s.id)}">rerun</a>` : "";
+  // Implement sessions with an open PR only: merged/closed PRs always fail
+  // CreateReviewSession, and review sessions already are a review.
+  const review = s.pr_number && active && s.mode !== "review"
+    ? `<a href="#" data-review="${esc(s.id)}">review</a>` : "";
   const errLine = s.error ? `<div class="prompt" style="color:var(--err)">${esc(s.error)}</div>` : "";
   const agent = s.agent ? `<span class="agent" title="coding agent">${esc(s.agent)}</span>` : "";
   const details = expanded && runs.length
@@ -390,7 +467,7 @@ function renderSession(s) {
     </div>
     <div class="prompt">${esc(s.prompt)}</div>
     ${errLine}
-    <div class="meta">${issue}${pr}<span>${formatCost(s.total_cost_usd)}</span><span>${formatDuration(s.total_time_seconds)}</span>${toggle}${del}${rerun}<span data-relative-time="${esc(s.created_at)}">${timeAgo(s.created_at)}</span></div>
+    <div class="meta">${issue}${pr}<span>${formatCost(s.total_cost_usd)}</span><span>${formatDuration(s.total_time_seconds)}</span>${toggle}${del}${rerun}${review}<span data-relative-time="${esc(s.created_at)}">${timeAgo(s.created_at)}</span></div>
     ${details}
   </div>`;
 }
@@ -454,6 +531,18 @@ $("sessions").addEventListener("click", async (e) => {
     const r = await fetch("/api/sessions/" + rerunID + "/rerun", { method: "POST" });
     if (!r.ok) { const j = await r.json().catch(() => ({})); alert(j.error || ("HTTP " + r.status)); }
     loadSessions();
+    return;
+  }
+  const reviewID = e.target.getAttribute("data-review");
+  if (reviewID) {
+    e.preventDefault();
+    const s = allSessions.find((x) => x.id === reviewID);
+    if (!s || !s.pr_number) return;
+    openReviewDialog({
+      repo_url: sessionRepoURL(s),
+      pr_number: s.pr_number,
+      label: sessionPRLabel(s),
+    });
   }
 });
 
@@ -488,20 +577,100 @@ $("new-form").addEventListener("submit", async (e) => {
   }
 });
 
+async function createReviewSession(body) {
+  const r = await fetch("/api/review-sessions", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    throw new Error(j.error || ("HTTP " + r.status));
+  }
+  return r.json();
+}
+
+$("review-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("review-form-err").textContent = "";
+  $("review-submit").disabled = true;
+  try {
+    const prNumber = Number.parseInt($("review-pr").value.trim(), 10);
+    if (!Number.isFinite(prNumber) || prNumber <= 0) {
+      throw new Error("pr_number must be a positive integer");
+    }
+    await createReviewSession({
+      repo_url: $("review-repo").value.trim(),
+      pr_number: prNumber,
+      webhook_url: $("review-webhook").value.trim() || undefined,
+      agent: $("review-agent").value || undefined,
+    });
+    $("review-pr").value = "";
+    loadSessions();
+  } catch (err) {
+    $("review-form-err").textContent = err.message;
+  } finally {
+    $("review-submit").disabled = false;
+  }
+});
+
+function openReviewDialog({ repo_url, pr_number, label }) {
+  pendingReview = { repo_url, pr_number };
+  $("review-dialog-err").textContent = "";
+  $("review-dialog-target").textContent = label || `${repo_url} #${pr_number}`;
+  $("review-dialog-agent").value = "";
+  $("review-dialog").showModal();
+}
+
+$("review-dialog-cancel").addEventListener("click", () => {
+  $("review-dialog").close();
+});
+
+$("review-dialog").addEventListener("close", () => {
+  pendingReview = null;
+  $("review-dialog-err").textContent = "";
+  $("review-dialog-submit").disabled = false;
+});
+
+$("review-dialog-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!pendingReview) return;
+  $("review-dialog-err").textContent = "";
+  $("review-dialog-submit").disabled = true;
+  try {
+    await createReviewSession({
+      repo_url: pendingReview.repo_url,
+      pr_number: pendingReview.pr_number,
+      agent: $("review-dialog-agent").value || undefined,
+    });
+    $("review-dialog").close();
+    loadSessions();
+  } catch (err) {
+    $("review-dialog-err").textContent = err.message;
+    $("review-dialog-submit").disabled = false;
+  }
+});
+
+function agentOptionsHTML(agents) {
+  // The empty-valued "Auto" option leaves the agent unspecified, so the server
+  // picks one at random from the available agents (CLI discovered on the host
+  // and not currently paused on a usage limit). /api/agents only lists agents
+  // discovered on the host, so the dropdown never offers one that can't run.
+  const opts = ['<option value="" selected>Auto (random available)</option>'];
+  for (const a of (agents || [])) {
+    opts.push(`<option value="${esc(a)}">${esc(a)}</option>`);
+  }
+  return opts.join("");
+}
+
 async function loadAgents() {
   try {
     const r = await fetch("/api/agents");
     const data = await r.json();
-    const sel = $("agent");
-    // The empty-valued "Auto" option leaves the agent unspecified, so the server
-    // picks one at random from the available agents (CLI discovered on the host
-    // and not currently paused on a usage limit). /api/agents only lists agents
-    // discovered on the host, so the dropdown never offers one that can't run.
-    const opts = ['<option value="" selected>Auto (random available)</option>'];
-    for (const a of (data.agents || [])) {
-      opts.push(`<option value="${esc(a)}">${esc(a)}</option>`);
-    }
-    sel.innerHTML = opts.join("");
+    const html = agentOptionsHTML(data.agents || []);
+    document.querySelectorAll("select.agent-select").forEach((sel) => {
+      const prev = sel.value;
+      sel.innerHTML = html;
+      if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+    });
   } catch (e) {}
 }
 

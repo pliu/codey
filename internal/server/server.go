@@ -6,9 +6,11 @@ package server
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http"
 
+	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/manager"
 	"github.com/pliu/codey/internal/session"
 	"github.com/pliu/codey/internal/store"
@@ -23,6 +25,13 @@ type createSessionRequest struct {
 	BaseBranch string `json:"base_branch,omitempty"`
 	NewRepo    bool   `json:"new_repo,omitempty"`
 	Private    *bool  `json:"private,omitempty"`     // new repos default to private
+	WebhookURL string `json:"webhook_url,omitempty"` // per-session notifications
+	Agent      string `json:"agent,omitempty"`       // coding agent; empty = default
+}
+
+type createReviewSessionRequest struct {
+	RepoURL    string `json:"repo_url"`
+	PRNumber   int    `json:"pr_number"`
 	WebhookURL string `json:"webhook_url,omitempty"` // per-session notifications
 	Agent      string `json:"agent,omitempty"`       // coding agent; empty = default
 }
@@ -62,6 +71,30 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 		})
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		resp, err := makeSessionResponse(st, s)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, resp)
+	})
+
+	mux.HandleFunc("POST /api/review-sessions", func(w http.ResponseWriter, r *http.Request) {
+		var req createReviewSessionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+			return
+		}
+		s, err := m.CreateReviewSession(r.Context(), manager.CreateReviewParams{
+			RepoURL:    req.RepoURL,
+			PRNumber:   req.PRNumber,
+			WebhookURL: req.WebhookURL,
+			Agent:      req.Agent,
+		})
+		if err != nil {
+			writeError(w, createReviewHTTPStatus(err), err.Error())
 			return
 		}
 		resp, err := makeSessionResponse(st, s)
@@ -174,4 +207,17 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// createReviewHTTPStatus maps CreateReviewSession errors to HTTP statuses:
+// missing PR → 404, provider/network failures → 502, validation/input → 400.
+func createReviewHTTPStatus(err error) int {
+	switch {
+	case errors.Is(err, hosting.ErrNotFound):
+		return http.StatusNotFound
+	case manager.IsUpstream(err):
+		return http.StatusBadGateway
+	default:
+		return http.StatusBadRequest
+	}
 }
