@@ -27,6 +27,13 @@ type createSessionRequest struct {
 	Agent      string `json:"agent,omitempty"`       // coding agent; empty = default
 }
 
+type createReviewSessionRequest struct {
+	RepoURL    string `json:"repo_url"`
+	PRNumber   int    `json:"pr_number"`
+	WebhookURL string `json:"webhook_url,omitempty"` // per-session notifications
+	Agent      string `json:"agent,omitempty"`       // coding agent; empty = default
+}
+
 // sessionResponse joins the session lifecycle record with its run log. Cost
 // and time are derived from every run, successful or failed, rather than kept
 // as a second set of mutable aggregates on the session document.
@@ -57,6 +64,30 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			BaseBranch: req.BaseBranch,
 			NewRepo:    req.NewRepo,
 			Private:    private,
+			WebhookURL: req.WebhookURL,
+			Agent:      req.Agent,
+		})
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		resp, err := makeSessionResponse(st, s)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, resp)
+	})
+
+	mux.HandleFunc("POST /api/review-sessions", func(w http.ResponseWriter, r *http.Request) {
+		var req createReviewSessionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+			return
+		}
+		s, err := m.CreateReviewSession(manager.CreateReviewParams{
+			RepoURL:    req.RepoURL,
+			PRNumber:   req.PRNumber,
 			WebhookURL: req.WebhookURL,
 			Agent:      req.Agent,
 		})

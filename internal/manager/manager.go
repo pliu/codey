@@ -11,7 +11,7 @@
 //   - initial.go: a session's first turn - workspace, agent, pull request.
 //   - poll.go: the poll loop and the PR work unit (comments/commits -> reply).
 //   - issues.go: label-driven issue sessions.
-//   - review.go: one-shot PR review sessions triggered by comments.
+//   - review.go: one-shot PR review sessions (comment triggers and API).
 //   - prompts.go: the prompt templates sent to coding agents.
 //   - quoting.go: how a comment history is rendered into those prompts.
 //   - markers.go: the markers and footers codey stamps its own posts with, and
@@ -419,6 +419,84 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 	}
 	m.startInitial(id)
 	return s, nil
+}
+
+// CreateReviewParams are the inputs for a one-shot PR review session.
+type CreateReviewParams struct {
+	RepoURL    string
+	PRNumber   int
+	WebhookURL string // optional: deliver this session's events here too
+	Agent      string // coding agent name; empty uses the default
+}
+
+// CreateReviewSession starts a one-shot review of an open pull request. Unlike
+// comment-triggered reviews, this is requested explicitly (HTTP API) and does
+// not claim a trigger comment.
+func (m *Manager) CreateReviewSession(p CreateReviewParams) (session.Session, error) {
+	prov, owner, repo, err := m.registry.Resolve(p.RepoURL)
+	if err != nil {
+		return session.Session{}, err
+	}
+	if p.PRNumber <= 0 {
+		return session.Session{}, errors.New("pr_number is required")
+	}
+	if p.WebhookURL != "" && !notify.ValidWebhookURL(p.WebhookURL) {
+		return session.Session{}, errors.New("webhook_url must be an http(s) URL")
+	}
+	if p.Agent != "" {
+		if _, err := m.agents.Get(p.Agent); err != nil {
+			return session.Session{}, err
+		}
+		if !m.agents.IsAvailable(p.Agent) {
+			return session.Session{}, fmt.Errorf("agent %q is not available on this host (available: %v)",
+				p.Agent, m.agents.Available())
+		}
+	}
+	state, headSHA, err := prov.PRInfo(context.Background(), owner, repo, p.PRNumber)
+	if err != nil {
+		return session.Session{}, err
+	}
+	if state != hosting.PROpen {
+		return session.Session{}, fmt.Errorf("pull request %s/%s#%d is %s, not open", owner, repo, p.PRNumber, state)
+	}
+	id := newID()
+	now := time.Now().UTC()
+	s := session.Session{
+		ID:                id,
+		Mode:              session.ModeReview,
+		RepoURL:           p.RepoURL,
+		Provider:          prov.Name(),
+		Agent:             m.pickAgent(p.Agent),
+		AgentAutoSelected: p.Agent == "",
+		Owner:             owner,
+		Repo:              repo,
+		WebhookURL:        p.WebhookURL,
+		Prompt:            fmt.Sprintf("Review pull request %s/%s#%d.", owner, repo, p.PRNumber),
+		Workspace:         filepath.Join(m.cfg.WorkspaceDir, id),
+		PRNumber:          p.PRNumber,
+		PRURL:             prURLFor(prov, owner, repo, p.PRNumber),
+		Status:            session.StatusWorking,
+		LastCheckedAt:     now,
+		LastHeadSHA:       headSHA,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := m.store.Put(s); err != nil {
+		return session.Session{}, err
+	}
+	log.Printf("session %s: created PR review for %s/%s#%d", id, owner, repo, p.PRNumber)
+	m.startReview(id)
+	return s, nil
+}
+
+// prURLFor builds a browser URL for a PR from the provider's plain clone URL
+// when that URL is HTTP(S). Local or other clone URLs leave PRURL empty.
+func prURLFor(prov hosting.Provider, owner, repo string, number int) string {
+	base := strings.TrimSuffix(prov.PlainCloneURL(owner, repo), ".git")
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		return ""
+	}
+	return fmt.Sprintf("%s/pull/%d", base, number)
 }
 
 // launch runs task(id) in a goroutine when a concurrency slot is free for the

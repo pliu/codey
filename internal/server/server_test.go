@@ -63,6 +63,20 @@ func TestCreateSessionValidation(t *testing.T) {
 	}
 }
 
+func TestCreateReviewSessionValidation(t *testing.T) {
+	h, _ := newTestServer(t)
+
+	if w := do(t, h, "POST", "/api/review-sessions", "{not json"); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid JSON = %d", w.Code)
+	}
+	if w := do(t, h, "POST", "/api/review-sessions", `{"repo_url":"???","pr_number":1}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad repo url = %d", w.Code)
+	}
+	if w := do(t, h, "POST", "/api/review-sessions", `{"repo_url":"o/r"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("missing pr_number = %d", w.Code)
+	}
+}
+
 func TestGetAndListSessions(t *testing.T) {
 	h, st := newTestServer(t)
 

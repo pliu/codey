@@ -195,6 +195,20 @@ curl -X POST localhost:8080/api/sessions \
 
 With `new_repo: true`, codey creates the repository on GitHub (`private` defaults to `true`; the token needs repo-creation permission), initializes the base branch with an empty commit, and makes the **first content commit a design doc only** (`DESIGN.md`) — architecture, milestones, and a clarifying-questions section — opened as a PR. Answer the clarifying questions in PR comments; the session updates the design and, once you say the design is agreed, implements it on the same PR through the normal feedback loop.
 
+### Create a review session
+
+```sh
+curl -X POST localhost:8080/api/review-sessions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "repo_url": "owner/repo",
+    "pr_number": 42,
+    "agent": "codex"
+  }'
+```
+
+Starts a one-shot review of an open pull request without requiring a `/codey review` trigger comment. `repo_url` accepts the same forms as create-session; `pr_number` is required and must refer to an open PR. Optional `"agent"` and `"webhook_url"` behave like create-session. Returns `202` with the session record; the review runs asynchronously and the session ends with status `reviewed` after posting (same lifecycle as comment-triggered reviews).
+
 ### Inspect / manage
 
 ```sh

@@ -462,6 +462,75 @@ func TestValidateReviewAlwaysComment(t *testing.T) {
 	}
 }
 
+func TestCreateReviewSessionAPI(t *testing.T) {
+	dir := t.TempDir()
+	bare := seedOrigin(t, dir)
+	head := seedPullRef(t, bare, 7)
+	fake := &fakeProvider{
+		bare:      bare,
+		plain:     "https://github.com/owner/repo.git",
+		state:     hosting.PROpen,
+		headSHA:   head,
+		diffLines: map[string]map[int]bool{"README.md": {1: true}},
+	}
+	m, st := newTestManager(t, fake)
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		return &agent.Result{SessionID: "api-review", Result: `{"event":"COMMENT","summary":"LGTM","comments":[]}`}, nil
+	}
+
+	s, err := m.CreateReviewSession(CreateReviewParams{
+		RepoURL:  "owner/repo",
+		PRNumber: 7,
+		Agent:    "codex",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Mode != session.ModeReview || s.PRNumber != 7 || s.Agent != "codex" || s.AgentAutoSelected {
+		t.Fatalf("created session = %+v", s)
+	}
+	if s.ReviewTriggerCommentID != 0 {
+		t.Fatalf("API reviews must not claim a trigger comment: %+v", s)
+	}
+	if s.PRURL != "https://github.com/owner/repo/pull/7" {
+		t.Fatalf("PRURL = %q", s.PRURL)
+	}
+	if s.LastHeadSHA != head {
+		t.Fatalf("LastHeadSHA = %q, want %q", s.LastHeadSHA, head)
+	}
+
+	done := waitStatus(t, st, s.ID, session.StatusReviewed)
+	if done.Status != session.StatusReviewed {
+		t.Fatalf("status = %q", done.Status)
+	}
+	if len(fake.postedReviews) != 1 {
+		t.Fatalf("posted reviews = %d", len(fake.postedReviews))
+	}
+}
+
+func TestCreateReviewSessionAPIValidation(t *testing.T) {
+	fake := &fakeProvider{state: hosting.PRClosed, headSHA: "dead"}
+	m, _ := newTestManager(t, fake)
+
+	if _, err := m.CreateReviewSession(CreateReviewParams{RepoURL: "owner/repo"}); err == nil {
+		t.Fatal("missing pr_number should fail")
+	}
+	if _, err := m.CreateReviewSession(CreateReviewParams{RepoURL: "owner/repo", PRNumber: 1}); err == nil {
+		t.Fatal("closed PR should fail")
+	}
+	fake.state = hosting.PROpen
+	if _, err := m.CreateReviewSession(CreateReviewParams{
+		RepoURL: "owner/repo", PRNumber: 1, Agent: "nope",
+	}); err == nil {
+		t.Fatal("unknown agent should fail")
+	}
+	if _, err := m.CreateReviewSession(CreateReviewParams{
+		RepoURL: "owner/repo", PRNumber: 1, WebhookURL: "not-a-url",
+	}); err == nil {
+		t.Fatal("invalid webhook should fail")
+	}
+}
+
 func TestCreateReviewSessionAgentSelection(t *testing.T) {
 	tests := []struct {
 		name          string
