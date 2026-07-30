@@ -68,6 +68,22 @@
     display: flex; align-items: center; gap: 8px; font-weight: 600;
   }
   .panel h2 button { margin-left: auto; }
+  .tabs {
+    display: flex; border-bottom: 1px solid var(--border-soft);
+  }
+  button.tab {
+    flex: 1; position: relative; padding: 15px 18px; border-radius: 0;
+    background: transparent; color: var(--muted); box-shadow: none;
+    font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.09em;
+  }
+  button.tab::after {
+    content: ""; position: absolute; right: 18px; bottom: -1px; left: 18px;
+    height: 2px; border-radius: 2px 2px 0 0; background: transparent;
+  }
+  button.tab[aria-selected=true] { color: var(--text); }
+  button.tab[aria-selected=true]::after { background: var(--accent); }
+  button.tab:hover { color: var(--text); background: rgba(255,255,255,0.025); transform: none; filter: none; }
+  button.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
   form { padding: 18px; display: flex; flex-direction: column; gap: 14px; }
   .field { display: flex; flex-direction: column; gap: 6px; }
   label { font-size: 12.5px; color: var(--muted); font-weight: 500; }
@@ -181,63 +197,66 @@
 
 <main>
   <div class="panel">
-    <h2>New session</h2>
-    <form id="new-form">
-      <div class="field">
-        <label for="repo">Repository (owner/repo or URL)</label>
-        <input type="text" id="repo" placeholder="owner/repo" autocomplete="off" required />
-      </div>
-      <div class="field">
-        <label for="prompt">Prompt</label>
-        <textarea id="prompt" placeholder="Add a /metrics endpoint exposing Prometheus counters" required></textarea>
-      </div>
-      <div class="field">
-        <label for="base">Base branch (optional)</label>
-        <input type="text" id="base" placeholder="default branch" autocomplete="off" />
-      </div>
-      <div class="field">
-        <label for="webhook">Webhook URL for this session (optional)</label>
-        <input type="text" id="webhook" placeholder="https://your-endpoint.example/hook (receives raw event JSON)" autocomplete="off" />
-      </div>
-      <div class="field">
-        <label for="agent">Coding agent</label>
-        <select id="agent" class="agent-select"></select>
-      </div>
-      <div class="row">
-        <span class="check"><input type="checkbox" id="new-repo" /> <label for="new-repo" style="color:var(--text)">Create new repo (design doc first)</label></span>
-        <span class="check"><input type="checkbox" id="private" checked /> <label for="private" style="color:var(--text)">Private</label></span>
-      </div>
-      <div class="row">
-        <button type="submit" id="submit">Create session</button>
-        <span class="err-msg" id="form-err"></span>
-      </div>
-    </form>
-  </div>
-
-  <div class="panel">
-    <h2>New review</h2>
-    <form id="review-form">
-      <div class="field">
-        <label for="review-repo">Repository (owner/repo or URL)</label>
-        <input type="text" id="review-repo" placeholder="owner/repo" autocomplete="off" required />
-      </div>
-      <div class="field">
-        <label for="review-pr">Pull request number</label>
-        <input type="text" id="review-pr" inputmode="numeric" pattern="[1-9][0-9]*" placeholder="42" autocomplete="off" required />
-      </div>
-      <div class="field">
-        <label for="review-webhook">Webhook URL for this session (optional)</label>
-        <input type="text" id="review-webhook" placeholder="https://your-endpoint.example/hook (receives raw event JSON)" autocomplete="off" />
-      </div>
-      <div class="field">
-        <label for="review-agent">Coding agent</label>
-        <select id="review-agent" class="agent-select"></select>
-      </div>
-      <div class="row">
-        <button type="submit" id="review-submit">Create review</button>
-        <span class="err-msg" id="review-form-err"></span>
-      </div>
-    </form>
+    <div class="tabs" role="tablist" aria-label="New session type">
+      <button type="button" class="tab" id="new-session-tab" role="tab" aria-selected="true" aria-controls="new-session-panel" data-tab="new-session-panel">New session</button>
+      <button type="button" class="tab" id="new-review-tab" role="tab" aria-selected="false" aria-controls="new-review-panel" data-tab="new-review-panel" tabindex="-1">New review</button>
+    </div>
+    <div id="new-session-panel" role="tabpanel" aria-labelledby="new-session-tab">
+      <form id="new-form">
+        <div class="field">
+          <label for="repo">Repository (owner/repo or URL)</label>
+          <input type="text" id="repo" placeholder="owner/repo" autocomplete="off" required />
+        </div>
+        <div class="field">
+          <label for="prompt">Prompt</label>
+          <textarea id="prompt" placeholder="Add a /metrics endpoint exposing Prometheus counters" required></textarea>
+        </div>
+        <div class="field">
+          <label for="base">Base branch (optional)</label>
+          <input type="text" id="base" placeholder="default branch" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="webhook">Webhook URL for this session (optional)</label>
+          <input type="text" id="webhook" placeholder="https://your-endpoint.example/hook (receives raw event JSON)" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="agent">Coding agent</label>
+          <select id="agent" class="agent-select"></select>
+        </div>
+        <div class="row">
+          <span class="check"><input type="checkbox" id="new-repo" /> <label for="new-repo" style="color:var(--text)">Create new repo (design doc first)</label></span>
+          <span class="check"><input type="checkbox" id="private" checked /> <label for="private" style="color:var(--text)">Private</label></span>
+        </div>
+        <div class="row">
+          <button type="submit" id="submit">Create session</button>
+          <span class="err-msg" id="form-err"></span>
+        </div>
+      </form>
+    </div>
+    <div id="new-review-panel" role="tabpanel" aria-labelledby="new-review-tab" hidden>
+      <form id="review-form">
+        <div class="field">
+          <label for="review-repo">Repository (owner/repo or URL)</label>
+          <input type="text" id="review-repo" placeholder="owner/repo" autocomplete="off" required />
+        </div>
+        <div class="field">
+          <label for="review-pr">Pull request number</label>
+          <input type="text" id="review-pr" inputmode="numeric" pattern="[1-9][0-9]*" placeholder="42" autocomplete="off" required />
+        </div>
+        <div class="field">
+          <label for="review-webhook">Webhook URL for this session (optional)</label>
+          <input type="text" id="review-webhook" placeholder="https://your-endpoint.example/hook (receives raw event JSON)" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="review-agent">Coding agent</label>
+          <select id="review-agent" class="agent-select"></select>
+        </div>
+        <div class="row">
+          <button type="submit" id="review-submit">Create review</button>
+          <span class="err-msg" id="review-form-err"></span>
+        </div>
+      </form>
+    </div>
   </div>
 
   <div class="panel">
@@ -287,6 +306,30 @@ const KNOWN_STATUSES = ["working", "watching", "merged", "closed", "reviewed", "
 let allSessions = [];
 // Pending target for the session-card review shortcut dialog.
 let pendingReview = null;
+
+function selectCreationTab(selectedTab) {
+  document.querySelectorAll("[data-tab]").forEach((tab) => {
+    const selected = tab === selectedTab;
+    tab.setAttribute("aria-selected", selected);
+    tab.tabIndex = selected ? 0 : -1;
+    $(tab.getAttribute("aria-controls")).hidden = !selected;
+  });
+}
+
+document.querySelectorAll("[data-tab]").forEach((tab, index, tabs) => {
+  tab.addEventListener("click", () => selectCreationTab(tab));
+  tab.addEventListener("keydown", (e) => {
+    let next = null;
+    if (e.key === "ArrowRight") next = tabs[(index + 1) % tabs.length];
+    if (e.key === "ArrowLeft") next = tabs[(index - 1 + tabs.length) % tabs.length];
+    if (e.key === "Home") next = tabs[0];
+    if (e.key === "End") next = tabs[tabs.length - 1];
+    if (!next) return;
+    e.preventDefault();
+    selectCreationTab(next);
+    next.focus();
+  });
+});
 
 function timeAgo(iso) {
   const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
