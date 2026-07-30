@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -18,38 +17,28 @@ import (
 // createIssueSession atomically claims a labeled issue. claimed is false when
 // another session already owns the issue.
 func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (session.Session, bool, error) {
-	id := newID()
-	now := time.Now().UTC()
 	requestedAgent, description := m.issueAgentDirective(iss.Body)
-	s := session.Session{
-		ID: id,
+	s := m.newSession(sessionSpec{
 		// Same lifecycle as prompt-driven sessions (implement → PR → watch).
-		// CreateSession sets this; without it Mode is empty and only works
-		// because resume/poll treat non-ModeReview as implement.
-		Mode:              session.ModeImplement,
-		RepoURL:           iss.Owner + "/" + iss.Repo,
-		Provider:          prov.Name(),
-		Agent:             m.pickAgent(requestedAgent),
-		AgentAutoSelected: requestedAgent == "",
-		Owner:             iss.Owner,
-		Repo:              iss.Repo,
-		Prompt:            issueTask(iss.Title, description),
-		IssueNumber:       iss.Number,
-		IssueURL:          iss.HTMLURL,
-		Branch:            "codey/" + id,
-		Workspace:         filepath.Join(m.cfg.WorkspaceDir, id),
-		Status:            session.StatusWorking,
-		LastCheckedAt:     now,
-		CreatedAt:         now,
-		UpdatedAt:         now,
-	}
+		// Without the mode set, Mode is empty and only works because resume/poll
+		// treat non-ModeReview as implement.
+		mode:    session.ModeImplement,
+		prov:    prov,
+		repoURL: iss.Owner + "/" + iss.Repo,
+		owner:   iss.Owner,
+		repo:    iss.Repo,
+		agent:   requestedAgent,
+	})
+	s.Prompt = issueTask(iss.Title, description)
+	s.IssueNumber = iss.Number
+	s.IssueURL = iss.HTMLURL
 	if err := m.store.Put(s); err != nil {
 		if isDuplicateClaim(err) {
 			return session.Session{}, false, nil
 		}
 		return session.Session{}, false, err
 	}
-	log.Printf("session %s: created for issue %s/%s#%d", id, iss.Owner, iss.Repo, iss.Number)
+	log.Printf("session %s: created for issue %s/%s#%d", s.ID, iss.Owner, iss.Repo, iss.Number)
 	return s, true, nil
 }
 

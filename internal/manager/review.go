@@ -3,9 +3,9 @@ package manager
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -244,13 +244,8 @@ func (m *Manager) pollReviewTriggers(ctx context.Context) {
 			if !matches || claimed[triggerKey{prov.Name(), pr.Owner, pr.Repo, cm.ID}] {
 				continue
 			}
-			s, ok, err := m.createReviewSession(ctx, prov, pr, cm, requestedAgent)
-			if err != nil {
+			if _, err := m.claimReviewTrigger(ctx, prov, pr, cm, requestedAgent); err != nil && !skippedTrigger(err) {
 				log.Printf("create review session for %s/%s#%d comment %d: %v", pr.Owner, pr.Repo, pr.Number, cm.ID, err)
-				continue
-			}
-			if ok {
-				m.startReview(s.ID)
 			}
 		}
 	}
@@ -302,56 +297,186 @@ func parseReviewTrigger(body, trigger string) (requestedAgent string, matches bo
 	return strings.TrimSpace(withoutLeadingSpace), true
 }
 
-func (m *Manager) createReviewSession(ctx context.Context, prov hosting.Provider, pr session.PullRequest, cm session.Comment, requestedAgent string) (session.Session, bool, error) {
-	state, headSHA, err := prov.PRInfo(ctx, pr.Owner, pr.Repo, pr.Number)
+// CreateReviewParams are the inputs for a one-shot PR review session.
+type CreateReviewParams struct {
+	RepoURL    string
+	PRNumber   int
+	WebhookURL string // optional: deliver this session's events here too
+	Agent      string // coding agent name; empty uses the default
+}
+
+// CreateReviewSession starts a one-shot review of an open pull request that was
+// asked for explicitly (HTTP API), rather than by a trigger comment. ctx bounds
+// the provider call that checks the PR is open (typically the HTTP request
+// context).
+//
+// Errors: validation/input problems are plain errors, including a pull request
+// that isn't open; a missing PR wraps hosting.ErrNotFound; other provider
+// failures wrap *UpstreamError.
+func (m *Manager) CreateReviewSession(ctx context.Context, p CreateReviewParams) (session.Session, error) {
+	prov, owner, repo, err := m.registry.Resolve(p.RepoURL)
 	if err != nil {
-		return session.Session{}, false, err
+		return session.Session{}, err
+	}
+	if p.PRNumber <= 0 {
+		return session.Session{}, errors.New("pr_number is required")
+	}
+	if err := m.validateRequest(p.WebhookURL, p.Agent); err != nil {
+		return session.Session{}, err
+	}
+	return m.createReview(ctx, reviewRequest{
+		prov:       prov,
+		repoURL:    p.RepoURL,
+		owner:      owner,
+		repo:       repo,
+		prNumber:   p.PRNumber,
+		agent:      p.Agent,
+		webhookURL: p.WebhookURL,
+	})
+}
+
+// claimReviewTrigger creates the review a trigger comment asked for. The
+// request came through a PR comment rather than an API call, so there is nobody
+// to report a bad agent name to: an unusable one is logged and the agent is
+// selected automatically instead (triggerAgent). The comment is claimed on the
+// session, which is what keeps repeated feed scans from reviewing twice.
+func (m *Manager) claimReviewTrigger(ctx context.Context, prov hosting.Provider, pr session.PullRequest, cm session.Comment, requestedAgent string) (session.Session, error) {
+	return m.createReview(ctx, reviewRequest{
+		prov:             prov,
+		repoURL:          pr.Owner + "/" + pr.Repo,
+		owner:            pr.Owner,
+		repo:             pr.Repo,
+		prNumber:         pr.Number,
+		prURL:            pr.HTMLURL,
+		agent:            m.triggerAgent(requestedAgent, cm.ID),
+		triggerCommentID: cm.ID,
+	})
+}
+
+// reviewRequest is a request to review one pull request, from either entry
+// point: the HTTP API or a trigger comment on the pull request itself. The
+// fields below prNumber are the only things the two disagree about.
+type reviewRequest struct {
+	prov             hosting.Provider
+	repoURL          string
+	owner, repo      string
+	prNumber         int
+	prURL            string // browser URL when the provider reported one; derived otherwise
+	agent            string // requested agent; "" selects one automatically
+	webhookURL       string
+	triggerCommentID int64 // 0 when the review wasn't triggered by a comment
+}
+
+// task is what the session was created to do: its stored prompt, which also
+// records the comment that asked when there was one.
+func (r reviewRequest) task() string {
+	if r.triggerCommentID != 0 {
+		return fmt.Sprintf("Review pull request %s/%s#%d after trigger comment %d.",
+			r.owner, r.repo, r.prNumber, r.triggerCommentID)
+	}
+	return fmt.Sprintf("Review pull request %s/%s#%d.", r.owner, r.repo, r.prNumber)
+}
+
+// prNotOpenError reports a pull request that has already been merged or closed,
+// so there is nothing to review. The API surfaces it as a bad request; trigger
+// discovery skips such a pull request silently (see skippedTrigger).
+type prNotOpenError struct {
+	owner, repo string
+	number      int
+	state       string
+}
+
+func (e *prNotOpenError) Error() string {
+	return fmt.Sprintf("pull request %s/%s#%d is %s, not open", e.owner, e.repo, e.number, e.state)
+}
+
+// errTriggerClaimed means another session already owns the trigger comment, per
+// the store's unique index. Two scans racing on the same comment is expected,
+// not a failure.
+var errTriggerClaimed = errors.New("review trigger comment is already claimed")
+
+// skippedTrigger reports the outcomes trigger discovery treats as "nothing to
+// do here" rather than as an error worth logging.
+func skippedTrigger(err error) bool {
+	var notOpen *prNotOpenError
+	return errors.As(err, &notOpen) || errors.Is(err, errTriggerClaimed)
+}
+
+// createReview is the one place a review session is built: it confirms the pull
+// request is still open, records the session against the head it is reviewing,
+// and launches the review task. Both entry points come through here, so what a
+// review session looks like doesn't depend on how it was asked for.
+func (m *Manager) createReview(ctx context.Context, req reviewRequest) (session.Session, error) {
+	state, headSHA, err := req.prov.PRInfo(ctx, req.owner, req.repo, req.prNumber)
+	if err != nil {
+		if errors.Is(err, hosting.ErrNotFound) {
+			return session.Session{}, err
+		}
+		return session.Session{}, &UpstreamError{Err: err}
 	}
 	if state != hosting.PROpen {
-		return session.Session{}, false, nil
+		return session.Session{}, &prNotOpenError{owner: req.owner, repo: req.repo, number: req.prNumber, state: state}
 	}
-	id := newID()
-	now := time.Now().UTC()
-	autoSelected := requestedAgent == ""
-	if requestedAgent != "" {
-		if _, err := m.agents.Get(requestedAgent); err != nil {
-			log.Printf("PR review trigger comment %d requested unknown agent %q; selecting an available agent", cm.ID, requestedAgent)
-			requestedAgent = ""
-			autoSelected = true
-		} else if !m.agents.IsAvailable(requestedAgent) {
-			log.Printf("PR review trigger comment %d requested agent %q, which is not installed on this host; selecting an available agent", cm.ID, requestedAgent)
-			requestedAgent = ""
-			autoSelected = true
-		}
+	s := m.newSession(sessionSpec{
+		mode:       session.ModeReview,
+		prov:       req.prov,
+		repoURL:    req.repoURL,
+		owner:      req.owner,
+		repo:       req.repo,
+		agent:      req.agent,
+		webhookURL: req.webhookURL,
+	})
+	s.Prompt = req.task()
+	s.PRNumber = req.prNumber
+	s.PRURL = req.prURL
+	if s.PRURL == "" {
+		s.PRURL = prURLFor(req.prov, req.owner, req.repo, req.prNumber)
 	}
-	s := session.Session{
-		ID:                     id,
-		Mode:                   session.ModeReview,
-		RepoURL:                pr.Owner + "/" + pr.Repo,
-		Provider:               prov.Name(),
-		Agent:                  m.pickAgent(requestedAgent),
-		AgentAutoSelected:      autoSelected,
-		Owner:                  pr.Owner,
-		Repo:                   pr.Repo,
-		Prompt:                 fmt.Sprintf("Review pull request %s/%s#%d after trigger comment %d.", pr.Owner, pr.Repo, pr.Number, cm.ID),
-		Workspace:              filepath.Join(m.cfg.WorkspaceDir, id),
-		PRNumber:               pr.Number,
-		PRURL:                  pr.HTMLURL,
-		ReviewTriggerCommentID: cm.ID,
-		Status:                 session.StatusWorking,
-		LastCheckedAt:          now,
-		LastHeadSHA:            headSHA,
-		CreatedAt:              now,
-		UpdatedAt:              now,
-	}
+	s.ReviewTriggerCommentID = req.triggerCommentID
+	s.LastHeadSHA = headSHA
 	if err := m.store.Put(s); err != nil {
 		if isDuplicateClaim(err) {
-			return session.Session{}, false, nil
+			return session.Session{}, errTriggerClaimed
 		}
-		return session.Session{}, false, err
+		return session.Session{}, err
 	}
-	log.Printf("session %s: claimed PR review trigger %s/%s#%d comment %d", id, pr.Owner, pr.Repo, pr.Number, cm.ID)
-	return s, true, nil
+	if req.triggerCommentID != 0 {
+		log.Printf("session %s: claimed PR review trigger %s/%s#%d comment %d",
+			s.ID, req.owner, req.repo, req.prNumber, req.triggerCommentID)
+	} else {
+		log.Printf("session %s: created PR review for %s/%s#%d", s.ID, req.owner, req.repo, req.prNumber)
+	}
+	m.startReview(s.ID)
+	return s, nil
+}
+
+// triggerAgent keeps the agent name a trigger comment asked for only when it
+// names an agent that can actually run here. Anything else falls back to
+// automatic selection: a comment is not a place to report a validation error,
+// and refusing the review outright over a typo is worse than picking an agent.
+func (m *Manager) triggerAgent(requested string, commentID int64) string {
+	if requested == "" {
+		return ""
+	}
+	if _, err := m.agents.Get(requested); err != nil {
+		log.Printf("PR review trigger comment %d requested unknown agent %q; selecting an available agent", commentID, requested)
+		return ""
+	}
+	if !m.agents.IsAvailable(requested) {
+		log.Printf("PR review trigger comment %d requested agent %q, which is not installed on this host; selecting an available agent", commentID, requested)
+		return ""
+	}
+	return requested
+}
+
+// prURLFor builds a browser URL for a PR from the provider's plain clone URL
+// when that URL is HTTP(S). Local or other clone URLs leave PRURL empty.
+func prURLFor(prov hosting.Provider, owner, repo string, number int) string {
+	base := strings.TrimSuffix(prov.PlainCloneURL(owner, repo), ".git")
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		return ""
+	}
+	return fmt.Sprintf("%s/pull/%d", base, number)
 }
 
 type structuredReview struct {

@@ -373,60 +373,96 @@ func (m *Manager) CreateSession(p CreateParams) (session.Session, error) {
 	if strings.TrimSpace(p.Prompt) == "" {
 		return session.Session{}, errors.New("prompt is required")
 	}
-	if p.WebhookURL != "" && !notify.ValidWebhookURL(p.WebhookURL) {
-		return session.Session{}, errors.New("webhook_url must be an http(s) URL")
-	}
-	// Validate an explicitly requested agent; an empty request is filled by
-	// pickAgent (random among the available agents) below.
-	if p.Agent != "" {
-		if _, err := m.agents.Get(p.Agent); err != nil {
-			return session.Session{}, err
-		}
-		if !m.agents.IsAvailable(p.Agent) {
-			return session.Session{}, fmt.Errorf("agent %q is not available on this host (available: %v)",
-				p.Agent, m.agents.Available())
-		}
+	if err := m.validateRequest(p.WebhookURL, p.Agent); err != nil {
+		return session.Session{}, err
 	}
 	baseBranch := p.BaseBranch
 	if p.NewRepo && baseBranch == "" {
 		baseBranch = "main"
 	}
+	s := m.newSession(sessionSpec{
+		mode:       session.ModeImplement,
+		prov:       prov,
+		repoURL:    p.RepoURL,
+		owner:      owner,
+		repo:       repo,
+		agent:      p.Agent,
+		webhookURL: p.WebhookURL,
+	})
+	s.NewRepo = p.NewRepo
+	s.Private = p.Private
+	s.Prompt = p.Prompt
+	s.BaseBranch = baseBranch
+	if err := m.store.Put(s); err != nil {
+		return session.Session{}, err
+	}
+	m.startInitial(s.ID)
+	return s, nil
+}
+
+// validateRequest checks the inputs an externally requested session shares,
+// whichever kind it is: an optional per-session webhook and an explicitly
+// requested agent. An empty agent request is not an error — pickAgent fills it
+// with one of the available agents when the record is built.
+func (m *Manager) validateRequest(webhookURL, agentName string) error {
+	if webhookURL != "" && !notify.ValidWebhookURL(webhookURL) {
+		return errors.New("webhook_url must be an http(s) URL")
+	}
+	if agentName == "" {
+		return nil
+	}
+	if _, err := m.agents.Get(agentName); err != nil {
+		return err
+	}
+	if !m.agents.IsAvailable(agentName) {
+		return fmt.Errorf("agent %q is not available on this host (available: %v)",
+			agentName, m.agents.Available())
+	}
+	return nil
+}
+
+// sessionSpec is what every way of creating a session has to say: which mode it
+// runs in, where the work lives, and how the agent and notifications were
+// requested. agent is the requested name, not the resolved one — newSession
+// resolves it, so no caller has to keep Agent and AgentAutoSelected in sync.
+type sessionSpec struct {
+	mode        string
+	prov        hosting.Provider
+	repoURL     string
+	owner, repo string
+	agent       string // requested agent; "" selects one automatically
+	webhookURL  string
+}
+
+// newSession builds the part of a session record that does not depend on what
+// triggered it: identity, provider, selected agent, workspace, and initial
+// lifecycle state. Callers fill in the rest — prompt, and the pull request or
+// issue the session is about — before storing it.
+func (m *Manager) newSession(spec sessionSpec) session.Session {
 	id := newID()
 	now := time.Now().UTC()
 	s := session.Session{
 		ID:                id,
-		Mode:              session.ModeImplement,
-		RepoURL:           p.RepoURL,
-		Provider:          prov.Name(),
-		Agent:             m.pickAgent(p.Agent),
-		AgentAutoSelected: p.Agent == "",
-		Owner:             owner,
-		Repo:              repo,
-		NewRepo:           p.NewRepo,
-		Private:           p.Private,
-		WebhookURL:        p.WebhookURL,
-		Prompt:            p.Prompt,
-		BaseBranch:        baseBranch,
-		Branch:            "codey/" + id,
+		Mode:              spec.mode,
+		RepoURL:           spec.repoURL,
+		Provider:          spec.prov.Name(),
+		Agent:             m.pickAgent(spec.agent),
+		AgentAutoSelected: spec.agent == "",
+		Owner:             spec.owner,
+		Repo:              spec.repo,
+		WebhookURL:        spec.webhookURL,
 		Workspace:         filepath.Join(m.cfg.WorkspaceDir, id),
 		Status:            session.StatusWorking,
 		LastCheckedAt:     now,
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
-	if err := m.store.Put(s); err != nil {
-		return session.Session{}, err
+	// Implement sessions commit to a branch of their own; a review session never
+	// writes to the repository, so it has no branch to push or clean up.
+	if spec.mode == session.ModeImplement {
+		s.Branch = "codey/" + id
 	}
-	m.startInitial(id)
-	return s, nil
-}
-
-// CreateReviewParams are the inputs for a one-shot PR review session.
-type CreateReviewParams struct {
-	RepoURL    string
-	PRNumber   int
-	WebhookURL string // optional: deliver this session's events here too
-	Agent      string // coding agent name; empty uses the default
+	return s
 }
 
 // UpstreamError is a hosting-provider failure that is not a client input
@@ -443,83 +479,6 @@ func (e *UpstreamError) Unwrap() error { return e.Err }
 func IsUpstream(err error) bool {
 	var u *UpstreamError
 	return errors.As(err, &u)
-}
-
-// CreateReviewSession starts a one-shot review of an open pull request. Unlike
-// comment-triggered reviews, this is requested explicitly (HTTP API) and does
-// not claim a trigger comment. ctx bounds the provider call that checks the PR
-// is open (typically the HTTP request context).
-//
-// Errors: validation/input problems are plain errors; a missing PR wraps
-// hosting.ErrNotFound; other provider failures wrap *UpstreamError.
-func (m *Manager) CreateReviewSession(ctx context.Context, p CreateReviewParams) (session.Session, error) {
-	prov, owner, repo, err := m.registry.Resolve(p.RepoURL)
-	if err != nil {
-		return session.Session{}, err
-	}
-	if p.PRNumber <= 0 {
-		return session.Session{}, errors.New("pr_number is required")
-	}
-	if p.WebhookURL != "" && !notify.ValidWebhookURL(p.WebhookURL) {
-		return session.Session{}, errors.New("webhook_url must be an http(s) URL")
-	}
-	if p.Agent != "" {
-		if _, err := m.agents.Get(p.Agent); err != nil {
-			return session.Session{}, err
-		}
-		if !m.agents.IsAvailable(p.Agent) {
-			return session.Session{}, fmt.Errorf("agent %q is not available on this host (available: %v)",
-				p.Agent, m.agents.Available())
-		}
-	}
-	state, headSHA, err := prov.PRInfo(ctx, owner, repo, p.PRNumber)
-	if err != nil {
-		if errors.Is(err, hosting.ErrNotFound) {
-			return session.Session{}, err
-		}
-		return session.Session{}, &UpstreamError{Err: err}
-	}
-	if state != hosting.PROpen {
-		return session.Session{}, fmt.Errorf("pull request %s/%s#%d is %s, not open", owner, repo, p.PRNumber, state)
-	}
-	id := newID()
-	now := time.Now().UTC()
-	s := session.Session{
-		ID:                id,
-		Mode:              session.ModeReview,
-		RepoURL:           p.RepoURL,
-		Provider:          prov.Name(),
-		Agent:             m.pickAgent(p.Agent),
-		AgentAutoSelected: p.Agent == "",
-		Owner:             owner,
-		Repo:              repo,
-		WebhookURL:        p.WebhookURL,
-		Prompt:            fmt.Sprintf("Review pull request %s/%s#%d.", owner, repo, p.PRNumber),
-		Workspace:         filepath.Join(m.cfg.WorkspaceDir, id),
-		PRNumber:          p.PRNumber,
-		PRURL:             prURLFor(prov, owner, repo, p.PRNumber),
-		Status:            session.StatusWorking,
-		LastCheckedAt:     now,
-		LastHeadSHA:       headSHA,
-		CreatedAt:         now,
-		UpdatedAt:         now,
-	}
-	if err := m.store.Put(s); err != nil {
-		return session.Session{}, err
-	}
-	log.Printf("session %s: created PR review for %s/%s#%d", id, owner, repo, p.PRNumber)
-	m.startReview(id)
-	return s, nil
-}
-
-// prURLFor builds a browser URL for a PR from the provider's plain clone URL
-// when that URL is HTTP(S). Local or other clone URLs leave PRURL empty.
-func prURLFor(prov hosting.Provider, owner, repo string, number int) string {
-	base := strings.TrimSuffix(prov.PlainCloneURL(owner, repo), ".git")
-	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
-		return ""
-	}
-	return fmt.Sprintf("%s/pull/%d", base, number)
 }
 
 // launch runs task(id) in a goroutine when a concurrency slot is free for the

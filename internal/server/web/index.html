@@ -593,35 +593,11 @@ $("filter-repo").addEventListener("change", renderSessions);
 $("filter-status").addEventListener("change", renderSessions);
 $("refresh").addEventListener("click", loadSessions);
 
-$("new-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  $("form-err").textContent = "";
-  $("submit").disabled = true;
-  try {
-    const body = {
-      repo_url: $("repo").value.trim(),
-      prompt: $("prompt").value.trim(),
-      base_branch: $("base").value.trim() || undefined,
-      webhook_url: $("webhook").value.trim() || undefined,
-      agent: $("agent").value || undefined,
-      new_repo: $("new-repo").checked,
-      private: $("private").checked,
-    };
-    const r = await fetch("/api/sessions", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-    });
-    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || ("HTTP " + r.status)); }
-    $("prompt").value = "";
-    loadSessions();
-  } catch (err) {
-    $("form-err").textContent = err.message;
-  } finally {
-    $("submit").disabled = false;
-  }
-});
-
-async function createReviewSession(body) {
-  const r = await fetch("/api/review-sessions", {
+// postJSON sends a creation request and turns a failure into an Error carrying
+// the server's own message, so every form reports what the API said rather than
+// a bare status code.
+async function postJSON(url, body) {
+  const r = await fetch(url, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   if (!r.ok) {
@@ -631,28 +607,51 @@ async function createReviewSession(body) {
   return r.json();
 }
 
-$("review-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  $("review-form-err").textContent = "";
-  $("review-submit").disabled = true;
-  try {
-    const prNumber = Number.parseInt($("review-pr").value.trim(), 10);
-    if (!Number.isFinite(prNumber) || prNumber <= 0) {
-      throw new Error("pr_number must be a positive integer");
+// onSubmit wires a creation form to send(), handling what all three of them do
+// the same way: clear the previous error, hold the button down while the request
+// is in flight, and show a failure on the form's error line. send() only has to
+// describe the request and what to reset afterwards.
+function onSubmit(formID, buttonID, errID, send) {
+  $(formID).addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $(errID).textContent = "";
+    $(buttonID).disabled = true;
+    try {
+      await send();
+      loadSessions();
+    } catch (err) {
+      $(errID).textContent = err.message;
+    } finally {
+      $(buttonID).disabled = false;
     }
-    await createReviewSession({
-      repo_url: $("review-repo").value.trim(),
-      pr_number: prNumber,
-      webhook_url: $("review-webhook").value.trim() || undefined,
-      agent: $("review-agent").value || undefined,
-    });
-    $("review-pr").value = "";
-    loadSessions();
-  } catch (err) {
-    $("review-form-err").textContent = err.message;
-  } finally {
-    $("review-submit").disabled = false;
+  });
+}
+
+onSubmit("new-form", "submit", "form-err", async () => {
+  await postJSON("/api/sessions", {
+    repo_url: $("repo").value.trim(),
+    prompt: $("prompt").value.trim(),
+    base_branch: $("base").value.trim() || undefined,
+    webhook_url: $("webhook").value.trim() || undefined,
+    agent: $("agent").value || undefined,
+    new_repo: $("new-repo").checked,
+    private: $("private").checked,
+  });
+  $("prompt").value = "";
+});
+
+onSubmit("review-form", "review-submit", "review-form-err", async () => {
+  const prNumber = Number.parseInt($("review-pr").value.trim(), 10);
+  if (!Number.isFinite(prNumber) || prNumber <= 0) {
+    throw new Error("pr_number must be a positive integer");
   }
+  await postJSON("/api/review-sessions", {
+    repo_url: $("review-repo").value.trim(),
+    pr_number: prNumber,
+    webhook_url: $("review-webhook").value.trim() || undefined,
+    agent: $("review-agent").value || undefined,
+  });
+  $("review-pr").value = "";
 });
 
 function openReviewDialog({ repo_url, pr_number, label }) {
@@ -673,23 +672,14 @@ $("review-dialog").addEventListener("close", () => {
   $("review-dialog-submit").disabled = false;
 });
 
-$("review-dialog-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
+onSubmit("review-dialog-form", "review-dialog-submit", "review-dialog-err", async () => {
   if (!pendingReview) return;
-  $("review-dialog-err").textContent = "";
-  $("review-dialog-submit").disabled = true;
-  try {
-    await createReviewSession({
-      repo_url: pendingReview.repo_url,
-      pr_number: pendingReview.pr_number,
-      agent: $("review-dialog-agent").value || undefined,
-    });
-    $("review-dialog").close();
-    loadSessions();
-  } catch (err) {
-    $("review-dialog-err").textContent = err.message;
-    $("review-dialog-submit").disabled = false;
-  }
+  await postJSON("/api/review-sessions", {
+    repo_url: pendingReview.repo_url,
+    pr_number: pendingReview.pr_number,
+    agent: $("review-dialog-agent").value || undefined,
+  });
+  $("review-dialog").close();
 });
 
 function agentOptionsHTML(agents) {

@@ -548,6 +548,41 @@ func TestCreateReviewSessionAPIValidation(t *testing.T) {
 	}
 }
 
+// Trigger discovery rescans the same comments on every tick, so the two
+// outcomes it must treat as "nothing to do" rather than as errors — a pull
+// request that is no longer open, and a comment another session already claimed
+// — are what keep it from logging noise or reviewing twice.
+func TestReviewTriggerSkipsClosedPRAndClaimedComment(t *testing.T) {
+	fake := &fakeProvider{state: hosting.PRClosed, headSHA: "head"}
+	m, st := newTestManager(t, fake)
+	ctx := context.Background()
+	pr := session.PullRequest{Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1"}
+	cm := session.Comment{ID: 101, Author: "codey-bot"}
+
+	if _, err := m.claimReviewTrigger(ctx, fake, pr, cm, ""); !skippedTrigger(err) {
+		t.Fatalf("closed PR: err=%v, want a skipped trigger", err)
+	}
+	if sessions, err := st.List(); err != nil || len(sessions) != 0 {
+		t.Fatalf("closed PR must not create a session: %v (err=%v)", sessions, err)
+	}
+
+	fake.state = hosting.PROpen
+	if _, err := m.claimReviewTrigger(ctx, fake, pr, cm, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, err := m.claimReviewTrigger(ctx, fake, pr, cm, "")
+	if !errors.Is(err, errTriggerClaimed) || !skippedTrigger(err) {
+		t.Fatalf("second claim: err=%v, want errTriggerClaimed", err)
+	}
+	sessions, err := st.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("one comment must claim one session, got %d", len(sessions))
+	}
+}
+
 func TestCreateReviewSessionAgentSelection(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -583,14 +618,14 @@ func TestCreateReviewSessionAgentSelection(t *testing.T) {
 			m, _ := newTestManager(t, fake)
 			m.gateFor(tt.paused).pause(time.Now().Add(time.Minute))
 
-			s, claimed, err := m.createReviewSession(context.Background(), fake, session.PullRequest{
+			s, err := m.claimReviewTrigger(context.Background(), fake, session.PullRequest{
 				Owner: "owner", Repo: "repo", Number: 1, HTMLURL: "http://fake/pr/1",
 			}, session.Comment{ID: 101, Author: "codey-bot"}, tt.requested)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !claimed {
-				t.Fatal("review trigger was not claimed")
+			if s.ReviewTriggerCommentID != 101 {
+				t.Fatalf("review trigger was not claimed: %+v", s)
 			}
 			if s.Agent != tt.wantAgent || s.AgentAutoSelected != tt.wantAutomatic {
 				t.Fatalf("agent selection = (%q, automatic=%v), want (%q, automatic=%v)",
