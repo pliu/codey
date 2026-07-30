@@ -259,6 +259,9 @@ func TestServesWebUI(t *testing.T) {
 		"renderedSessionKeys", "data-session-id", "updateRelativeTimes",
 		`id="review-form"`, `id="review-dialog"`, `data-review=`,
 		`/api/review-sessions`,
+		`role="tablist"`, `id="new-session-tab" role="tab" aria-selected="true"`,
+		`id="new-review-panel" role="tabpanel" aria-labelledby="new-review-tab" hidden`,
+		`function selectCreationTab`,
 	} {
 		if !strings.Contains(w.Body.String(), want) {
 			t.Fatalf("web UI missing %q", want)
