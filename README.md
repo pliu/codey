@@ -13,7 +13,7 @@ When the PR is merged (or closed), the session ends. Between work units a sessio
 
 ## Web UI
 
-Open `http://localhost:8080/` in a browser to view sessions and create new ones. The page lists every session with its status, PR link, total cost, and total agent runtime; sessions can be expanded to inspect every successful or failed agent run, including its prompt, output or error, cost, and runtime. It has a form for both the existing-repo and new-repo flows. A session that gave up (status `error`) shows a **rerun** link that retries it (see [Rerunning a failed session](#rerunning-a-failed-session)); otherwise the UI is view/create only — notifications go to your chat apps, below.
+Open `http://localhost:8080/` in a browser to view sessions and create new ones. The page lists every session with its status, PR link, total cost, and total agent runtime; sessions can be expanded to inspect every successful or failed agent run, including its prompt, output or error, cost, and runtime. It has forms for the existing-repo and new-repo implement flows, plus a **New review** form that starts a one-shot PR review (`POST /api/review-sessions`). Sessions that already have an attached PR also show a **review** shortcut that opens a dialog to pick the agent and start a review of that PR. A session that gave up (status `error`) shows a **rerun** link that retries it (see [Rerunning a failed session](#rerunning-a-failed-session)); otherwise the UI is view/create only — notifications go to your chat apps, below.
 
 ## Notifications (chat apps)
 

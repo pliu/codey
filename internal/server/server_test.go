@@ -239,9 +239,11 @@ func TestServesWebUI(t *testing.T) {
 	for _, want := range []string{
 		"expandedAgentRuns", "data-run-key", `addEventListener("toggle"`,
 		"renderedSessionKeys", "data-session-id", "updateRelativeTimes",
+		`id="review-form"`, `id="review-dialog"`, `data-review=`,
+		`/api/review-sessions`,
 	} {
 		if !strings.Contains(w.Body.String(), want) {
-			t.Fatalf("web UI missing run expansion persistence %q", want)
+			t.Fatalf("web UI missing %q", want)
 		}
 	}
 }
