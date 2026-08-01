@@ -1,11 +1,9 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 
 	"github.com/pliu/codey/internal/textutil"
 )
@@ -48,17 +46,10 @@ func (g Grok) Run(ctx context.Context, workdir, prompt, resumeID, _ string) (*Re
 		args = append(args, "--model", g.Model)
 	}
 
-	cmd := exec.CommandContext(ctx, "grok", args...)
-	cmd.Dir = workdir
-	cmd.Env = agentEnv()
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	runErr := cmd.Run()
+	stdout, stderr, runErr := runCLI(ctx, workdir, "grok", args...)
 
 	var res grokResult
-	parseErr := json.Unmarshal(stdout.Bytes(), &res)
+	parseErr := json.Unmarshal(stdout, &res)
 	var result *Result
 	if parseErr == nil {
 		result = &Result{
@@ -69,17 +60,17 @@ func (g Grok) Run(ctx context.Context, workdir, prompt, resumeID, _ string) (*Re
 	}
 
 	if runErr != nil {
-		detail := stderr.String()
+		detail := string(stderr)
 		if parseErr == nil && res.Type == "error" && res.Message != "" {
 			detail = res.Message
 		}
-		if le := limitErrorFor("grok", detail+"\n"+stdout.String()); le != nil {
+		if le := limitErrorFor("grok", detail+"\n"+string(stdout)); le != nil {
 			return result, le
 		}
 		return result, fmt.Errorf("grok failed: %w: %s", runErr, textutil.Truncate(detail, 2000))
 	}
 	if parseErr != nil {
-		return nil, fmt.Errorf("parse grok output: %w: %s", parseErr, textutil.Truncate(stdout.String(), 2000))
+		return nil, fmt.Errorf("parse grok output: %w: %s", parseErr, textutil.Truncate(string(stdout), 2000))
 	}
 	if res.Type == "error" {
 		if le := limitErrorFor("grok", res.Message); le != nil {

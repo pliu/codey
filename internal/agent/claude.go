@@ -1,11 +1,9 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 
 	"github.com/pliu/codey/internal/textutil"
 )
@@ -46,17 +44,10 @@ func (c ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID, _ string
 	}
 	args = append(args, prompt)
 
-	cmd := exec.CommandContext(ctx, "claude", args...)
-	cmd.Dir = workdir
-	cmd.Env = agentEnv()
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	runErr := cmd.Run()
+	stdout, stderr, runErr := runCLI(ctx, workdir, "claude", args...)
 
 	var cliResult claudeResult
-	parseErr := json.Unmarshal(stdout.Bytes(), &cliResult)
+	parseErr := json.Unmarshal(stdout, &cliResult)
 	var result *Result
 	if parseErr == nil {
 		result = &Result{
@@ -66,13 +57,13 @@ func (c ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID, _ string
 		}
 	}
 	if runErr != nil {
-		if le := limitErrorFor("claude", stderr.String()+"\n"+stdout.String()); le != nil {
+		if le := limitErrorFor("claude", string(stderr)+"\n"+string(stdout)); le != nil {
 			return result, le
 		}
-		return result, fmt.Errorf("claude failed: %w: %s", runErr, textutil.Truncate(stderr.String(), 2000))
+		return result, fmt.Errorf("claude failed: %w: %s", runErr, textutil.Truncate(string(stderr), 2000))
 	}
 	if parseErr != nil {
-		return nil, fmt.Errorf("parse claude output: %w: %s", parseErr, textutil.Truncate(stdout.String(), 2000))
+		return nil, fmt.Errorf("parse claude output: %w: %s", parseErr, textutil.Truncate(string(stdout), 2000))
 	}
 	if cliResult.IsError || (cliResult.Subtype != "" && cliResult.Subtype != "success") {
 		if le := limitErrorFor("claude", cliResult.Result+" "+cliResult.Subtype); le != nil {
