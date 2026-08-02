@@ -27,8 +27,7 @@ func waitForIssueSession(t *testing.T, st store.Store, issueNum int) session.Ses
 func TestIssueAgentDirectiveSelectsAgentAndStripsDescription(t *testing.T) {
 	fake := &fakeProvider{}
 	m, _, _ := newTestManagerN(t, fake)
-	m.agents = agent.NewRegistry("claude",
-		&stubAgent{name: "claude"}, &stubAgent{name: "codex"}, &stubAgent{name: "grok"})
+	m.agents = newAgentRegistry(t, &stubAgent{name: "claude"}, &stubAgent{name: "codex"}, &stubAgent{name: "grok"})
 
 	for _, tt := range []struct {
 		body          string
@@ -69,8 +68,7 @@ func TestIssueWithoutDescriptionIsRejected(t *testing.T) {
 	fake := &fakeProvider{}
 	m, st, _ := newTestManagerN(t, fake)
 	m.cfg.IssueLabel = "codey"
-	m.agents = agent.NewRegistry("claude",
-		&stubAgent{name: "claude"}, &stubAgent{name: "codex"})
+	m.agents = newAgentRegistry(t, &stubAgent{name: "claude"}, &stubAgent{name: "codex"})
 	fake.searchIssues = []session.Issue{
 		{Owner: "owner", Repo: "repo", Number: 20, Title: "Empty", Body: "  \n\t"},
 		{Owner: "owner", Repo: "repo", Number: 21, Title: "Directive only", Body: "CoDeX\n\n"},

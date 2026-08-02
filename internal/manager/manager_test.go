@@ -358,7 +358,7 @@ func newTestManagerN(t *testing.T, fake *fakeProvider) (*Manager, store.Store, *
 	rec := &recordingNotifier{}
 	// Register stub agents so CreateSession validation passes; lifecycle tests
 	// drive behavior via runAgentOverride, the dispatch test via these fns.
-	agents := agent.NewRegistry("claude", &stubAgent{name: "claude"}, &stubAgent{name: "codex"})
+	agents := newAgentRegistry(t, &stubAgent{name: "claude"}, &stubAgent{name: "codex"})
 	m := New(st, hosting.NewRegistry(fake), agents, rec, cfg)
 	// Make random agent selection deterministic: always pick the first available
 	// agent (claude, since Names() is sorted), so lifecycle tests that create a
@@ -388,6 +388,16 @@ type stubAgent struct {
 	// picks the change up on its next Refresh.
 	unavailable bool
 	fn          func(ctx context.Context, workdir, prompt, resume, resumeState string) (*agent.Result, error)
+}
+
+// newAgentRegistry registers stub agents, defaulting to "claude".
+func newAgentRegistry(t *testing.T, agents ...agent.Agent) *agent.Registry {
+	t.Helper()
+	r, err := agent.NewRegistry("claude", agents...)
+	if err != nil {
+		t.Fatalf("agent.NewRegistry: %v", err)
+	}
+	return r
 }
 
 func (s *stubAgent) Name() string    { return s.name }
@@ -921,7 +931,7 @@ func TestRerunPropagatesResumeUpdateError(t *testing.T) {
 	}
 
 	failing := &failingUpdateStore{Store: st, err: fmt.Errorf("db down")}
-	agents := agent.NewRegistry("claude", &stubAgent{name: "claude"})
+	agents := newAgentRegistry(t, &stubAgent{name: "claude"})
 	m := New(failing, hosting.NewRegistry(&fakeProvider{}), agents, nil, Config{
 		WorkspaceDir: filepath.Join(t.TempDir(), "workspaces"), AgentTimeout: time.Minute, MaxConsecutiveErrors: 3,
 	})

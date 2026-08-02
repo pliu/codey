@@ -21,8 +21,19 @@ func stubBin(t *testing.T, name, script string) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
+// newRegistry builds a registry that is expected to be valid.
+func newRegistry(t *testing.T, defaultName string, agents ...Agent) *Registry {
+	t.Helper()
+	r, err := NewRegistry(defaultName, agents...)
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	return r
+}
+
 func TestRegistry(t *testing.T) {
-	r := NewRegistry("claude", ClaudeCode{}, Codex{}, Grok{})
+	t.Setenv("PATH", t.TempDir()) // resolution is independent of what's installed
+	r := newRegistry(t, "claude", ClaudeCode{}, Codex{}, Grok{})
 	if got := r.Default(); got != "claude" {
 		t.Fatalf("default = %q", got)
 	}
@@ -48,7 +59,7 @@ func TestRegistry(t *testing.T) {
 // Refresh (which the server runs once a minute).
 func TestRegistryAvailability(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // start with no agent CLIs installed
-	r := NewRegistry("claude", ClaudeCode{}, Codex{}, Grok{})
+	r := newRegistry(t, "claude", ClaudeCode{}, Codex{}, Grok{})
 	if got := r.Available(); len(got) != 0 {
 		t.Fatalf("available with empty PATH = %v, want none", got)
 	}
@@ -76,11 +87,56 @@ func TestRegistryAvailability(t *testing.T) {
 	}
 }
 
+// TestAvailabilityRequiresCredentials covers the second half of discovery: an
+// installed CLI that is logged out can't take work, so it must not be offered.
+func TestAvailabilityRequiresCredentials(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	stubBin(t, "claude", `printf '{"loggedIn":false,"authMethod":"none"}'; exit 1`)
+	stubBin(t, "codex", `echo "Not logged in"; exit 1`)
+	stubBin(t, "grok", `echo "You are not authenticated."`) // grok exits 0 either way
+	if (ClaudeCode{}).Available() || (Codex{}).Available() || (Grok{}).Available() {
+		t.Fatalf("logged-out CLIs reported available: claude=%v codex=%v grok=%v",
+			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available())
+	}
+
+	stubBin(t, "claude", `printf '{"loggedIn":true,"authMethod":"claude.ai"}'`)
+	stubBin(t, "codex", `echo "Logged in using ChatGPT"`)
+	stubBin(t, "grok", `echo "You are logged in with grok.com."`)
+	if !(ClaudeCode{}).Available() || !(Codex{}).Available() || !(Grok{}).Available() {
+		t.Fatalf("logged-in CLIs reported unavailable: claude=%v codex=%v grok=%v",
+			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available())
+	}
+}
+
+// TestAvailabilityFailsOpenOnUnreadableStatus pins the probes' fail-open rule:
+// a status command that is missing, renamed or reworded is not a confirmed
+// "logged out", and must not quietly drop a working agent from the roster.
+func TestAvailabilityFailsOpenOnUnreadableStatus(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	stubBin(t, "claude", `echo "error: unknown command 'auth'" >&2; exit 1`)
+	stubBin(t, "codex", `echo "error: unrecognized subcommand 'login'" >&2; exit 2`)
+	stubBin(t, "grok", `echo "error: unrecognized subcommand 'models'" >&2; exit 2`)
+	if !(ClaudeCode{}).Available() || !(Codex{}).Available() || !(Grok{}).Available() {
+		t.Fatalf("unreadable status should read as ready: claude=%v codex=%v grok=%v",
+			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available())
+	}
+}
+
+func TestNewRegistryRejectsUnusableConfiguration(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if _, err := NewRegistry("claude", ClaudeCode{}, ClaudeCode{Model: "sonnet"}); err == nil {
+		t.Fatal("a duplicate agent name should be rejected, not silently dropped")
+	}
+	if _, err := NewRegistry("gemini", ClaudeCode{}, Codex{}); err == nil {
+		t.Fatal("a default that isn't one of the agents should be rejected")
+	}
+}
+
 // TestAutoRefresh covers the registry's own refresh loop: a CLI installed
 // after startup is discovered without an explicit Refresh call.
 func TestAutoRefresh(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // start with no agent CLIs installed
-	r := NewRegistry("claude", ClaudeCode{}, Codex{}, Grok{})
+	r := newRegistry(t, "claude", ClaudeCode{}, Codex{}, Grok{})
 	stop := r.AutoRefresh(5 * time.Millisecond)
 	defer stop()
 
@@ -407,10 +463,22 @@ func TestGrokReportsErrorObject(t *testing.T) {
 	}
 }
 
-func TestGrokMissingSessionID(t *testing.T) {
-	stubBin(t, "grok", `printf '{"text":"hi","stopReason":"EndTurn"}'`)
-	if _, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", "", ""); err == nil {
-		t.Fatal("missing sessionId should error")
+// TestGrokOutputWithoutSessionIDFallsBackToTheChosenID: a result that omits
+// sessionId is no longer a failure, because the id was never the CLI's to give
+// — codey named the conversation when it started it.
+func TestGrokOutputWithoutSessionIDFallsBackToTheChosenID(t *testing.T) {
+	argsFile := filepath.Join(t.TempDir(), "args")
+	stubBin(t, "grok", `echo "$*" > `+argsFile+`; printf '{"text":"hi","stopReason":"EndTurn"}'`)
+	res, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", "", "")
+	if err != nil {
+		t.Fatalf("output without sessionId should succeed: %v", err)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "--session-id " + res.SessionID; !strings.Contains(string(args), want) {
+		t.Fatalf("args %q lack %q", args, want)
 	}
 }
 
@@ -420,6 +488,147 @@ func TestGrokNonZeroExit(t *testing.T) {
 		t.Fatal("non-zero exit should error")
 	} else if !strings.Contains(err.Error(), "nope") {
 		t.Fatalf("error should include stderr: %v", err)
+	}
+}
+
+// TestNewConversationIsResumableAfterAKilledRun covers the reason codey names
+// the conversation instead of reading the name back: a CLI that is killed —
+// by its timeout, by a usage limit, by a crash — prints nothing to read, and
+// without the id every turn the conversation holds is stranded. Both agents
+// that support it must report the id they were given even from a run that
+// produced no output at all.
+func TestNewConversationIsResumableAfterAKilledRun(t *testing.T) {
+	argsFile := filepath.Join(t.TempDir(), "args")
+	for _, tt := range []struct {
+		agent Agent
+		bin   string
+	}{
+		{ClaudeCode{}, "claude"},
+		{Grok{}, "grok"},
+	} {
+		t.Run(tt.bin, func(t *testing.T) {
+			// A CLI that dies before writing anything to stdout.
+			stubBin(t, tt.bin, `echo "$*" > `+argsFile+`; echo "killed" >&2; exit 137`)
+			res, err := tt.agent.Run(context.Background(), t.TempDir(), "do it", "", "")
+			if err == nil {
+				t.Fatal("a CLI that died should surface as an error")
+			}
+			if res == nil {
+				t.Fatal("a failed run must still report the conversation it started, or the work is stranded")
+			}
+			if res.SessionID == "" {
+				t.Fatal("no conversation id from a run that printed nothing")
+			}
+			args, readErr := os.ReadFile(argsFile)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if want := "--session-id " + res.SessionID; !strings.Contains(string(args), want) {
+				t.Fatalf("the run must be started under the reported id: args %q lack %q", args, want)
+			}
+		})
+	}
+}
+
+// TestResumeKeepsTheConversationID: resuming names the conversation with
+// --resume, so no new id is minted and the session keeps the one it had.
+func TestResumeKeepsTheConversationID(t *testing.T) {
+	argsFile := filepath.Join(t.TempDir(), "args")
+	for _, tt := range []struct {
+		agent Agent
+		bin   string
+	}{
+		{ClaudeCode{}, "claude"},
+		{Grok{}, "grok"},
+	} {
+		t.Run(tt.bin, func(t *testing.T) {
+			stubBin(t, tt.bin, `echo "$*" > `+argsFile+`; exit 1`)
+			res, err := tt.agent.Run(context.Background(), t.TempDir(), "do it", "prev-session", "")
+			if err == nil {
+				t.Fatal("expected the failed run to error")
+			}
+			if res == nil || res.SessionID != "prev-session" {
+				t.Fatalf("resumed run reported %+v, want the resumed conversation", res)
+			}
+			args, readErr := os.ReadFile(argsFile)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if !strings.Contains(string(args), "--resume prev-session") || strings.Contains(string(args), "--session-id") {
+				t.Fatalf("resume should use --resume alone: %q", args)
+			}
+		})
+	}
+}
+
+// shortWaitDelay shrinks the grace period runCLI gives a cancelled CLI, so
+// tests that exercise cleanup don't have to wait out the production value.
+func shortWaitDelay(t *testing.T) {
+	t.Helper()
+	prev := cliWaitDelay
+	cliWaitDelay = 500 * time.Millisecond
+	t.Cleanup(func() { cliWaitDelay = prev })
+}
+
+// TestRunCLIDeadlineKillsTheWholeTree covers the cancellation path: an agent
+// that ignores the interrupt and has left a child running must not hold the
+// turn open past its deadline, and nothing it spawned may outlive it.
+func TestRunCLIDeadlineKillsTheWholeTree(t *testing.T) {
+	shortWaitDelay(t)
+	marker := filepath.Join(t.TempDir(), "survivor")
+	stubBin(t, "hang", backgroundChild(marker)+`sleep 5`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	if _, _, err := runCLI(ctx, t.TempDir(), "hang"); err == nil {
+		t.Fatal("a cancelled run should report an error")
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("runCLI returned %v after its deadline, want the deadline plus at most the wait delay", elapsed)
+	}
+	assertNoSurvivor(t, marker)
+}
+
+// TestRunCLICompletesWithLeftoverChild covers the other half: a CLI that ran to
+// completion but left a background process holding the output pipes. The turn
+// is a success — the CLI's own output is complete — and the leftover process is
+// cleaned up rather than left running in a workspace about to be deleted.
+func TestRunCLICompletesWithLeftoverChild(t *testing.T) {
+	shortWaitDelay(t)
+	marker := filepath.Join(t.TempDir(), "survivor")
+	stubBin(t, "daemonize", backgroundChild(marker)+`echo done; exit 0`)
+
+	started := time.Now()
+	stdout, _, err := runCLI(context.Background(), t.TempDir(), "daemonize")
+	if err != nil {
+		t.Fatalf("a CLI that exited 0 should not fail because it left a child behind: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("runCLI blocked %v on a leftover child, want at most the wait delay", elapsed)
+	}
+	if !strings.Contains(string(stdout), "done") {
+		t.Fatalf("stdout = %q, want the CLI's own output", stdout)
+	}
+	assertNoSurvivor(t, marker)
+}
+
+// backgroundChild is the first half of a stub CLI: a background process that
+// inherits the run's output pipes and touches marker if it lives long enough —
+// what a coding agent leaves behind when it backgrounds a dev server or a test
+// runner. It is a process of its own rather than a shell construct, so it
+// outlives its parent exactly as a real one would.
+func backgroundChild(marker string) string {
+	return `/bin/sh -c 'sleep 2; touch ` + marker + `' & `
+}
+
+// assertNoSurvivor waits past the point where a process left behind by the
+// stub would have written its marker, and fails if it did.
+func assertNoSurvivor(t *testing.T, marker string) {
+	t.Helper()
+	time.Sleep(3 * time.Second)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("a process spawned by the CLI outlived the run")
 	}
 }
 

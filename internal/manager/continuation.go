@@ -29,7 +29,13 @@ func continuationPrompt(pending session.PendingAgentRun) string {
 	return continuationInstructions + "\n\nFor reference, the original request for the interrupted turn was:\n\n" + pending.OriginalPrompt
 }
 
-func (m *Manager) checkpointAgentLimit(s session.Session, pending session.PendingAgentRun, res *agent.Result, resumeID string) (bool, error) {
+// checkpointAgentRun records an interrupted turn — cut short by a usage limit
+// or by AgentTimeout — as a pending agent run, so the work is resumed from the
+// agent's own conversation instead of replayed from the top. It needs a
+// conversation to resume: without an ID (an agent that died before naming one)
+// there is nothing to point a checkpoint at, and the caller falls back to a
+// fresh run.
+func (m *Manager) checkpointAgentRun(s session.Session, pending session.PendingAgentRun, res *agent.Result, resumeID string) (bool, error) {
 	agentSessionID := resumeID
 	if res != nil && res.SessionID != "" {
 		agentSessionID = res.SessionID

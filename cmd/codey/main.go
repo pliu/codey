@@ -34,22 +34,23 @@ func main() {
 	// further hosting.Provider implementations land.
 	registry := hosting.NewRegistry(hosting.NewGitHub(cfg.GitHubToken))
 
-	// Coding agents. All are registered; which CLIs are actually installed is
-	// autodiscovered — probed at startup and re-probed every minute, like a
-	// config reloader, so installing or removing an agent CLI is picked up
-	// without a restart. A session that doesn't name an agent gets one chosen
-	// at random from the discovered agents not currently paused on a usage
-	// limit; DEFAULT_AGENT is the fallback, and if it isn't installed another
-	// discovered agent is picked at random.
+	// Coding agents. All are registered; which CLIs can actually do work is
+	// autodiscovered — installed and logged in, probed at startup and re-probed
+	// every minute, like a config reloader, so installing, removing or logging
+	// out of an agent CLI is picked up without a restart. A session that
+	// doesn't name an agent gets one chosen at random from the discovered
+	// agents not currently paused on a usage limit; DEFAULT_AGENT is the
+	// fallback, and if it isn't discovered another discovered agent is picked
+	// at random.
 	// CLAUDE_MODEL / CODEX_MODEL / GROK_MODEL optionally override each agent's model.
 	defaultAgent := envOr("DEFAULT_AGENT", "claude")
-	agents := agent.NewRegistry(defaultAgent,
+	agents, err := agent.NewRegistry(defaultAgent,
 		agent.ClaudeCode{Model: os.Getenv("CLAUDE_MODEL")},
 		agent.Codex{Model: os.Getenv("CODEX_MODEL")},
 		agent.Grok{Model: os.Getenv("GROK_MODEL")},
 	)
-	if _, err := agents.Get(defaultAgent); err != nil {
-		log.Fatalf("DEFAULT_AGENT: %v", err)
+	if err != nil {
+		log.Fatalf("agents: %v (DEFAULT_AGENT=%q)", err, defaultAgent)
 	}
 	log.Printf("agents: %v available of %v (default %q)", agents.Available(), agents.Names(), agents.Default())
 	agents.AutoRefresh(time.Minute)

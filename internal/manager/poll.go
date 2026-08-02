@@ -354,7 +354,10 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	}
 	res, checkpointed, _, err := m.runCheckpointableAgentTurn(ctx, prov, s, "feedback", prompt, s.AgentSessionID, continuation)
 	if err != nil {
-		if agent.AsLimit(err) != nil && checkpointed {
+		// A checkpointed turn keeps its cursor state in the continuation, to be
+		// applied when it completes; reverting here would let the poller
+		// rediscover the same feedback and work it twice.
+		if checkpointed {
 			return err
 		}
 		revert()

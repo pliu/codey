@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -21,8 +20,18 @@ var _ Agent = Codex{}
 
 func (Codex) Name() string { return "codex" }
 
-// Available reports whether the `codex` CLI is installed on this host.
-func (Codex) Available() bool { return cliInstalled("codex") }
+// Available reports whether the `codex` CLI is installed on this host and
+// logged in.
+func (Codex) Available() bool {
+	return cliInstalled("codex") && cliReady("codex", codexLoggedIn, "login", "status")
+}
+
+// codexLoggedIn reads `codex login status`, which prints "Not logged in"
+// without credentials and "Logged in using ..." with them. Any other output is
+// not a confirmed negative and reads as ready.
+func codexLoggedIn(stdout, stderr string) bool {
+	return !strings.Contains(strings.ToLower(stdout+"\n"+stderr), "not logged in")
+}
 
 // codexEvent is one line of `codex exec --json` output (JSONL). The schema
 // carries the session id on a "thread.started" event and the agent's output
@@ -97,7 +106,11 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID, resumeState s
 }
 
 // parseCodexOutput scans the JSONL stream for the thread id, the last agent
-// message, token usage, and any error. Lines that don't parse as JSON are skipped.
+// message, token usage, and any error. Lines that don't parse as JSON are
+// skipped. Lines are split without a length cap: the whole stream is already
+// in memory, so capping one line would only risk dropping the tail of a run —
+// the thread id, the final message, the usage totals — over a single long
+// event.
 // Codex reports usage as cumulative totals for the whole thread, so each event
 // is priced on its increment over the previous snapshot (at the model in effect
 // at that point). prevUsage is the baseline from the last run of a resumed
@@ -109,15 +122,13 @@ func parseCodexOutput(out []byte, configuredModel string, prevUsage codexUsage) 
 	if model == "" {
 		model = codexDefaultModel
 	}
-	sc := bufio.NewScanner(bytes.NewReader(out))
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024) // allow long lines
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || line[0] != '{' {
+	for raw := range bytes.Lines(out) {
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 || line[0] != '{' {
 			continue
 		}
 		var e codexEvent
-		if json.Unmarshal([]byte(line), &e) != nil {
+		if json.Unmarshal(line, &e) != nil {
 			continue
 		}
 		if e.Model != "" {

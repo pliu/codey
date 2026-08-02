@@ -22,24 +22,47 @@ type Registry struct {
 	available map[string]bool
 }
 
-// NewRegistry builds a registry. defaultName must be one of the agents' names.
-func NewRegistry(defaultName string, agents ...Agent) *Registry {
+// NewRegistry builds a registry. Names must be unique and defaultName must be
+// one of them: a registry that silently dropped a colliding agent, or defaulted
+// to an agent it does not hold, would fail later as a run-time surprise on some
+// session rather than at startup.
+func NewRegistry(defaultName string, agents ...Agent) (*Registry, error) {
 	m := make(map[string]Agent, len(agents))
 	for _, a := range agents {
-		m[a.Name()] = a
+		name := a.Name()
+		if name == "" {
+			return nil, fmt.Errorf("agent %T has an empty name", a)
+		}
+		if _, dup := m[name]; dup {
+			return nil, fmt.Errorf("duplicate agent name %q", name)
+		}
+		m[name] = a
+	}
+	if _, ok := m[defaultName]; !ok {
+		return nil, fmt.Errorf("default agent %q is not configured (configured: %v)", defaultName, sortedNames(m))
 	}
 	r := &Registry{agents: m, defaultAgent: defaultName}
 	r.Refresh()
-	return r
+	return r, nil
 }
 
 // Refresh re-probes every agent's availability and returns the names of the
-// available ones, sorted.
+// available ones, sorted. The probes run concurrently: each one spawns the
+// agent's CLI to ask whether it is logged in, and they have no reason to queue
+// behind each other.
 func (r *Registry) Refresh() []string {
 	available := make(map[string]bool, len(r.agents))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
 	for name, a := range r.agents {
-		available[name] = a.Available()
+		wg.Go(func() {
+			ok := a.Available()
+			mu.Lock()
+			defer mu.Unlock()
+			available[name] = ok
+		})
 	}
+	wg.Wait()
 	r.mu.Lock()
 	r.available = available
 	r.mu.Unlock()
@@ -112,9 +135,11 @@ func (r *Registry) Get(name string) (Agent, error) {
 func (r *Registry) Default() string { return r.defaultAgent }
 
 // Names returns the configured agent names, sorted.
-func (r *Registry) Names() []string {
-	out := make([]string, 0, len(r.agents))
-	for name := range r.agents {
+func (r *Registry) Names() []string { return sortedNames(r.agents) }
+
+func sortedNames(agents map[string]Agent) []string {
+	out := make([]string, 0, len(agents))
+	for name := range agents {
 		out = append(out, name)
 	}
 	sort.Strings(out)
