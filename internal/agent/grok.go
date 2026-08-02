@@ -20,9 +20,17 @@ var _ Agent = Grok{}
 func (Grok) Name() string { return "grok" }
 
 // Available reports whether the `grok` CLI is installed on this host and
-// logged in.
+// logged in. Grok may refresh an expired OIDC token during `grok models` but
+// still print the authentication state it observed before the refresh. Retry
+// that confirmed negative once so the refreshed token gets a fresh verdict.
 func (Grok) Available() bool {
-	return cliInstalled("grok") && cliReady("grok", grokLoggedIn, "models")
+	if !cliInstalled("grok") {
+		return false
+	}
+	if cliReady("grok", grokLoggedIn, "models") {
+		return true
+	}
+	return cliReady("grok", grokLoggedIn, "models")
 }
 
 // grokLoggedIn reads `grok models`, the closest thing the CLI has to a status

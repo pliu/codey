@@ -108,6 +108,39 @@ func TestAvailabilityRequiresCredentials(t *testing.T) {
 	}
 }
 
+// TestGrokAvailabilityRetriesAfterAuthenticationRefresh covers a Grok CLI
+// quirk: `grok models` can refresh an expired OIDC token while still printing
+// the pre-refresh "not authenticated" verdict. A second invocation observes
+// the newly written token and must keep Grok in the available set.
+func TestGrokAvailabilityRetriesAfterAuthenticationRefresh(t *testing.T) {
+	countFile := filepath.Join(t.TempDir(), "calls")
+	t.Setenv("GROK_TEST_COUNT_FILE", countFile)
+	t.Setenv("PATH", t.TempDir())
+	stubBin(t, "grok", `
+count=0
+if [ -f "$GROK_TEST_COUNT_FILE" ]; then
+	read -r count < "$GROK_TEST_COUNT_FILE"
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$GROK_TEST_COUNT_FILE"
+if [ "$count" -eq 1 ]; then
+	echo "You are not authenticated."
+else
+	echo "You are logged in with grok.com."
+fi`)
+
+	if !(Grok{}).Available() {
+		t.Fatal("Grok reported unavailable after its first probe refreshed authentication")
+	}
+	calls, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(calls)); got != "2" {
+		t.Fatalf("grok probe calls = %s, want 2", got)
+	}
+}
+
 // TestAvailabilityFailsOpenOnUnreadableStatus pins the probes' fail-open rule:
 // a status command that is missing, renamed or reworded is not a confirmed
 // "logged out", and must not quietly drop a working agent from the roster.
