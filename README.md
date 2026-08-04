@@ -13,7 +13,7 @@ When the PR is merged (or closed), the session ends. Between work units a sessio
 
 ## Web UI
 
-Open `http://localhost:8080/` in a browser to view sessions and create new ones. The page lists every session with its status, PR link, total cost, and total agent runtime; sessions can be expanded to inspect every successful or failed agent run, including its prompt, output or error, cost, and runtime. It has forms for the existing-repo and new-repo implement flows, plus a **New review** form that starts a one-shot PR review (`POST /api/review-sessions`). Sessions that already have an attached PR also show a **review** shortcut that opens a dialog to pick the agent and start a review of that PR. A session that gave up (status `error`) shows a **rerun** link that retries it (see [Rerunning a failed session](#rerunning-a-failed-session)); otherwise the UI is view/create only — notifications go to your chat apps, below.
+Open `http://localhost:8080/` in a browser to view sessions and create new ones. The page lists every session with its status, PR link, total cost, and total agent runtime; sessions can be expanded to inspect every successful or failed agent run, including its prompt, output or error, cost, and runtime. Creating is tabbed: a **New session** form covers both implement flows (a *Create new repo (design doc first)* checkbox switches it from the existing-repo to the new-repo flow), and a **New review** tab starts a one-shot PR review (`POST /api/review-sessions`). Sessions that already have an attached PR also show a **review** shortcut that opens a dialog to pick the agent and start a review of that PR. A session that gave up (status `error`) shows a **rerun** link that retries it (see [Rerunning a failed session](#rerunning-a-failed-session)); otherwise the UI is view/create only — notifications go to your chat apps, below.
 
 ## Notifications (chat apps)
 
@@ -27,10 +27,10 @@ All events are delivered. Adding another channel (Slack, Telegram, email, …) i
 
 A session lands in `error` after `MAX_CONSECUTIVE_ERRORS` consecutive failures. The default is `1`, so initial implementations and one-shot reviews do not retry automatically; raise it to opt into automatic retries. From `error` you can retry manually, which clears the error and re-enters the poll loop's retry path (a session that already opened a PR goes back to watching, where the poller re-discovers the activity it failed on; one that never produced output restarts its initial task). Two ways:
 
-Once an agent turn succeeds, its pending Git/GitHub delivery is stored with the session. A failed push, PR creation, comment, or review submission retries that stored delivery without invoking the coding agent again. Retryable pushes use backoff; permanent Git policy or authorization rejections retain their existing explicit error path.
-
 - **Web UI** — click the **rerun** link on an `error` card.
 - **HTTP** — `curl -X POST localhost:8080/api/sessions/{id}/rerun`.
+
+Once an agent turn succeeds, its pending Git/GitHub delivery is stored with the session. A failed push, PR creation, comment, or review submission retries that stored delivery without invoking the coding agent again. Retryable pushes use backoff; permanent Git policy or authorization rejections retain their existing explicit error path.
 
 ## Issue watching
 
@@ -104,7 +104,7 @@ Discovery keeps no cursor: every poll scans the whole feed and skips comments al
 
 ## Requirements
 
-- Go 1.22+
+- Go 1.25+ (the module targets `go 1.25.4`)
 - `git` on PATH
 - At least one coding-agent CLI on PATH, authenticated:
   - [Claude Code](https://code.claude.com) — `claude` (`claude login` or `ANTHROPIC_API_KEY`)
@@ -215,6 +215,9 @@ Starts a one-shot review of an open pull request without requiring a `/codey rev
 curl localhost:8080/api/sessions          # list all sessions
 curl localhost:8080/api/sessions/{id}     # one session (status, pr_url, agent runs, total cost/time, ...)
 curl -X DELETE localhost:8080/api/sessions/{id}   # manually close a session
+curl -X POST localhost:8080/api/sessions/{id}/rerun  # retry a session in `error`
+curl localhost:8080/api/agents            # agents discovered on the host + the default
+curl localhost:8080/healthz               # liveness check (200, empty body)
 ```
 
 
@@ -267,9 +270,11 @@ internal/agent/     Agent interface + registry; Claude Code, Codex & Grok; usage
 internal/notify/    Notifier interface + Discord channel; generic webhook
 internal/manager/   session lifecycle orchestration; emits events; concurrency + usage-limit gate
 internal/server/    HTTP API + embedded web UI (internal/server/web/)
+internal/textutil/  shared text helpers (byte-bounded truncation for quoted bodies)
 ```
 
 ## Security notes
 
 - Agents run unattended (Claude with `--dangerously-skip-permissions`, Codex with `--dangerously-bypass-approvals-and-sandbox`, Grok with `--yolo`) and will execute code from the cloned repository (builds, tests). Only point codey at repositories you trust, and prefer running it in a container or VM.
 - Workspaces live under `DATA_DIR`. Clone and push use a credential-embedded remote URL, but before each agent turn codey rewrites `origin` to a credential-free URL so the token is not present in `.git/config` while the unsandboxed agent runs (and could be read via prompt injection). The token is re-embedded only when the server pushes, then the workspace is usually deleted. The token is also redacted from logs and error messages.
+- The credentials codey itself holds (`GITHUB_TOKEN`, `DISCORD_WEBHOOK_URL`) are stripped from the environment of every agent subprocess, so an injected instruction can't pick them up — `gh` in particular reads `GITHUB_TOKEN` with no configuration. The rest of the environment is inherited, since agents build and test arbitrary repositories. This closes the environment channel only: a credential on disk (a git credential helper, a `gh` login of the host user) is still reachable, so run codey as a user that doesn't have them.
