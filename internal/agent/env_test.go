@@ -23,6 +23,7 @@ func TestRunStripsServerCredentials(t *testing.T) {
 		{"claude", ClaudeCode{}, "claude", `{"session_id":"s1","result":"ok"}`},
 		{"codex", Codex{}, "codex", `{"type":"thread.started","thread_id":"t1"}`},
 		{"grok", Grok{}, "grok", `{"sessionId":"s1","text":"ok"}`},
+		{"opencode", OpenCode{}, "opencode", `{"type":"step_start","sessionID":"s1","part":{"type":"step-start"}}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

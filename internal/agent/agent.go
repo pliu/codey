@@ -1,8 +1,9 @@
 // Package agent abstracts the coding agent that implements features and
 // addresses feedback. Each implementation drives a CLI (Claude Code, Codex,
-// Grok) in a workspace and can resume a prior conversation by id. A Registry
-// holds the configured agents, resolves them by name, and tracks which of
-// them are available on this host (their CLI is installed and logged in).
+// Grok, opencode) in a workspace and can resume a prior conversation by id. A
+// Registry holds the configured agents, resolves them by name, and tracks
+// which of them are available on this host (their CLI is installed and logged
+// in).
 package agent
 
 import "context"

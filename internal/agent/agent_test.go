@@ -33,12 +33,12 @@ func newRegistry(t *testing.T, defaultName string, agents ...Agent) *Registry {
 
 func TestRegistry(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // resolution is independent of what's installed
-	r := newRegistry(t, "claude", ClaudeCode{}, Codex{}, Grok{})
+	r := newRegistry(t, "claude", ClaudeCode{}, Codex{}, Grok{}, OpenCode{})
 	if got := r.Default(); got != "claude" {
 		t.Fatalf("default = %q", got)
 	}
-	if names := r.Names(); len(names) != 3 || names[0] != "claude" || names[1] != "codex" || names[2] != "grok" {
-		t.Fatalf("names = %v (want sorted [claude codex grok])", names)
+	if names := r.Names(); len(names) != 4 || names[0] != "claude" || names[1] != "codex" || names[2] != "grok" || names[3] != "opencode" {
+		t.Fatalf("names = %v (want sorted [claude codex grok opencode])", names)
 	}
 	if a, err := r.Get(""); err != nil || a.Name() != "claude" {
 		t.Fatalf("Get(\"\") = %v, %v (want default claude)", a, err)
@@ -48,6 +48,9 @@ func TestRegistry(t *testing.T) {
 	}
 	if a, err := r.Get("grok"); err != nil || a.Name() != "grok" {
 		t.Fatalf("Get(grok) = %v, %v", a, err)
+	}
+	if a, err := r.Get("opencode"); err != nil || a.Name() != "opencode" {
+		t.Fatalf("Get(opencode) = %v, %v", a, err)
 	}
 	if _, err := r.Get("nope"); err == nil {
 		t.Fatal("Get(nope) should error")
@@ -59,7 +62,7 @@ func TestRegistry(t *testing.T) {
 // Refresh (which the server runs once a minute).
 func TestRegistryAvailability(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // start with no agent CLIs installed
-	r := newRegistry(t, "claude", ClaudeCode{}, Codex{}, Grok{})
+	r := newRegistry(t, "claude", ClaudeCode{}, Codex{}, Grok{}, OpenCode{})
 	if got := r.Available(); len(got) != 0 {
 		t.Fatalf("available with empty PATH = %v, want none", got)
 	}
@@ -72,18 +75,19 @@ func TestRegistryAvailability(t *testing.T) {
 
 	stubBin(t, "claude", "exit 0")
 	stubBin(t, "grok", "exit 0")
+	stubBin(t, "opencode", "exit 0")
 	if r.IsAvailable("claude") {
 		t.Fatal("availability must only change on Refresh")
 	}
-	if got := r.Refresh(); !slices.Equal(got, []string{"claude", "grok"}) {
-		t.Fatalf("Refresh after install = %v, want [claude grok]", got)
+	if got := r.Refresh(); !slices.Equal(got, []string{"claude", "grok", "opencode"}) {
+		t.Fatalf("Refresh after install = %v, want [claude grok opencode]", got)
 	}
-	if !r.IsAvailable("claude") || !r.IsAvailable("grok") || r.IsAvailable("codex") {
-		t.Fatalf("IsAvailable after refresh: claude=%v grok=%v codex=%v",
-			r.IsAvailable("claude"), r.IsAvailable("grok"), r.IsAvailable("codex"))
+	if !r.IsAvailable("claude") || !r.IsAvailable("grok") || r.IsAvailable("codex") || !r.IsAvailable("opencode") {
+		t.Fatalf("IsAvailable after refresh: claude=%v grok=%v codex=%v opencode=%v",
+			r.IsAvailable("claude"), r.IsAvailable("grok"), r.IsAvailable("codex"), r.IsAvailable("opencode"))
 	}
-	if got := r.Available(); !slices.Equal(got, []string{"claude", "grok"}) {
-		t.Fatalf("Available = %v, want [claude grok]", got)
+	if got := r.Available(); !slices.Equal(got, []string{"claude", "grok", "opencode"}) {
+		t.Fatalf("Available = %v, want [claude grok opencode]", got)
 	}
 }
 
@@ -94,17 +98,20 @@ func TestAvailabilityRequiresCredentials(t *testing.T) {
 	stubBin(t, "claude", `printf '{"loggedIn":false,"authMethod":"none"}'; exit 1`)
 	stubBin(t, "codex", `echo "Not logged in"; exit 1`)
 	stubBin(t, "grok", `echo "You are not authenticated."`) // grok exits 0 either way
-	if (ClaudeCode{}).Available() || (Codex{}).Available() || (Grok{}).Available() {
-		t.Fatalf("logged-out CLIs reported available: claude=%v codex=%v grok=%v",
-			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available())
+	// `opencode auth list` box-draws its table and colours the count line.
+	stubBin(t, "opencode", "printf '\xe2\x94\x8c  Credentials\\n\xe2\x94\x82\\n\xe2\x94\x94  0 credentials\\n'")
+	if (ClaudeCode{}).Available() || (Codex{}).Available() || (Grok{}).Available() || (OpenCode{}).Available() {
+		t.Fatalf("logged-out CLIs reported available: claude=%v codex=%v grok=%v opencode=%v",
+			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available(), (OpenCode{}).Available())
 	}
 
 	stubBin(t, "claude", `printf '{"loggedIn":true,"authMethod":"claude.ai"}'`)
 	stubBin(t, "codex", `echo "Logged in using ChatGPT"`)
 	stubBin(t, "grok", `echo "You are logged in with grok.com."`)
-	if !(ClaudeCode{}).Available() || !(Codex{}).Available() || !(Grok{}).Available() {
-		t.Fatalf("logged-in CLIs reported unavailable: claude=%v codex=%v grok=%v",
-			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available())
+	stubBin(t, "opencode", "printf '\xe2\x94\x8c  Credentials\\n\xe2\x94\x82\\n\xe2\x97\x8f  OpenRouter api\\n\xe2\x94\x82\\n\xe2\x94\x94  1 credentials\\n'")
+	if !(ClaudeCode{}).Available() || !(Codex{}).Available() || !(Grok{}).Available() || !(OpenCode{}).Available() {
+		t.Fatalf("logged-in CLIs reported unavailable: claude=%v codex=%v grok=%v opencode=%v",
+			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available(), (OpenCode{}).Available())
 	}
 }
 
@@ -149,9 +156,10 @@ func TestAvailabilityFailsOpenOnUnreadableStatus(t *testing.T) {
 	stubBin(t, "claude", `echo "error: unknown command 'auth'" >&2; exit 1`)
 	stubBin(t, "codex", `echo "error: unrecognized subcommand 'login'" >&2; exit 2`)
 	stubBin(t, "grok", `echo "error: unrecognized subcommand 'models'" >&2; exit 2`)
-	if !(ClaudeCode{}).Available() || !(Codex{}).Available() || !(Grok{}).Available() {
-		t.Fatalf("unreadable status should read as ready: claude=%v codex=%v grok=%v",
-			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available())
+	stubBin(t, "opencode", `echo "error: unknown command 'auth'" >&2; exit 2`)
+	if !(ClaudeCode{}).Available() || !(Codex{}).Available() || !(Grok{}).Available() || !(OpenCode{}).Available() {
+		t.Fatalf("unreadable status should read as ready: claude=%v codex=%v grok=%v opencode=%v",
+			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available(), (OpenCode{}).Available())
 	}
 }
 
@@ -518,6 +526,114 @@ func TestGrokOutputWithoutSessionIDFallsBackToTheChosenID(t *testing.T) {
 func TestGrokNonZeroExit(t *testing.T) {
 	stubBin(t, "grok", `echo "fatal: nope" >&2; exit 1`)
 	if _, err := (Grok{}).Run(context.Background(), t.TempDir(), "x", "", ""); err == nil {
+		t.Fatal("non-zero exit should error")
+	} else if !strings.Contains(err.Error(), "nope") {
+		t.Fatalf("error should include stderr: %v", err)
+	}
+}
+
+func TestOpenCodeRun(t *testing.T) {
+	stubBin(t, "opencode", `
+printf '{"type":"step_start","sessionID":"ses-1","part":{"type":"step-start"}}\n'
+printf '{"type":"text","sessionID":"ses-1","part":{"type":"text","messageID":"msg-1","text":"args: %s"}}\n' "$*"
+printf '{"type":"step_finish","sessionID":"ses-1","part":{"type":"step-finish","reason":"stop","cost":0.05}}\n'`)
+	res, err := OpenCode{Model: "anthropic/claude-sonnet-4"}.Run(context.Background(), t.TempDir(), "do it", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SessionID != "ses-1" || res.CostUSD != 0.05 {
+		t.Fatalf("result = %+v", res)
+	}
+	for _, want := range []string{"run", "--format json", "--auto", "--model anthropic/claude-sonnet-4", "do it"} {
+		if !strings.Contains(res.Result, want) {
+			t.Errorf("opencode args missing %q: %s", want, res.Result)
+		}
+	}
+}
+
+// TestOpenCodeRunCollectsFinalMessageAndStepsCost covers the stream shapes that
+// matter: interim assistant text in earlier messages is dropped in favour of the
+// final message, and each step_finish reports its own cost, which is summed.
+func TestOpenCodeRunCollectsFinalMessageAndStepsCost(t *testing.T) {
+	stubBin(t, "opencode", `
+printf '{"type":"step_start","sessionID":"s1","part":{"type":"step-start"}}\n'
+printf '{"type":"text","sessionID":"s1","part":{"type":"text","messageID":"m1","text":"interim"}}\n'
+printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","reason":"tool-calls","cost":0.01}}\n'
+printf '{"type":"step_start","sessionID":"s1","part":{"type":"step-start"}}\n'
+printf '{"type":"text","sessionID":"s1","part":{"type":"text","messageID":"m2","text":"final answer"}}\n'
+printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","reason":"stop","cost":0.03}}\n'`)
+	res, err := (OpenCode{}).Run(context.Background(), t.TempDir(), "do it", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SessionID != "s1" {
+		t.Fatalf("session id = %q, want s1", res.SessionID)
+	}
+	if res.Result != "final answer" {
+		t.Fatalf("result = %q, want the final message only", res.Result)
+	}
+	if !closeEnough(res.CostUSD, 0.04) {
+		t.Fatalf("cost = %.8f, want 0.04 (both steps)", res.CostUSD)
+	}
+}
+
+// TestOpenCodeResumeKeepsIDWhenTheRunPrintsNothing covers the reason a resumed
+// run reports the id it was given: opencode names a new conversation itself, so
+// a resumed run cut short before it prints — by its timeout, by a crash — would
+// otherwise leave the caller nothing to resume, even though the conversation it
+// was resuming still exists.
+func TestOpenCodeResumeKeepsIDWhenTheRunPrintsNothing(t *testing.T) {
+	stubBin(t, "opencode", `echo "Error: interrupted" >&2; exit 1`)
+	res, err := (OpenCode{}).Run(context.Background(), t.TempDir(), "keep going", "ses-9", "")
+	if err == nil {
+		t.Fatal("non-zero exit should error")
+	}
+	if res == nil || res.SessionID != "ses-9" {
+		t.Fatalf("partial result = %+v, want the resumed session id", res)
+	}
+}
+
+// TestOpenCodeResumeUsesSessionFlag tests that resuming keeps the conversation
+// and continues in the same session rather than starting a new one.
+func TestOpenCodeResumeUsesSessionFlag(t *testing.T) {
+	stubBin(t, "opencode", `
+printf '{"type":"step_start","sessionID":"ses-9","part":{"type":"step-start"}}\n'
+printf '{"type":"text","sessionID":"ses-9","part":{"type":"text","messageID":"m1","text":"args: %s"}}\n' "$*"
+printf '{"type":"step_finish","sessionID":"ses-9","part":{"type":"step-finish","reason":"stop"}}\n'`)
+	res, err := (OpenCode{}).Run(context.Background(), t.TempDir(), "keep going", "ses-9", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SessionID != "ses-9" {
+		t.Fatalf("resumed run reported %q, want ses-9", res.SessionID)
+	}
+	for _, want := range []string{"--session ses-9", "keep going"} {
+		if !strings.Contains(res.Result, want) {
+			t.Errorf("resume args missing %q: %s", want, res.Result)
+		}
+	}
+}
+
+// TestOpenCodeReportsError covers the fatal "error" event: it surfaces the
+// message as an error but keeps the session id for resume.
+func TestOpenCodeReportsError(t *testing.T) {
+	stubBin(t, "opencode", `
+printf '{"type":"step_start","sessionID":"ses-fail","part":{"type":"step-start"}}\n'
+printf '{"type":"error","sessionID":"ses-fail","error":{"name":"UnknownError","data":{"message":"boom"}}}\n'`)
+	res, err := (OpenCode{}).Run(context.Background(), t.TempDir(), "x", "", "")
+	if err == nil {
+		t.Fatal("error event should surface as an error")
+	} else if !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error should include the message: %v", err)
+	}
+	if res == nil || res.SessionID != "ses-fail" {
+		t.Fatalf("partial result = %+v", res)
+	}
+}
+
+func TestOpenCodeNonZeroExit(t *testing.T) {
+	stubBin(t, "opencode", `echo "fatal: nope" >&2; exit 1`)
+	if _, err := (OpenCode{}).Run(context.Background(), t.TempDir(), "x", "", ""); err == nil {
 		t.Fatal("non-zero exit should error")
 	} else if !strings.Contains(err.Error(), "nope") {
 		t.Fatalf("error should include stderr: %v", err)
