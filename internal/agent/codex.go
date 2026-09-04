@@ -84,7 +84,10 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID, resumeState s
 		}
 	}
 	if runErr != nil {
-		detail := codexErr
+		// The reported message is bounded like every other message this
+		// returns; it is empty when the stream carried no error event, which
+		// is where stderr takes over.
+		detail := textutil.Truncate(codexErr, 2000)
 		if detail == "" {
 			detail = textutil.Truncate(string(stderr), 2000)
 		}

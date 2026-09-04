@@ -39,7 +39,7 @@ type Session struct {
 	Mode     string `json:"mode,omitempty"`
 	RepoURL  string `json:"repo_url"`
 	Provider string `json:"provider"` // hosting provider name, e.g. "github"
-	Agent    string `json:"agent"`    // coding agent name, e.g. "claude", "codex", "grok", or "opencode"
+	Agent    string `json:"agent"`    // coding agent name, e.g. "claude", "codex", "grok", "opencode", or "agy"
 	// AgentAutoSelected is true when Agent was chosen at random because the user
 	// didn't pin one. Such a session may be restarted fresh on a different
 	// available agent if its first agent run immediately hits a usage limit; a

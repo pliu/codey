@@ -42,13 +42,14 @@ func main() {
 	// agents not currently paused on a usage limit; DEFAULT_AGENT is the
 	// fallback, and if it isn't discovered another discovered agent is picked
 	// at random.
-	// CLAUDE_MODEL / CODEX_MODEL / GROK_MODEL / OPENCODE_MODEL optionally override each agent's model.
+	// CLAUDE_MODEL / CODEX_MODEL / GROK_MODEL / OPENCODE_MODEL / AGY_MODEL optionally override each agent's model.
 	defaultAgent := envOr("DEFAULT_AGENT", "claude")
 	agents, err := agent.NewRegistry(defaultAgent,
 		agent.ClaudeCode{Model: os.Getenv("CLAUDE_MODEL")},
 		agent.Codex{Model: os.Getenv("CODEX_MODEL")},
 		agent.Grok{Model: os.Getenv("GROK_MODEL")},
 		agent.OpenCode{Model: os.Getenv("OPENCODE_MODEL")},
+		agent.Agy{Model: os.Getenv("AGY_MODEL")},
 	)
 	if err != nil {
 		log.Fatalf("agents: %v (DEFAULT_AGENT=%q)", err, defaultAgent)

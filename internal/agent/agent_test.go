@@ -33,12 +33,12 @@ func newRegistry(t *testing.T, defaultName string, agents ...Agent) *Registry {
 
 func TestRegistry(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // resolution is independent of what's installed
-	r := newRegistry(t, "claude", ClaudeCode{}, Codex{}, Grok{}, OpenCode{})
+	r := newRegistry(t, "claude", ClaudeCode{}, Codex{}, Grok{}, OpenCode{}, Agy{})
 	if got := r.Default(); got != "claude" {
 		t.Fatalf("default = %q", got)
 	}
-	if names := r.Names(); len(names) != 4 || names[0] != "claude" || names[1] != "codex" || names[2] != "grok" || names[3] != "opencode" {
-		t.Fatalf("names = %v (want sorted [claude codex grok opencode])", names)
+	if names := r.Names(); len(names) != 5 || names[0] != "agy" || names[1] != "claude" || names[2] != "codex" || names[3] != "grok" || names[4] != "opencode" {
+		t.Fatalf("names = %v (want sorted [agy claude codex grok opencode])", names)
 	}
 	if a, err := r.Get(""); err != nil || a.Name() != "claude" {
 		t.Fatalf("Get(\"\") = %v, %v (want default claude)", a, err)
@@ -52,6 +52,9 @@ func TestRegistry(t *testing.T) {
 	if a, err := r.Get("opencode"); err != nil || a.Name() != "opencode" {
 		t.Fatalf("Get(opencode) = %v, %v", a, err)
 	}
+	if a, err := r.Get("agy"); err != nil || a.Name() != "agy" {
+		t.Fatalf("Get(agy) = %v, %v", a, err)
+	}
 	if _, err := r.Get("nope"); err == nil {
 		t.Fatal("Get(nope) should error")
 	}
@@ -62,7 +65,7 @@ func TestRegistry(t *testing.T) {
 // Refresh (which the server runs once a minute).
 func TestRegistryAvailability(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // start with no agent CLIs installed
-	r := newRegistry(t, "claude", ClaudeCode{}, Codex{}, Grok{}, OpenCode{})
+	r := newRegistry(t, "claude", ClaudeCode{}, Codex{}, Grok{}, OpenCode{}, Agy{})
 	if got := r.Available(); len(got) != 0 {
 		t.Fatalf("available with empty PATH = %v, want none", got)
 	}
@@ -76,18 +79,19 @@ func TestRegistryAvailability(t *testing.T) {
 	stubBin(t, "claude", "exit 0")
 	stubBin(t, "grok", "exit 0")
 	stubBin(t, "opencode", "exit 0")
+	stubBin(t, "agy", "exit 0")
 	if r.IsAvailable("claude") {
 		t.Fatal("availability must only change on Refresh")
 	}
-	if got := r.Refresh(); !slices.Equal(got, []string{"claude", "grok", "opencode"}) {
-		t.Fatalf("Refresh after install = %v, want [claude grok opencode]", got)
+	if got := r.Refresh(); !slices.Equal(got, []string{"agy", "claude", "grok", "opencode"}) {
+		t.Fatalf("Refresh after install = %v, want [agy claude grok opencode]", got)
 	}
-	if !r.IsAvailable("claude") || !r.IsAvailable("grok") || r.IsAvailable("codex") || !r.IsAvailable("opencode") {
-		t.Fatalf("IsAvailable after refresh: claude=%v grok=%v codex=%v opencode=%v",
-			r.IsAvailable("claude"), r.IsAvailable("grok"), r.IsAvailable("codex"), r.IsAvailable("opencode"))
+	if !r.IsAvailable("claude") || !r.IsAvailable("grok") || r.IsAvailable("codex") || !r.IsAvailable("opencode") || !r.IsAvailable("agy") {
+		t.Fatalf("IsAvailable after refresh: claude=%v grok=%v codex=%v opencode=%v agy=%v",
+			r.IsAvailable("claude"), r.IsAvailable("grok"), r.IsAvailable("codex"), r.IsAvailable("opencode"), r.IsAvailable("agy"))
 	}
-	if got := r.Available(); !slices.Equal(got, []string{"claude", "grok", "opencode"}) {
-		t.Fatalf("Available = %v, want [claude grok opencode]", got)
+	if got := r.Available(); !slices.Equal(got, []string{"agy", "claude", "grok", "opencode"}) {
+		t.Fatalf("Available = %v, want [agy claude grok opencode]", got)
 	}
 }
 
@@ -100,18 +104,21 @@ func TestAvailabilityRequiresCredentials(t *testing.T) {
 	stubBin(t, "grok", `echo "You are not authenticated."`) // grok exits 0 either way
 	// `opencode auth list` box-draws its table and colours the count line.
 	stubBin(t, "opencode", "printf '\xe2\x94\x8c  Credentials\\n\xe2\x94\x82\\n\xe2\x94\x94  0 credentials\\n'")
-	if (ClaudeCode{}).Available() || (Codex{}).Available() || (Grok{}).Available() || (OpenCode{}).Available() {
-		t.Fatalf("logged-out CLIs reported available: claude=%v codex=%v grok=%v opencode=%v",
-			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available(), (OpenCode{}).Available())
+	// `agy models` without cached credentials exits with an authentication error.
+	stubBin(t, "agy", `echo "authentication required" >&2; exit 1`)
+	if (ClaudeCode{}).Available() || (Codex{}).Available() || (Grok{}).Available() || (OpenCode{}).Available() || (Agy{}).Available() {
+		t.Fatalf("logged-out CLIs reported available: claude=%v codex=%v grok=%v opencode=%v agy=%v",
+			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available(), (OpenCode{}).Available(), (Agy{}).Available())
 	}
 
 	stubBin(t, "claude", `printf '{"loggedIn":true,"authMethod":"claude.ai"}'`)
 	stubBin(t, "codex", `echo "Logged in using ChatGPT"`)
 	stubBin(t, "grok", `echo "You are logged in with grok.com."`)
 	stubBin(t, "opencode", "printf '\xe2\x94\x8c  Credentials\\n\xe2\x94\x82\\n\xe2\x97\x8f  OpenRouter api\\n\xe2\x94\x82\\n\xe2\x94\x94  1 credentials\\n'")
-	if !(ClaudeCode{}).Available() || !(Codex{}).Available() || !(Grok{}).Available() || !(OpenCode{}).Available() {
-		t.Fatalf("logged-in CLIs reported unavailable: claude=%v codex=%v grok=%v opencode=%v",
-			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available(), (OpenCode{}).Available())
+	stubBin(t, "agy", `printf 'gemini-3.8-flash-medium  Gemini 3.8 Flash (Medium)\n'`)
+	if !(ClaudeCode{}).Available() || !(Codex{}).Available() || !(Grok{}).Available() || !(OpenCode{}).Available() || !(Agy{}).Available() {
+		t.Fatalf("logged-in CLIs reported unavailable: claude=%v codex=%v grok=%v opencode=%v agy=%v",
+			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available(), (OpenCode{}).Available(), (Agy{}).Available())
 	}
 }
 
@@ -157,9 +164,10 @@ func TestAvailabilityFailsOpenOnUnreadableStatus(t *testing.T) {
 	stubBin(t, "codex", `echo "error: unrecognized subcommand 'login'" >&2; exit 2`)
 	stubBin(t, "grok", `echo "error: unrecognized subcommand 'models'" >&2; exit 2`)
 	stubBin(t, "opencode", `echo "error: unknown command 'auth'" >&2; exit 2`)
-	if !(ClaudeCode{}).Available() || !(Codex{}).Available() || !(Grok{}).Available() || !(OpenCode{}).Available() {
-		t.Fatalf("unreadable status should read as ready: claude=%v codex=%v grok=%v opencode=%v",
-			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available(), (OpenCode{}).Available())
+	stubBin(t, "agy", `echo "error: unknown command 'models'" >&2; exit 2`)
+	if !(ClaudeCode{}).Available() || !(Codex{}).Available() || !(Grok{}).Available() || !(OpenCode{}).Available() || !(Agy{}).Available() {
+		t.Fatalf("unreadable status should read as ready: claude=%v codex=%v grok=%v opencode=%v agy=%v",
+			(ClaudeCode{}).Available(), (Codex{}).Available(), (Grok{}).Available(), (OpenCode{}).Available(), (Agy{}).Available())
 	}
 }
 
@@ -634,6 +642,147 @@ printf '{"type":"error","sessionID":"ses-fail","error":{"name":"UnknownError","d
 func TestOpenCodeNonZeroExit(t *testing.T) {
 	stubBin(t, "opencode", `echo "fatal: nope" >&2; exit 1`)
 	if _, err := (OpenCode{}).Run(context.Background(), t.TempDir(), "x", "", ""); err == nil {
+		t.Fatal("non-zero exit should error")
+	} else if !strings.Contains(err.Error(), "nope") {
+		t.Fatalf("error should include stderr: %v", err)
+	}
+}
+
+func TestAgyRun(t *testing.T) {
+	stubBin(t, "agy", `printf '{"conversation_id":"conv-1","status":"SUCCESS","response":"args: %s","duration_seconds":7.16,"num_turns":1}' "$*"`)
+	res, err := Agy{Model: "gemini-3.8-flash-medium"}.Run(context.Background(), t.TempDir(), "do it", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SessionID != "conv-1" {
+		t.Fatalf("session id = %q, want conv-1", res.SessionID)
+	}
+	if res.CostUSD != 0 {
+		t.Fatalf("cost = %v, want 0 (agy reports usage, not dollars)", res.CostUSD)
+	}
+	for _, want := range []string{"-p", "--output-format json", "--dangerously-skip-permissions", "--model gemini-3.8-flash-medium", "do it"} {
+		if !strings.Contains(res.Result, want) {
+			t.Errorf("agy args missing %q: %s", want, res.Result)
+		}
+	}
+}
+
+// TestAgyPrintTimeoutOutlastsTheCallerDeadline covers the reason agy is handed
+// a --print-timeout at all: its own default is 5 minutes, and it reports
+// hitting it as an ordinary run failure, which is neither checkpointed nor
+// resumed. The flag has to outlast the caller's deadline so AgentTimeout stays
+// the deadline that fires, as it is for every other agent.
+func TestAgyPrintTimeoutOutlastsTheCallerDeadline(t *testing.T) {
+	stubBin(t, "agy", `printf '{"conversation_id":"conv-1","status":"SUCCESS","response":"args: %s"}' "$*"`)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	res, err := (Agy{}).Run(ctx, t.TempDir(), "do it", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeout := agyFlagValue(t, res.Result, "--print-timeout")
+	if timeout <= 30*time.Minute {
+		t.Fatalf("--print-timeout = %s, want more than the 30m caller deadline", timeout)
+	}
+}
+
+// TestAgyPrintTimeoutWithoutACallerDeadline covers the same flag when there is
+// no deadline to outlast: agy still needs a value, and the 5-minute default
+// would cap a run codey never meant to bound.
+func TestAgyPrintTimeoutWithoutACallerDeadline(t *testing.T) {
+	stubBin(t, "agy", `printf '{"conversation_id":"conv-1","status":"SUCCESS","response":"args: %s"}' "$*"`)
+	res, err := (Agy{}).Run(context.Background(), t.TempDir(), "do it", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if timeout := agyFlagValue(t, res.Result, "--print-timeout"); timeout != agyUnboundedPrintTimeout {
+		t.Fatalf("--print-timeout = %s, want %s", timeout, agyUnboundedPrintTimeout)
+	}
+}
+
+// agyFlagValue pulls a duration flag's value out of the argument line the agy
+// stub echoes back, failing the test if it is missing or unparseable — agy
+// rejects a malformed duration outright, so the value has to be a real one.
+func agyFlagValue(t *testing.T, args, flag string) time.Duration {
+	t.Helper()
+	fields := strings.Fields(args)
+	for i, f := range fields {
+		if f != flag {
+			continue
+		}
+		if i+1 >= len(fields) {
+			t.Fatalf("%s has no value: %s", flag, args)
+		}
+		d, err := time.ParseDuration(fields[i+1])
+		if err != nil {
+			t.Fatalf("%s = %q, which agy would reject: %v", flag, fields[i+1], err)
+		}
+		return d
+	}
+	t.Fatalf("args missing %s: %s", flag, args)
+	return 0
+}
+
+// TestAgyResumeUsesConversationFlagAndKeepsID covers resuming: the run names
+// the conversation with --conversation, and the reported id is the resumed one
+// rather than whatever the stream claims.
+func TestAgyResumeUsesConversationFlagAndKeepsID(t *testing.T) {
+	stubBin(t, "agy", `
+printf '{"conversation_id":"ignored-new-id","status":"SUCCESS","response":"args: %s"}\n' "$*"`)
+	res, err := (Agy{}).Run(context.Background(), t.TempDir(), "keep going", "conv-9", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SessionID != "conv-9" {
+		t.Fatalf("resumed run reported %q, want conv-9", res.SessionID)
+	}
+	for _, want := range []string{"--conversation conv-9", "keep going"} {
+		if !strings.Contains(res.Result, want) {
+			t.Errorf("resume args missing %q: %s", want, res.Result)
+		}
+	}
+}
+
+// TestAgyResumeKeepsIDWhenTheRunPrintsNothing covers the reason a resumed run
+// reports the id it was given: a resumed run cut short before it prints — by
+// its timeout, by a crash — would otherwise leave the caller nothing to
+// resume, even though the conversation it was resuming still exists.
+func TestAgyResumeKeepsIDWhenTheRunPrintsNothing(t *testing.T) {
+	stubBin(t, "agy", `echo "Error: interrupted" >&2; exit 1`)
+	res, err := (Agy{}).Run(context.Background(), t.TempDir(), "keep going", "conv-9", "")
+	if err == nil {
+		t.Fatal("non-zero exit should error")
+	}
+	if res == nil || res.SessionID != "conv-9" {
+		t.Fatalf("partial result = %+v, want the resumed conversation id", res)
+	}
+}
+
+// TestAgyReportsError covers the failure envelope: the error surfaces while
+// the conversation id is kept for resume.
+func TestAgyReportsError(t *testing.T) {
+	stubBin(t, "agy", `printf '{"conversation_id":"conv-fail","status":"ERROR","response":"","error":"boom"}'`)
+	res, err := (Agy{}).Run(context.Background(), t.TempDir(), "x", "", "")
+	if err == nil {
+		t.Fatal("error envelope should surface as an error")
+	} else if !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error should include the message: %v", err)
+	}
+	if res == nil || res.SessionID != "conv-fail" {
+		t.Fatalf("partial result = %+v", res)
+	}
+}
+
+func TestAgyMissingConversationID(t *testing.T) {
+	stubBin(t, "agy", `printf '{"status":"SUCCESS","response":"hi"}'`)
+	if _, err := (Agy{}).Run(context.Background(), t.TempDir(), "x", "", ""); err == nil {
+		t.Fatal("missing conversation id should error")
+	}
+}
+
+func TestAgyNonZeroExit(t *testing.T) {
+	stubBin(t, "agy", `echo "fatal: nope" >&2; exit 1`)
+	if _, err := (Agy{}).Run(context.Background(), t.TempDir(), "x", "", ""); err == nil {
 		t.Fatal("non-zero exit should error")
 	} else if !strings.Contains(err.Error(), "nope") {
 		t.Fatalf("error should include stderr: %v", err)

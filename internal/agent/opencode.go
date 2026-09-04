@@ -103,7 +103,10 @@ func (o OpenCode) Run(ctx context.Context, workdir, prompt, resumeID, _ string) 
 	}
 	result := &Result{SessionID: sessionID, Result: message, CostUSD: costUSD}
 	if runErr != nil {
-		detail := errMsg
+		// The reported message is bounded like every other message this
+		// returns; it is empty when the stream carried no error event, which
+		// is where stderr takes over.
+		detail := textutil.Truncate(errMsg, 2000)
 		if detail == "" {
 			detail = textutil.Truncate(string(stderr), 2000)
 		}
