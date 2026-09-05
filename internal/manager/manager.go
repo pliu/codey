@@ -40,19 +40,26 @@ import (
 	"github.com/pliu/codey/internal/session"
 	"github.com/pliu/codey/internal/store"
 	"github.com/pliu/codey/internal/textutil"
-	"github.com/pliu/go-utils/set"
 )
 
 type Config struct {
 	WorkspaceDir         string
 	AgentTimeout         time.Duration
 	MaxConsecutiveErrors int
-	IssueLabel           string           // watch issues with this label ("" disables)
-	PRReviewTrigger      string           // top-level PR comment trigger ("" disables)
-	PRCommentUsers       *set.Set[string] // watched-PR feedback authors; nil allows all, empty allows none
-	MaxConcurrency       int              // max sessions per agent running at once; 0 = unlimited
-	LimitCooldown        time.Duration    // pause length when an agent's limit reset time is unknown
+	IssueLabel           string // watch issues with this label ("" disables)
+	PRReviewTrigger      string // top-level PR comment trigger ("" disables)
+	// PRCommentUsers is the allowlist of watched-PR feedback authors, keyed by
+	// lowercase login: nil allows all, empty allows none.
+	PRCommentUsers map[string]struct{}
+	MaxConcurrency int           // max sessions per agent running at once; 0 = unlimited
+	LimitCooldown  time.Duration // pause length when an agent's limit reset time is unknown
 }
+
+// DefaultPRReviewTrigger is the top-level PR comment that requests a one-shot
+// review when PR_REVIEW_TRIGGER is unset. It is also what implement sessions
+// strip from their feedback when the trigger is disabled, so a bare review
+// request never reopens implement work.
+const DefaultPRReviewTrigger = "/codey review"
 
 type Manager struct {
 	store    store.Store
@@ -671,12 +678,12 @@ func commitIfDirty(workdir, message, baseRef string) (ahead int, err error) {
 // GitHub logins are case-insensitive. A nil allowlist preserves the historical
 // behavior of accepting every user; a configured but empty allowlist accepts
 // no feedback.
-func feedbackFromAllowedUsers(all []session.Feedback, allowedUsers *set.Set[string]) (allowed, ignored []session.Feedback) {
+func feedbackFromAllowedUsers(all []session.Feedback, allowedUsers map[string]struct{}) (allowed, ignored []session.Feedback) {
 	if allowedUsers == nil {
 		return all, nil
 	}
 	for _, f := range all {
-		if allowedUsers.Contains(strings.ToLower(f.Author)) {
+		if _, ok := allowedUsers[strings.ToLower(f.Author)]; ok {
 			allowed = append(allowed, f)
 		} else {
 			ignored = append(ignored, f)

@@ -80,14 +80,17 @@ func TestPRCommentUsers(t *testing.T) {
 		if got == nil {
 			t.Fatal("prCommentUsers() = nil, want configured users")
 		}
-		if got.Len() != 3 || !got.Contains("alice") || !got.Contains("bob") || !got.Contains("carol") {
-			t.Fatalf("prCommentUsers() = %v, want alice, bob, and carol", got.Items())
+		_, alice := got["alice"]
+		_, bob := got["bob"]
+		_, carol := got["carol"]
+		if len(got) != 3 || !alice || !bob || !carol {
+			t.Fatalf("prCommentUsers() = %v, want alice, bob, and carol", got)
 		}
 	})
 
 	t.Run("explicit empty allows no users", func(t *testing.T) {
 		t.Setenv("PR_COMMENT_USERS", "")
-		if got := prCommentUsers(); got == nil || got.Len() != 0 {
+		if got := prCommentUsers(); got == nil || len(got) != 0 {
 			t.Fatalf("prCommentUsers() = %#v, want non-nil empty set", got)
 		}
 	})

@@ -21,7 +21,6 @@ import (
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/session"
 	"github.com/pliu/codey/internal/store"
-	"github.com/pliu/go-utils/set"
 )
 
 // --- fakes & helpers -------------------------------------------------------
@@ -78,9 +77,6 @@ func (f *fakeProvider) PlainCloneURL(owner, repo string) string {
 		return f.plain
 	}
 	return f.bare
-}
-func (f *fakeProvider) SelfLogin(ctx context.Context) (string, error) {
-	return "codey-bot", nil
 }
 func (f *fakeProvider) EnsureRepo(ctx context.Context, owner, repo string, private bool) error {
 	if _, err := os.Stat(f.bare); os.IsNotExist(err) {
@@ -949,10 +945,10 @@ func TestRerunPropagatesResumeUpdateError(t *testing.T) {
 	}
 }
 
-func stringSet(items ...string) *set.Set[string] {
-	out := set.NewSet[string]()
+func stringSet(items ...string) map[string]struct{} {
+	out := make(map[string]struct{}, len(items))
 	for _, item := range items {
-		out.Add(item)
+		out[item] = struct{}{}
 	}
 	return out
 }

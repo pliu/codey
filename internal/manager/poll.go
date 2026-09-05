@@ -278,12 +278,12 @@ func (m *Manager) finishWatchTask(ctx context.Context, s session.Session, kind, 
 // feedback, leaving what an agent should actually read: they ask for a review
 // rather than say anything about the change, and pollReviewTriggers has already
 // answered them with a one-shot review session of their own. trigger is
-// PR_REVIEW_TRIGGER; when empty, "/codey review" is still stripped so bare
-// review requests never reopen implement work.
+// PR_REVIEW_TRIGGER; when empty, DefaultPRReviewTrigger is still stripped so
+// bare review requests never reopen implement work.
 func withoutReviewTriggers(feedback []session.Feedback, trigger string) []session.Feedback {
 	trigger = strings.TrimSpace(trigger)
 	if trigger == "" {
-		trigger = "/codey review"
+		trigger = DefaultPRReviewTrigger
 	}
 	var out []session.Feedback
 	for _, f := range feedback {

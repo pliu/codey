@@ -42,13 +42,6 @@ type Provider interface {
 	// are switched to it before an agent turn so the token never sits in
 	// .git/config while the unsandboxed agent runs.
 	PlainCloneURL(owner, repo string) string
-	// SelfLogin returns the authenticated user's login. It decides whether a
-	// new repository is created under the user or an organization
-	// (EnsureRepo) and whose activity feed review triggers are read from
-	// (ListRecentSelfPRComments). It is not how codey recognizes its own
-	// comments: those carry a marker in the body, since humans post through
-	// the same account.
-	SelfLogin(ctx context.Context) (string, error)
 	// EnsureRepo creates the repository if it doesn't exist yet (idempotent).
 	EnsureRepo(ctx context.Context, owner, repo string, private bool) error
 	// CreatePR opens a pull request. Idempotent: if an open PR for head already

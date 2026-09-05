@@ -97,7 +97,12 @@ func (c *GitHub) PlainCloneURL(owner, repo string) string {
 	return fmt.Sprintf("https://github.com/%s/%s.git", owner, repo)
 }
 
-// SelfLogin returns (and caches) the login of the authenticated user.
+// SelfLogin returns (and caches) the login of the authenticated user. It
+// decides whether a new repository is created under the user or an
+// organization (EnsureRepo) and whose activity feed review triggers are read
+// from (ListRecentSelfPRComments). It is not how codey recognizes its own
+// comments — those carry a marker in the body, since humans post through the
+// same account — which is why it is not part of the Provider interface.
 func (c *GitHub) SelfLogin(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

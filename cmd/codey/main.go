@@ -17,7 +17,6 @@ import (
 	"github.com/pliu/codey/internal/notify"
 	"github.com/pliu/codey/internal/server"
 	"github.com/pliu/codey/internal/store"
-	"github.com/pliu/go-utils/set"
 )
 
 func main() {
@@ -146,22 +145,22 @@ func prReviewTrigger() string {
 	if v, ok := os.LookupEnv("PR_REVIEW_TRIGGER"); ok {
 		return v
 	}
-	return "/codey review"
+	return manager.DefaultPRReviewTrigger
 }
 
 // prCommentUsers returns the GitHub users whose feedback may reopen a watched
 // PR session. Unset preserves the existing all-users behavior; explicitly
 // empty disables comment-driven work.
-func prCommentUsers() *set.Set[string] {
+func prCommentUsers() map[string]struct{} {
 	v, ok := os.LookupEnv("PR_COMMENT_USERS")
 	if !ok {
 		return nil
 	}
-	users := set.NewSet[string]()
+	users := make(map[string]struct{})
 	for _, user := range strings.Split(v, ",") {
 		user = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(user), "@"))
 		if user != "" {
-			users.Add(strings.ToLower(user))
+			users[strings.ToLower(user)] = struct{}{}
 		}
 	}
 	return users
