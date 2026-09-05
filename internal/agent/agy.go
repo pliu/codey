@@ -41,13 +41,93 @@ func agyLoggedIn(stdout, stderr string) bool {
 
 // agyResult is the JSON envelope the agy CLI prints with
 // `--output-format json`: one object on completion carrying the conversation
-// id for later resumes, the terminal status, and the agent's free-text
-// response (or the failure in error).
+// id for later resumes, the terminal status, the agent's free-text response
+// (or the failure in error), and the run's token usage.
 type agyResult struct {
-	ConversationID string `json:"conversation_id"`
-	Status         string `json:"status"`
-	Response       string `json:"response"`
-	Error          string `json:"error"`
+	ConversationID string   `json:"conversation_id"`
+	Status         string   `json:"status"`
+	Response       string   `json:"response"`
+	Error          string   `json:"error"`
+	Usage          agyUsage `json:"usage"`
+}
+
+// agyUsage holds the token counts agy reports for a run. Two of the envelope's
+// fields are deliberately absent because pricing them would double-count:
+// thinking_tokens are already part of output_tokens, and total_tokens is
+// input plus output alone — cache reads sit outside it, so they are billed on
+// top of the full input count rather than as a discounted slice of it.
+type agyUsage struct {
+	InputTokens     int64 `json:"input_tokens"`
+	OutputTokens    int64 `json:"output_tokens"`
+	CacheReadTokens int64 `json:"cache_read_tokens"`
+}
+
+// agyTokenPrice holds per-1M-token list prices.
+type agyTokenPrice struct {
+	InputPerM     float64
+	CacheReadPerM float64
+	OutputPerM    float64
+}
+
+// agyDefaultModel prices a run that pins no --model, which then takes whatever
+// this host's agy is configured for — the CLI's first-listed preset. The
+// envelope never names the model that ran, so an unpinned run cannot be priced
+// against anything better than this assumption.
+const agyDefaultModel = "gemini-3.8-flash-high"
+
+// Published Gemini API list prices per 1M tokens, keyed by model slug without
+// its reasoning-effort suffix. agy's envelope reports token usage, not dollars,
+// so keep this table aligned with the pricing docs.
+//
+// The Flash figures are introductory rates, in effect through 2026-12-31; on
+// 2027-01-01 all three double (1.50 / 0.15 / 7.50), so this table needs a
+// refresh then.
+//
+// Gemini 3.1 Pro bills 2x input and 1.5x output above 200k prompt tokens. The
+// envelope reports a run's totals across all of its turns rather than any one
+// request's prompt size, so that band cannot be detected here and long-context
+// runs price low — the same blind spot as Codex's long-context band.
+//
+// The models agy serves from other providers (Claude, GPT-OSS) are left out on
+// purpose: Antigravity meters those on its own subscription terms and publishes
+// no list rate for them, so they price at 0 like any unknown model.
+var agyTokenPrices = map[string]agyTokenPrice{
+	"gemini-3.8-flash": {InputPerM: 0.75, CacheReadPerM: 0.075, OutputPerM: 3.75},
+	"gemini-3.7-flash": {InputPerM: 0.75, CacheReadPerM: 0.075, OutputPerM: 3.75},
+	"gemini-3.6-flash": {InputPerM: 0.75, CacheReadPerM: 0.075, OutputPerM: 3.75},
+	"gemini-3.1-pro":   {InputPerM: 2, CacheReadPerM: 0.2, OutputPerM: 12},
+}
+
+// agyEffortSuffixes are the reasoning-effort variants agy appends to a model
+// slug ("gemini-3.8-flash-high"). Effort changes how many tokens a run spends,
+// not the rate those tokens pay, so every variant folds onto one price key.
+var agyEffortSuffixes = []string{"-high", "-medium", "-low"}
+
+// normalizeAgyModel maps a configured model slug to a price-table key by
+// dropping its effort suffix. An unset model is the host's own default.
+func normalizeAgyModel(model string) string {
+	model = strings.ToLower(strings.TrimSpace(model))
+	if model == "" {
+		model = agyDefaultModel
+	}
+	for _, suffix := range agyEffortSuffixes {
+		if base, ok := strings.CutSuffix(model, suffix); ok {
+			return base
+		}
+	}
+	return model
+}
+
+// agyUsageCostUSD prices one run at list rates. An unpriced model leaves the
+// cost at 0, as it does for Codex.
+func agyUsageCostUSD(u agyUsage, model string) float64 {
+	price, ok := agyTokenPrices[normalizeAgyModel(model)]
+	if !ok {
+		return 0
+	}
+	return ((float64(u.InputTokens) * price.InputPerM) +
+		(float64(u.CacheReadTokens) * price.CacheReadPerM) +
+		(float64(u.OutputTokens) * price.OutputPerM)) / 1_000_000
 }
 
 // agyPrintTimeoutMargin keeps agy's own print-mode deadline clear of codey's.
@@ -84,8 +164,11 @@ func agyPrintTimeout(ctx context.Context) time.Duration {
 // the result envelope, so a fresh run's id is only known once the CLI prints —
 // a run killed before then leaves nothing to resume, like Codex and opencode.
 // --dangerously-skip-permissions auto-approves tool use because this runs
-// unattended. Resume state is unused: the envelope reports token usage, not
-// dollars, so there is no per-run cost to attribute (recorded as 0).
+// unattended. Resume state is unused: the envelope's usage is read as the run's
+// own, alongside its own num_turns and duration_seconds, so a resumed run is
+// priced from its envelope with no baseline to carry. If agy turns out to
+// report a conversation's cumulative usage instead, resumed turns would
+// double-count and this needs Codex's stored-baseline treatment.
 func (a Agy) Run(ctx context.Context, workdir, prompt, resumeID, _ string) (*Result, error) {
 	args := []string{"-p", prompt, "--output-format", "json", "--dangerously-skip-permissions",
 		"--print-timeout", agyPrintTimeout(ctx).String()}
@@ -110,6 +193,7 @@ func (a Agy) Run(ctx context.Context, workdir, prompt, resumeID, _ string) (*Res
 	result := &Result{SessionID: sessionID}
 	if parseErr == nil {
 		result.Result = res.Response
+		result.CostUSD = agyUsageCostUSD(res.Usage, a.Model)
 	}
 	// res.Error is the CLI's own account of a failure (an invalid model
 	// selection reports the whole model list); a non-SUCCESS status without

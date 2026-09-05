@@ -740,12 +740,99 @@ func TestAgyRun(t *testing.T) {
 		t.Fatalf("session id = %q, want conv-1", res.SessionID)
 	}
 	if res.CostUSD != 0 {
-		t.Fatalf("cost = %v, want 0 (agy reports usage, not dollars)", res.CostUSD)
+		t.Fatalf("cost = %v, want 0 (an envelope without usage prices nothing)", res.CostUSD)
 	}
 	for _, want := range []string{"-p", "--output-format json", "--dangerously-skip-permissions", "--model gemini-3.8-flash-medium", "do it"} {
 		if !strings.Contains(res.Result, want) {
 			t.Errorf("agy args missing %q: %s", want, res.Result)
 		}
+	}
+}
+
+// TestAgyPricesReportedUsage runs a verbatim envelope from the real CLI, so the
+// field names the pricing depends on stay tied to what agy actually prints.
+func TestAgyPricesReportedUsage(t *testing.T) {
+	stubBin(t, "agy", `printf '{"conversation_id":"056ed9f4","status":"SUCCESS","response":"ok\\n","duration_seconds":1.150487,"num_turns":1,"usage":{"input_tokens":5140,"output_tokens":74,"thinking_tokens":73,"cache_read_tokens":8128,"total_tokens":5214}}'`)
+	res, err := Agy{Model: "gemini-3.8-flash-medium"}.Run(context.Background(), t.TempDir(), "hi", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// (5140*0.75 + 8128*0.075 + 74*3.75) / 1M = 0.0047421. Cache reads bill on
+	// top of the full input count, and the 73 thinking tokens are already inside
+	// output_tokens rather than a fourth charge.
+	if !closeEnough(res.CostUSD, 0.0047421) {
+		t.Fatalf("cost = %.8f, want 0.0047421", res.CostUSD)
+	}
+}
+
+func TestAgyTokenPrices(t *testing.T) {
+	// Published Gemini API list prices per 1M tokens. The Flash rates are
+	// introductory through 2026-12-31 and double on 2027-01-01.
+	want := map[string]agyTokenPrice{
+		"gemini-3.8-flash": {InputPerM: 0.75, CacheReadPerM: 0.075, OutputPerM: 3.75},
+		"gemini-3.7-flash": {InputPerM: 0.75, CacheReadPerM: 0.075, OutputPerM: 3.75},
+		"gemini-3.6-flash": {InputPerM: 0.75, CacheReadPerM: 0.075, OutputPerM: 3.75},
+		"gemini-3.1-pro":   {InputPerM: 2, CacheReadPerM: 0.2, OutputPerM: 12},
+	}
+	if len(agyTokenPrices) != len(want) {
+		t.Fatalf("price table has %d entries, want %d", len(agyTokenPrices), len(want))
+	}
+	for model, wantPrice := range want {
+		if got := agyTokenPrices[model]; got != wantPrice {
+			t.Errorf("%s price = %+v, want %+v", model, got, wantPrice)
+		}
+	}
+}
+
+func TestNormalizeAgyModel(t *testing.T) {
+	for model, want := range map[string]string{
+		// Every effort variant pays the same rate as its base model.
+		"gemini-3.8-flash-high":   "gemini-3.8-flash",
+		"gemini-3.8-flash-medium": "gemini-3.8-flash",
+		"gemini-3.8-flash-low":    "gemini-3.8-flash",
+		"gemini-3.1-pro-high":     "gemini-3.1-pro",
+		"GEMINI-3.8-FLASH-LOW":    "gemini-3.8-flash",
+		"  gemini-3.6-flash-low ": "gemini-3.6-flash",
+		// A run that pins no model is priced at the host's agy default.
+		"": "gemini-3.8-flash",
+		// Only an effort suffix is stripped; nothing else is trimmed away.
+		"claude-opus-4-6-thinking": "claude-opus-4-6-thinking",
+		"gpt-oss-120b-medium":      "gpt-oss-120b",
+	} {
+		if got := normalizeAgyModel(model); got != want {
+			t.Errorf("normalizeAgyModel(%q) = %q, want %q", model, got, want)
+		}
+	}
+}
+
+// TestAgyUnpricedModelLeavesCostZero covers the models agy serves from other
+// providers: Antigravity publishes no list rate for them, so they price at 0
+// rather than at some other provider's rate.
+func TestAgyUnpricedModelLeavesCostZero(t *testing.T) {
+	stubBin(t, "agy", `printf '{"conversation_id":"conv-1","status":"SUCCESS","response":"ok","usage":{"input_tokens":5140,"output_tokens":74,"cache_read_tokens":8128,"total_tokens":5214}}'`)
+	res, err := Agy{Model: "claude-opus-4-6-thinking"}.Run(context.Background(), t.TempDir(), "hi", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.CostUSD != 0 {
+		t.Fatalf("cost = %.8f, want zero for an unpriced model", res.CostUSD)
+	}
+}
+
+// TestAgyFailedRunStillPricesItsUsage keeps a failed turn's tokens on the
+// books: agy bills for the work it did before the failure, and the run is
+// recorded either way.
+func TestAgyFailedRunStillPricesItsUsage(t *testing.T) {
+	stubBin(t, "agy", `printf '{"conversation_id":"conv-fail","status":"ERROR","response":"","error":"boom","usage":{"input_tokens":1000000,"output_tokens":0,"cache_read_tokens":0}}'; exit 1`)
+	res, err := Agy{Model: "gemini-3.8-flash-high"}.Run(context.Background(), t.TempDir(), "hi", "", "")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if res == nil {
+		t.Fatal("expected a result carrying the conversation id")
+	}
+	if !closeEnough(res.CostUSD, 0.75) {
+		t.Fatalf("cost = %.8f, want 0.75", res.CostUSD)
 	}
 }
 
