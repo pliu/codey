@@ -55,9 +55,14 @@ const codexDefaultModel = "gpt-6-astra"
 // 1.5x output; usage events report thread-cumulative totals rather than each
 // request's prompt size, so that band cannot be detected here and long-context
 // turns price low.
+//
+// These are list rates, never promotional ones: gpt-5.6-sol is on a promotional
+// $4/$0.40/$20 at least through 2026-11-21 and is priced at its standard rate
+// here anyway, so a run's recorded cost doesn't fall when a promotion lands and
+// jump back when it lapses.
 var codexTokenPrices = map[string]codexTokenPrice{
 	"gpt-6-astra":   {InputPerM: 10, CachedInputPerM: 1, OutputPerM: 50},
-	"gpt-5.6-sol":   {InputPerM: 4, CachedInputPerM: 0.4, OutputPerM: 20},
+	"gpt-5.6-sol":   {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
 	"gpt-5.6-terra": {InputPerM: 2, CachedInputPerM: 0.2, OutputPerM: 12},
 	"gpt-5.6-luna":  {InputPerM: 0.2, CachedInputPerM: 0.02, OutputPerM: 1.2},
 	"gpt-5.5":       {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},

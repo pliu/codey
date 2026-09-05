@@ -421,10 +421,12 @@ printf '{"type":"error","message":"boom"}\n'`)
 
 func TestCodexTokenPrices(t *testing.T) {
 	// Standard API text-token prices per 1M tokens, verified against the
-	// official OpenAI model pages. Pro models have no cached-input discount.
+	// official OpenAI model pages. Pro models have no cached-input discount,
+	// and a model on a promotional rate (gpt-5.6-sol) is held at its standard
+	// one.
 	want := map[string]codexTokenPrice{
 		"gpt-6-astra":   {InputPerM: 10, CachedInputPerM: 1, OutputPerM: 50},
-		"gpt-5.6-sol":   {InputPerM: 4, CachedInputPerM: 0.4, OutputPerM: 20},
+		"gpt-5.6-sol":   {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
 		"gpt-5.6-terra": {InputPerM: 2, CachedInputPerM: 0.2, OutputPerM: 12},
 		"gpt-5.6-luna":  {InputPerM: 0.2, CachedInputPerM: 0.02, OutputPerM: 1.2},
 		"gpt-5.5":       {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
@@ -757,21 +759,21 @@ func TestAgyPricesReportedUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// (5140*0.75 + 8128*0.075 + 74*3.75) / 1M = 0.0047421. Cache reads bill on
-	// top of the full input count, and the 73 thinking tokens are already inside
+	// (5140*1.5 + 8128*0.15 + 74*7.5) / 1M = 0.0094842. Cache reads bill on top
+	// of the full input count, and the 73 thinking tokens are already inside
 	// output_tokens rather than a fourth charge.
-	if !closeEnough(res.CostUSD, 0.0047421) {
-		t.Fatalf("cost = %.8f, want 0.0047421", res.CostUSD)
+	if !closeEnough(res.CostUSD, 0.0094842) {
+		t.Fatalf("cost = %.8f, want 0.0094842", res.CostUSD)
 	}
 }
 
 func TestAgyTokenPrices(t *testing.T) {
-	// Published Gemini API list prices per 1M tokens. The Flash rates are
-	// introductory through 2026-12-31 and double on 2027-01-01.
+	// Published Gemini API list prices per 1M tokens. Flash is held at its
+	// standard rate, not the introductory one running through 2026-12-31.
 	want := map[string]agyTokenPrice{
-		"gemini-3.8-flash": {InputPerM: 0.75, CacheReadPerM: 0.075, OutputPerM: 3.75},
-		"gemini-3.7-flash": {InputPerM: 0.75, CacheReadPerM: 0.075, OutputPerM: 3.75},
-		"gemini-3.6-flash": {InputPerM: 0.75, CacheReadPerM: 0.075, OutputPerM: 3.75},
+		"gemini-3.8-flash": {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
+		"gemini-3.7-flash": {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
+		"gemini-3.6-flash": {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
 		"gemini-3.1-pro":   {InputPerM: 2, CacheReadPerM: 0.2, OutputPerM: 12},
 	}
 	if len(agyTokenPrices) != len(want) {
@@ -831,8 +833,8 @@ func TestAgyFailedRunStillPricesItsUsage(t *testing.T) {
 	if res == nil {
 		t.Fatal("expected a result carrying the conversation id")
 	}
-	if !closeEnough(res.CostUSD, 0.75) {
-		t.Fatalf("cost = %.8f, want 0.75", res.CostUSD)
+	if !closeEnough(res.CostUSD, 1.5) {
+		t.Fatalf("cost = %.8f, want 1.5", res.CostUSD)
 	}
 }
 

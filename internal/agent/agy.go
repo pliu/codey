@@ -79,9 +79,10 @@ const agyDefaultModel = "gemini-3.8-flash-high"
 // its reasoning-effort suffix. agy's envelope reports token usage, not dollars,
 // so keep this table aligned with the pricing docs.
 //
-// The Flash figures are introductory rates, in effect through 2026-12-31; on
-// 2027-01-01 all three double (1.50 / 0.15 / 7.50), so this table needs a
-// refresh then.
+// These are standard list rates, never introductory ones: Flash currently bills
+// at half these figures under an introductory rate running through 2026-12-31,
+// and is priced at its standard rate here anyway, so a run's recorded cost
+// doesn't jump on 2027-01-01 when that rate lapses.
 //
 // Gemini 3.1 Pro bills 2x input and 1.5x output above 200k prompt tokens. The
 // envelope reports a run's totals across all of its turns rather than any one
@@ -92,9 +93,9 @@ const agyDefaultModel = "gemini-3.8-flash-high"
 // purpose: Antigravity meters those on its own subscription terms and publishes
 // no list rate for them, so they price at 0 like any unknown model.
 var agyTokenPrices = map[string]agyTokenPrice{
-	"gemini-3.8-flash": {InputPerM: 0.75, CacheReadPerM: 0.075, OutputPerM: 3.75},
-	"gemini-3.7-flash": {InputPerM: 0.75, CacheReadPerM: 0.075, OutputPerM: 3.75},
-	"gemini-3.6-flash": {InputPerM: 0.75, CacheReadPerM: 0.075, OutputPerM: 3.75},
+	"gemini-3.8-flash": {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
+	"gemini-3.7-flash": {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
+	"gemini-3.6-flash": {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
 	"gemini-3.1-pro":   {InputPerM: 2, CacheReadPerM: 0.2, OutputPerM: 12},
 }
 
