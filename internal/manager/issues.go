@@ -15,7 +15,10 @@ import (
 )
 
 // createIssueSession atomically claims a labeled issue. claimed is false when
-// another session already owns the issue.
+// another session already owns the issue. An agent the issue's directive names
+// is honored only if it can run here; otherwise one is selected automatically,
+// as for a review trigger comment — an issue is no more a place to report a
+// validation error than a comment is.
 func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (session.Session, bool, error) {
 	requestedAgent, description := m.issueAgentDirective(iss.Body)
 	s := m.newSession(sessionSpec{
@@ -27,7 +30,7 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 		repoURL: iss.Owner + "/" + iss.Repo,
 		owner:   iss.Owner,
 		repo:    iss.Repo,
-		agent:   requestedAgent,
+		agent:   m.usableAgentOrAuto(requestedAgent, fmt.Sprintf("issue %s/%s#%d directive", iss.Owner, iss.Repo, iss.Number)),
 	})
 	s.Prompt = issueTask(iss.Title, description)
 	s.IssueNumber = iss.Number
@@ -227,7 +230,7 @@ func (m *Manager) runIssueTurnTask(ctx context.Context, prov hosting.Provider, s
 	log.Printf("session %s: %d new answer(s) on issue %s/%s#%d on agent %q", s.ID, len(answers), s.Owner, s.Repo, s.IssueNumber, m.agentName(s))
 	updated, err := m.updateIfStatus(s.ID, session.StatusWatching, func(x *session.Session) { x.Status = session.StatusWorking })
 	if err != nil || !updated {
-		m.finishWatchTask(s, "issue turn", err)
+		m.finishWatchTask(ctx, s, "issue turn", "Issue turn failed", err)
 		return
 	}
 	_, err = m.handleIssueTurn(ctx, prov, s, func(session.Session) string {
@@ -243,7 +246,7 @@ func (m *Manager) runIssueTurnTask(ctx context.Context, prov hosting.Provider, s
 			_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
 		}
 	}
-	m.finishWatchTask(s, "issue turn", err)
+	m.finishWatchTask(ctx, s, "issue turn", "Issue turn failed", err)
 }
 
 // pollIssues scans every provider for open issues carrying the configured

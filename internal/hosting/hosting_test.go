@@ -300,3 +300,20 @@ func newTestGitHub(t *testing.T, mux *http.ServeMux) *GitHub {
 	c.gh.BaseURL = base
 	return c
 }
+
+// TestParsePatchRightLinesSurvivesNoNewlineMarker: "\ No newline at end of
+// file" can sit in the middle of a hunk (after the old file's last line, before
+// the added lines that replace it). It is an annotation, not the end of the
+// hunk, so the lines after it must still be commentable.
+func TestParsePatchRightLinesSurvivesNoNewlineMarker(t *testing.T) {
+	patch := "@@ -1,3 +1,3 @@\n a\n-b\n\\ No newline at end of file\n+b\n+c\n\\ No newline at end of file\n"
+	lines := parsePatchRightLines(patch)
+	for _, want := range []int{1, 2, 3} {
+		if !lines[want] {
+			t.Errorf("right line %d missing from %v", want, lines)
+		}
+	}
+	if len(lines) != 3 {
+		t.Errorf("got %d right lines, want 3: %v", len(lines), lines)
+	}
+}

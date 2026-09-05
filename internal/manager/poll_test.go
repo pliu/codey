@@ -1047,3 +1047,83 @@ func TestRetryablePushExhaustsElapsedCapAndResumesOnLaterPoll(t *testing.T) {
 		t.Fatalf("reply not posted after deferred delivery: %v", fake.posted)
 	}
 }
+
+// TestNonRetryablePushErrorOnRetryAttemptAlsoAdvancesCursor: the give-up path
+// for a rejected PR reply applies whichever attempt the rejection lands on.
+// Here the first delivery attempt exhausts its retry budget on a transient
+// failure, leaving the delivery persisted, and the poll loop's retry is the one
+// the remote rejects outright — it must end the same way as a rejection on the
+// first attempt (back to watching, cursors advanced, notified), not in the
+// error state.
+func TestNonRetryablePushErrorOnRetryAttemptAlsoAdvancesCursor(t *testing.T) {
+	oldInitial, oldMax, oldElapsed := retryablePushInitialBackoff, retryablePushMaxBackoff, retryablePushMaxElapsed
+	retryablePushInitialBackoff = 10 * time.Millisecond
+	retryablePushMaxBackoff = 10 * time.Millisecond
+	retryablePushMaxElapsed = 20 * time.Millisecond
+	t.Cleanup(func() {
+		retryablePushInitialBackoff = oldInitial
+		retryablePushMaxBackoff = oldMax
+		retryablePushMaxElapsed = oldElapsed
+	})
+
+	fake := &fakeProvider{bare: seedOrigin(t, t.TempDir())}
+	m, st, rec := newTestManagerN(t, fake)
+	m.cfg.MaxConsecutiveErrors = 1
+	s := startSession(t, m, st)
+	rejectPushesWithMessage(t, fake.bare, "fatal: unable to access 'https://github.com/owner/repo.git/': Could not resolve host: github.com")
+
+	fake.state = hosting.PROpen
+	fake.headSHA = s.LastHeadSHA
+	commentAt := time.Now().UTC().Add(time.Second)
+	fake.feedback = []session.Feedback{
+		{Kind: session.KindComment, Author: "alice", Body: "please add CI", CreatedAt: commentAt},
+	}
+	var calls atomic.Int32
+	m.runAgentOverride = func(ctx context.Context, workdir, prompt, resume string) (*agent.Result, error) {
+		calls.Add(1)
+		if err := os.WriteFile(filepath.Join(workdir, "ci.txt"), []byte("v1\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.Result{SessionID: "cs-1", Result: "Updated."}, nil
+	}
+
+	// First attempt: transient failures past the elapsed cap leave the
+	// delivery pending, with the head the turn was based on recorded on it.
+	pollAndWait(t, m)
+	cur, ok, err := st.Get(s.ID)
+	if err != nil || !ok {
+		t.Fatalf("get session: ok=%v err=%v", ok, err)
+	}
+	if cur.Status != session.StatusWorking || cur.PendingDelivery == nil || !cur.PendingDelivery.Push {
+		t.Fatalf("push exhaustion should leave the delivery pending, got status %q pending %+v", cur.Status, cur.PendingDelivery)
+	}
+	if cur.PendingDelivery.HeadSHA != s.LastHeadSHA {
+		t.Fatalf("pending reply should record the head it was based on: got %q, want %q", cur.PendingDelivery.HeadSHA, s.LastHeadSHA)
+	}
+
+	// The branch moved under us: the retry is rejected as non-fast-forward.
+	rejectPushesWithMessage(t, fake.bare, "! [rejected]        codey/x -> codey/x (fetch first)")
+	cur = pollUntilStatus(t, m, st, s.ID, session.StatusWatching)
+
+	if calls.Load() != 1 {
+		t.Fatalf("agent should not rerun for a deferred delivery, ran %d times", calls.Load())
+	}
+	if cur.PendingDelivery != nil || cur.ConsecutiveErrors != 0 {
+		t.Fatalf("rejected delivery should be dropped, not counted as a failure: %+v", cur)
+	}
+	if !cur.LastCheckedAt.After(commentAt) {
+		t.Fatal("comment cursor should advance past the handled feedback")
+	}
+	if cur.LastHeadSHA != s.LastHeadSHA {
+		t.Fatalf("head cursor = %s, want the head the turn was based on %s", cur.LastHeadSHA, s.LastHeadSHA)
+	}
+	if !strings.Contains(cur.Error, "fetch first") {
+		t.Fatalf("session error should retain the push failure, got %q", cur.Error)
+	}
+	if len(fake.posted) != 0 {
+		t.Fatalf("a dropped reply must not be posted: %v", fake.posted)
+	}
+	if !slices.Contains(rec.types(), session.EventError) {
+		t.Fatalf("expected an error notification event, got %v", rec.types())
+	}
+}

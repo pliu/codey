@@ -86,6 +86,12 @@ const (
 	PendingAgentIssue    = "issue"
 	PendingAgentFeedback = "feedback"
 	PendingAgentReview   = "review"
+	// PendingAgentRebase is a turn that resolves the conflicts a rebase of a
+	// pending reply stopped on. Unlike the others it is checkpointed before it
+	// ever runs (see NotStarted), so that it runs through the same gated,
+	// pausable, recoverable path as every other agent turn instead of inline
+	// in the delivery that needed it.
+	PendingAgentRebase = "rebase"
 )
 
 // PendingAgentRun checkpoints an agent turn interrupted by a usage limit. The
@@ -104,6 +110,11 @@ type PendingAgentRun struct {
 	Summary                string    `json:"summary,omitempty"`
 	Completed              bool      `json:"completed,omitempty"`
 	CompletedOutput        string    `json:"completed_output,omitempty"`
+	// NotStarted marks a checkpoint written before its turn ever ran, so the
+	// first launch sends OriginalPrompt itself rather than a continuation of
+	// it. It is cleared once the agent has been sent the prompt; a checkpoint
+	// taken from an interrupted run (every other kind) never sets it.
+	NotStarted bool `json:"not_started,omitempty"`
 }
 
 const (
@@ -115,6 +126,11 @@ const (
 // PendingDelivery preserves the result of a successful agent turn while its
 // Git or hosting-provider side effects are still incomplete. Retrying this
 // state never invokes the coding agent again.
+//
+// HeadSHA means something different per Kind: for PendingOpenPR it is the
+// local commit being pushed, for PendingReview the PR head under review, and
+// for a PendingComment on a PR the remote head the turn was based on — the
+// cursor to fall back to if the push is rejected outright.
 type PendingDelivery struct {
 	Kind          string    `json:"kind"`
 	Title         string    `json:"title,omitempty"`
@@ -125,6 +141,12 @@ type PendingDelivery struct {
 	LastCheckedAt time.Time `json:"last_checked_at,omitzero"`
 	LastHeadSHA   string    `json:"last_head_sha,omitempty"`
 	Summary       string    `json:"summary,omitempty"`
+	// RebaseRounds counts how many times this delivery has rebased onto a
+	// branch that moved under its push, and ConflictTurns how many agent turns
+	// the current rebase has spent resolving conflicts. Both are persisted so
+	// the bounds on them hold across attempts and restarts.
+	RebaseRounds  int `json:"rebase_rounds,omitempty"`
+	ConflictTurns int `json:"conflict_turns,omitempty"`
 }
 
 // AgentRun is the durable diagnostic record for one invocation of a coding

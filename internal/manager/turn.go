@@ -14,7 +14,11 @@ import (
 // errAgentTimeout marks a turn that AgentTimeout cut short. It is recognized
 // rather than merely reported because the work the agent did before the
 // deadline is still in the workspace and in its conversation: like a usage
-// limit, a timeout is a turn to resume, not one to replay.
+// limit, a timeout is a turn to resume, not one to replay. Unlike a usage
+// limit it is still a failure — an agent that never finishes must not be
+// resumed forever — so every timeout, on any attempt of any kind of turn,
+// counts against MaxConsecutiveErrors (see failTask and finishWatchTask); the
+// checkpoint is what makes the retries continuations rather than replays.
 var errAgentTimeout = errors.New("agent run exceeded AgentTimeout")
 
 // runAgentTurn applies the mechanics shared by every agent invocation: remove

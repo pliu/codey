@@ -610,6 +610,11 @@ func parsePatchRightLines(patch string) map[int]bool {
 			rightLine++
 		case '-':
 			// Removed lines have no RIGHT-side line number.
+		case '\\':
+			// "\ No newline at end of file" annotates the line before it and
+			// can sit mid-hunk (after the old file's last line, before the
+			// added lines that replace it); it neither has a line number nor
+			// ends the hunk.
 		default:
 			inHunk = false
 		}

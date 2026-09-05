@@ -5,7 +5,9 @@ package gitops
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -36,14 +38,57 @@ const (
 	PushErrorNonRetryable PushErrorClass = "non_retryable"
 )
 
-// ClassifyPushError identifies known non-retryable provider rejections. For
-// now, only errors containing "refusing to allow" are treated as
-// non-retryable; everything else keeps the existing retry behavior.
+// nonFastForwardPhrases are how git reports a push the remote refused because
+// the branch moved under it — someone else pushed to it — so this history no
+// longer applies on top of what is there. Repeating the push cannot get past
+// that; rebasing onto the updated branch can (see IsNonFastForward).
+var nonFastForwardPhrases = []string{
+	"non-fast-forward",
+	"fetch first",
+	"stale info",
+}
+
+// nonRetryablePushPhrases mark rejections that repeating the same push cannot
+// get past, because the remote decided on the content of the push rather than
+// on the state of the network: "refusing to allow" is a token that lacks the
+// scope for what the push touches (e.g. workflow files), and the
+// non-fast-forward family is the branch having moved.
+//
+// "pre-receive hook declined" is deliberately absent: GitHub says it for branch
+// protection rules and push rulesets, but so does every self-hosted hook for
+// whatever reason it has, including a transient one, so it is not a confirmed
+// deterministic rejection.
+var nonRetryablePushPhrases = append([]string{"refusing to allow"}, nonFastForwardPhrases...)
+
+// ClassifyPushError identifies known non-retryable provider rejections (see
+// nonRetryablePushPhrases); everything else keeps the retry behavior, since an
+// unrecognized failure is more likely a network or provider blip than a
+// deterministic rejection.
 func ClassifyPushError(err error) PushErrorClass {
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "refusing to allow") {
+	if containsAny(err, nonRetryablePushPhrases) {
 		return PushErrorNonRetryable
 	}
 	return PushErrorRetryable
+}
+
+// IsNonFastForward reports whether a push failed because the remote branch has
+// commits the local one lacks. It is the one non-retryable rejection with a
+// remedy short of giving up: rebase onto the updated branch and push again.
+func IsNonFastForward(err error) bool {
+	return containsAny(err, nonFastForwardPhrases)
+}
+
+func containsAny(err error, phrases []string) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, p := range phrases {
+		if strings.Contains(msg, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func run(dir string, args ...string) (string, error) {
@@ -128,13 +173,20 @@ func CheckoutB(dir, branch string) error {
 	return err
 }
 
+// identityArgs prefix a git command with codey's committer identity, so every
+// commit codey creates — including one it re-creates by rebasing — carries
+// CommitterName and is recognized as its own when it comes back off the PR.
+func identityArgs(args ...string) []string {
+	return append([]string{
+		"-c", "user.name=" + CommitterName,
+		"-c", "user.email=codey@users.noreply.github.com",
+	}, args...)
+}
+
 // CommitEmpty creates a commit with no files, used to initialize the base
 // branch of a brand-new repository so a PR can target it.
 func CommitEmpty(dir, message string) error {
-	_, err := run(dir,
-		"-c", "user.name="+CommitterName,
-		"-c", "user.email=codey@users.noreply.github.com",
-		"commit", "--allow-empty", "-m", message)
+	_, err := run(dir, identityArgs("commit", "--allow-empty", "-m", message)...)
 	return err
 }
 
@@ -155,10 +207,110 @@ func CommitAll(dir, message string) error {
 	if _, err := run(dir, "add", "-A"); err != nil {
 		return err
 	}
-	_, err := run(dir,
-		"-c", "user.name="+CommitterName,
-		"-c", "user.email=codey@users.noreply.github.com",
-		"commit", "-m", message)
+	_, err := run(dir, identityArgs("commit", "-m", message)...)
+	return err
+}
+
+// Fetch updates the workspace's view of origin.
+func Fetch(dir string) error {
+	_, err := run(dir, "fetch", "origin")
+	return err
+}
+
+// Rebase replays the current branch's commits onto ref. conflicted reports a
+// rebase that stopped on a conflict, leaving the workspace mid-rebase with
+// conflict markers in the files ConflictedFiles names; the caller resolves
+// them and calls ContinueRebase, or calls AbortRebase. err is any other
+// failure, after which the workspace is not mid-rebase.
+func Rebase(dir, ref string) (conflicted bool, err error) {
+	_, err = run(dir, identityArgs("rebase", ref)...)
+	if err != nil && RebaseInProgress(dir) {
+		return true, nil
+	}
+	return false, err
+}
+
+// RebaseInProgress reports whether the workspace is stopped in the middle of a
+// rebase.
+func RebaseInProgress(dir string) bool {
+	for _, state := range []string{"rebase-merge", "rebase-apply"} {
+		path, err := run(dir, "rev-parse", "--git-path", state)
+		if err != nil {
+			continue
+		}
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(dir, path)
+		}
+		if _, err := os.Stat(path); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// ConflictedFiles lists the paths a stopped rebase left unmerged.
+func ConflictedFiles(dir string) ([]string, error) {
+	out, err := run(dir, "diff", "--name-only", "--diff-filter=U")
+	if err != nil {
+		return nil, err
+	}
+	if out == "" {
+		return nil, nil
+	}
+	return strings.Split(out, "\n"), nil
+}
+
+// FilesWithConflictMarkers returns which of files still contain conflict
+// markers, i.e. were not actually resolved. git itself would happily commit
+// them: rebase --continue checks that the paths were staged, not that the
+// markers are gone.
+func FilesWithConflictMarkers(dir string, files []string) ([]string, error) {
+	var out []string
+	for _, f := range files {
+		data, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue // resolved by deletion
+			}
+			return nil, err
+		}
+		for line := range strings.SplitSeq(string(data), "\n") {
+			if strings.HasPrefix(line, "<<<<<<< ") || strings.HasPrefix(line, ">>>>>>> ") {
+				out = append(out, f)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+// ContinueRebase stages the working tree as the resolution of the conflict a
+// rebase stopped on and resumes it. A commit the resolution left with nothing
+// to add — the incoming commits already made the same change — is skipped
+// rather than failed. conflicted reports that the rebase stopped again on a
+// later commit; err is any other failure, after which the rebase is still in
+// progress and should be aborted.
+func ContinueRebase(dir string) (conflicted bool, err error) {
+	if _, err := run(dir, "add", "-A"); err != nil {
+		return false, err
+	}
+	// diff --cached --quiet exits 0 when the index matches HEAD, i.e. the
+	// resolution produced an empty commit.
+	if _, stagedErr := run(dir, "diff", "--cached", "--quiet"); stagedErr == nil {
+		_, err = run(dir, identityArgs("rebase", "--skip")...)
+	} else {
+		// core.editor=true keeps git from opening an editor for the message.
+		_, err = run(dir, identityArgs("-c", "core.editor=true", "rebase", "--continue")...)
+	}
+	if err != nil && RebaseInProgress(dir) {
+		return true, nil
+	}
+	return false, err
+}
+
+// AbortRebase returns the workspace to the state before a stopped rebase.
+func AbortRebase(dir string) error {
+	_, err := run(dir, "rebase", "--abort")
 	return err
 }
 

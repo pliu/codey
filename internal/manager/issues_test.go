@@ -456,3 +456,28 @@ func TestIssueChangeTitle(t *testing.T) {
 		t.Fatalf("issueChangeTitle = %q, want the issue-number fallback", got)
 	}
 }
+
+// TestIssueDirectiveFallsBackWhenAgentUnavailable: a directive naming an agent
+// whose CLI isn't on this host is treated like an unusable review-trigger
+// name — the session is created anyway, on an automatically selected agent,
+// with the directive still stripped from the prompt. Without the fallback the
+// session would be pinned to an agent that fails its first turn.
+func TestIssueDirectiveFallsBackWhenAgentUnavailable(t *testing.T) {
+	fake := &fakeProvider{}
+	m, _, _ := newTestManagerN(t, fake)
+	m.agents = newAgentRegistry(t, &stubAgent{name: "claude"}, &stubAgent{name: "codex", unavailable: true})
+
+	s, claimed, err := m.createIssueSession(fake, session.Issue{
+		Owner: "owner", Repo: "repo", Number: 43, Title: "Improve caching",
+		Body: "codex\n\nImplement an LRU cache.",
+	})
+	if err != nil || !claimed {
+		t.Fatalf("createIssueSession: claimed=%v err=%v", claimed, err)
+	}
+	if s.Agent != "claude" || !s.AgentAutoSelected {
+		t.Fatalf("agent selection = %q auto=%v, want automatic claude", s.Agent, s.AgentAutoSelected)
+	}
+	if want := "Improve caching\n\nImplement an LRU cache."; s.Prompt != want {
+		t.Fatalf("session prompt = %q, want %q", s.Prompt, want)
+	}
+}

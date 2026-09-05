@@ -76,13 +76,21 @@ func (m *Manager) runPendingAgentTask(id string) {
 		return
 	}
 	pending := *s.PendingAgentRun
-	if !workspaceCanResume(s.Workspace) {
-		m.abandonAgentContinuation(s, "workspace is missing or is not a Git repository")
-		return
-	}
 	prov, err := m.provider(s)
 	if err != nil {
 		m.failTask(ctx, id, "agent continuation", "Agent continuation failed", err)
+		return
+	}
+	if !workspaceCanResume(s.Workspace) {
+		if pending.Kind == session.PendingAgentRebase && s.PendingDelivery != nil {
+			// A fresh run cannot replace this turn: the mid-rebase workspace was
+			// the whole point. Give the delivery up the way a failed rebase does.
+			_ = m.handleNonRetryablePushError(ctx, s, s.PendingDelivery.LastCheckedAt, s.PendingDelivery.HeadSHA,
+				&rebaseFailure{rejection: "push of the reply was rejected because the branch moved (non-fast-forward)",
+					reason: "the mid-rebase workspace is missing"})
+			return
+		}
+		m.abandonAgentContinuation(s, "workspace is missing or is not a Git repository")
 		return
 	}
 	if pending.Kind == session.PendingAgentReview {
@@ -98,7 +106,27 @@ func (m *Manager) runPendingAgentTask(id string) {
 
 	res := &agent.Result{SessionID: pending.AgentSessionID, Result: pending.CompletedOutput}
 	if !pending.Completed {
-		res, err = m.runAgentTurn(ctx, prov, s, pending.Kind, continuationPrompt(pending), pending.AgentSessionID)
+		prompt := continuationPrompt(pending)
+		if pending.NotStarted {
+			// A checkpoint written before its turn ran: this is the turn, not
+			// a continuation of it. Clear the mark first, so an interruption
+			// from here on resumes rather than restarts.
+			prompt = pending.OriginalPrompt
+			pending.NotStarted = false
+			updated, saveErr := m.updateUnlessTerminal(id, func(x *session.Session) {
+				if x.PendingAgentRun != nil {
+					x.PendingAgentRun.NotStarted = false
+				}
+			})
+			if saveErr != nil || !updated {
+				if saveErr == nil {
+					saveErr = fmt.Errorf("session %s no longer accepts an agent run", id)
+				}
+				m.failTask(ctx, id, "agent continuation", "Agent continuation failed", saveErr)
+				return
+			}
+		}
+		res, err = m.runAgentTurn(ctx, prov, s, pending.Kind, prompt, pending.AgentSessionID)
 		if err != nil {
 			if le := agent.AsLimit(err); le != nil {
 				if res != nil && res.SessionID != "" {
@@ -161,6 +189,8 @@ func (m *Manager) completeAgentContinuation(ctx context.Context, prov hosting.Pr
 		return m.completeIssueTurn(ctx, prov, s, res, pending.LastCheckedAt)
 	case session.PendingAgentFeedback:
 		return m.completeFeedbackTurn(ctx, prov, s, res, pending)
+	case session.PendingAgentRebase:
+		return m.completeRebaseTurn(ctx, prov, s, res)
 	case session.PendingAgentReview:
 		// Re-check even though runPendingAgentTask guarded before the agent ran:
 		// the PR may have closed or gained commits during the (long) agent turn.

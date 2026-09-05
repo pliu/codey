@@ -247,7 +247,7 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	// runWorkUnit and launch's inflight dedup keep a later tick from
 	// double-processing the same activity while the unit runs.
 	m.launch(s.ID, true, isWatching, func(string) {
-		m.finishWatchTask(s, "work unit",
+		m.finishWatchTask(ctx, s, "work unit", "PR work unit failed",
 			m.runWorkUnit(ctx, prov, s, promptFeedback, batch, newCommits, headSHA))
 	})
 	return nil
@@ -260,10 +260,12 @@ func isWatching(s session.Session) bool { return s.Status == session.StatusWatch
 // finishWatchTask applies the poll loop's error policy to an asynchronous
 // watch-driven task (a PR work unit or an issue answer turn): usage limits
 // pause the agent so the activity retries after the refresh, a vanished
-// PR/issue/repo fails the session, and any other failure is logged and
-// retried when a later poll rediscovers the same activity (cursors only
-// advance on success).
-func (m *Manager) finishWatchTask(s session.Session, kind string, err error) {
+// PR/issue/repo fails the session, a timeout counts against
+// MaxConsecutiveErrors like it does on every other kind of turn, and any other
+// failure is logged and retried when a later poll rediscovers the same
+// activity (cursors only advance on success). eventTitle heads the
+// notification if a timeout is the one that exhausts the error budget.
+func (m *Manager) finishWatchTask(ctx context.Context, s session.Session, kind, eventTitle string, err error) {
 	if err == nil {
 		return
 	}
@@ -275,6 +277,18 @@ func (m *Manager) finishWatchTask(s session.Session, kind string, err error) {
 	if errors.Is(err, hosting.ErrNotFound) {
 		log.Printf("session %s: %s error, no longer exists: %v", s.ID, kind, err)
 		m.failPoll(s, err)
+		return
+	}
+	if errors.Is(err, errAgentTimeout) {
+		// A timeout is counted the same on every attempt: the first turn of a
+		// one-shot task and every continuation already go through failTask, so
+		// the watch-driven first turn must too, or the error budget means one
+		// thing here and another everywhere else. Counting it does not discard
+		// the work: the checkpoint (when the turn had a conversation to save)
+		// stays on the session, so the retry — automatic below the threshold,
+		// a manual rerun at it — continues the conversation rather than
+		// starting the turn over.
+		m.failTask(ctx, s.ID, kind, eventTitle, err)
 		return
 	}
 	log.Printf("session %s: %s error, will retry: %v", s.ID, kind, err)
@@ -388,24 +402,19 @@ func (m *Manager) completeFeedbackTurn(ctx context.Context, prov hosting.Provide
 	pending := session.PendingDelivery{
 		Kind: session.PendingComment, Body: m.agentReplyBody(s, res.Result),
 		LastCheckedAt: continuation.LastCheckedAt, LastHeadSHA: newLastHead,
+		// The head the turn was based on, kept so that a push the remote
+		// rejects outright can still advance the cursor to what it saw (see
+		// deliverPending), on this attempt or a later one.
+		HeadSHA: continuation.HeadSHA,
 		Summary: continuation.Summary, Push: ahead > 0,
 	}
 	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
 		return err
 	}
 	s.PendingDelivery = &pending
-	if err := m.deliverPending(ctx, prov, s); err != nil {
-		if pending.Push && gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
-			if err := m.handleNonRetryablePushError(ctx, s, continuation.LastCheckedAt, continuation.HeadSHA, err); err != nil {
-				return err
-			}
-			return nil
-		}
-		// Keep the workspace and pending payload intact. The next attempt retries
-		// only push/comment delivery, never the coding agent.
-		return err
-	}
-	return nil
+	// On failure the workspace and pending payload stay intact: the next
+	// attempt retries only push/comment delivery, never the coding agent.
+	return m.deliverPending(ctx, prov, s)
 }
 
 func (m *Manager) pushWithRetry(ctx context.Context, prov hosting.Provider, s session.Session) error {
@@ -447,12 +456,24 @@ func nextPushBackoff(d time.Duration) time.Duration {
 	return next
 }
 
+// handleNonRetryablePushError gives up on a PR reply whose push the remote
+// rejected outright: the reply is dropped, the cursors advance past the
+// activity it answered (headSHA is the remote head that activity was seen at;
+// an empty one, from a delivery persisted before it was recorded, leaves the
+// head cursor alone), and the session goes back to watching. The rejection is
+// surfaced on chat rather than retried, since repeating the same push cannot
+// get past it. When the cause was someone else's push to the branch, this is
+// reached only after rebasing onto their commits failed (see rebaseAndRepush);
+// the next poll then sees their commits as new activity and reviews them in
+// the usual way.
 func (m *Manager) handleNonRetryablePushError(ctx context.Context, s session.Session, lastCheckedAt time.Time, headSHA string, pushErr error) error {
 	msg := gitops.RedactToken(pushErr.Error())
 	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
 		x.Status = session.StatusWatching
 		x.LastCheckedAt = lastCheckedAt
-		x.LastHeadSHA = headSHA
+		if headSHA != "" {
+			x.LastHeadSHA = headSHA
+		}
 		x.ConsecutiveErrors = 0
 		x.Error = msg
 		x.PendingAgentRun = nil
@@ -468,7 +489,7 @@ func (m *Manager) handleNonRetryablePushError(ctx context.Context, s session.Ses
 	m.emit(ctx, s, session.EventError,
 		fmt.Sprintf("Push failed on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
 		"Git rejected the push with a non-retryable error:\n\n"+textutil.Truncate(msg, 1500)+
-			"\n\nThis activity won't be retried automatically. After the authorization or repository policy issue is fixed, comment on the PR to retrigger codey.")
+			"\n\nThe reply for this activity was dropped and won't be retried automatically. If the branch moved because someone else pushed, codey tried to rebase onto their commits and could not (details above); it reviews their commits on its next poll. For an authorization or repository policy rejection, fix the cause and comment on the PR to retrigger codey.")
 	log.Printf("session %s: non-retryable push rejected on PR %s/%s#%d; advanced cursors and waiting for new activity",
 		s.ID, s.Owner, s.Repo, s.PRNumber)
 	return nil

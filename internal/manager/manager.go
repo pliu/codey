@@ -421,6 +421,29 @@ func (m *Manager) validateRequest(webhookURL, agentName string) error {
 	return nil
 }
 
+// usableAgentOrAuto keeps a requested agent name only when it names an agent
+// that can actually run here. Anything else falls back to automatic selection.
+// It serves the requests that arrive as text on the hosting provider — a review
+// trigger comment, an issue directive — where there is nobody to report a
+// validation error to, and refusing the work outright over a typo or a CLI
+// missing from this host is worse than picking an agent. Requests made through
+// the API get validateRequest instead, which rejects them. source names the
+// request in the log line that records the fallback.
+func (m *Manager) usableAgentOrAuto(requested, source string) string {
+	if requested == "" {
+		return ""
+	}
+	if _, err := m.agents.Get(requested); err != nil {
+		log.Printf("%s requested unknown agent %q; selecting an available agent", source, requested)
+		return ""
+	}
+	if !m.agents.IsAvailable(requested) {
+		log.Printf("%s requested agent %q, which is not installed on this host; selecting an available agent", source, requested)
+		return ""
+	}
+	return requested
+}
+
 // sessionSpec is what every way of creating a session has to say: which mode it
 // runs in, where the work lives, and how the agent and notifications were
 // requested. agent is the requested name, not the resolved one — newSession

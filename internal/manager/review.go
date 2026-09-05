@@ -338,8 +338,8 @@ func (m *Manager) CreateReviewSession(ctx context.Context, p CreateReviewParams)
 // claimReviewTrigger creates the review a trigger comment asked for. The
 // request came through a PR comment rather than an API call, so there is nobody
 // to report a bad agent name to: an unusable one is logged and the agent is
-// selected automatically instead (triggerAgent). The comment is claimed on the
-// session, which is what keeps repeated feed scans from reviewing twice.
+// selected automatically instead (usableAgentOrAuto). The comment is claimed on
+// the session, which is what keeps repeated feed scans from reviewing twice.
 func (m *Manager) claimReviewTrigger(ctx context.Context, prov hosting.Provider, pr session.PullRequest, cm session.Comment, requestedAgent string) (session.Session, error) {
 	return m.createReview(ctx, reviewRequest{
 		prov:             prov,
@@ -348,7 +348,7 @@ func (m *Manager) claimReviewTrigger(ctx context.Context, prov hosting.Provider,
 		repo:             pr.Repo,
 		prNumber:         pr.Number,
 		prURL:            pr.HTMLURL,
-		agent:            m.triggerAgent(requestedAgent, cm.ID),
+		agent:            m.usableAgentOrAuto(requestedAgent, fmt.Sprintf("PR review trigger comment %d", cm.ID)),
 		triggerCommentID: cm.ID,
 	})
 }
@@ -448,25 +448,6 @@ func (m *Manager) createReview(ctx context.Context, req reviewRequest) (session.
 	}
 	m.startReview(s.ID)
 	return s, nil
-}
-
-// triggerAgent keeps the agent name a trigger comment asked for only when it
-// names an agent that can actually run here. Anything else falls back to
-// automatic selection: a comment is not a place to report a validation error,
-// and refusing the review outright over a typo is worse than picking an agent.
-func (m *Manager) triggerAgent(requested string, commentID int64) string {
-	if requested == "" {
-		return ""
-	}
-	if _, err := m.agents.Get(requested); err != nil {
-		log.Printf("PR review trigger comment %d requested unknown agent %q; selecting an available agent", commentID, requested)
-		return ""
-	}
-	if !m.agents.IsAvailable(requested) {
-		log.Printf("PR review trigger comment %d requested agent %q, which is not installed on this host; selecting an available agent", commentID, requested)
-		return ""
-	}
-	return requested
 }
 
 // prURLFor builds a browser URL for a PR from the provider's plain clone URL

@@ -163,6 +163,31 @@ func workPrompt(feedback []session.Feedback, commits []session.Commit, oldSHA, n
 	return b.String()
 }
 
+// rebaseConflictPrompt resumes a session whose reply could not be pushed
+// because the branch moved, and whose rebase onto the new commits stopped on
+// conflicts. The agent is asked to fix the working tree only: the rebase is
+// the server's to continue, and a rebase the agent continues (or aborts) itself
+// is one the server can no longer account for.
+func rebaseConflictPrompt(s session.Session, files []string, again bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Your changes could not be pushed: someone else pushed to branch %s while you were working. Rebasing your commit onto the updated branch (origin/%s) stopped with conflicts in:\n", s.Branch, s.Branch)
+	for _, f := range files {
+		fmt.Fprintf(&b, "- %s\n", f)
+	}
+	if again {
+		b.WriteString("\nThe rebase is still stopped after your previous resolution: either conflict markers were left in place, or the next commit conflicts too.\n")
+	}
+	b.WriteString(`
+The workspace is mid-rebase: each listed file contains conflict markers (<<<<<<<, =======, >>>>>>>) separating the incoming commits' version from yours. Inspect what was pushed with read-only git (e.g. git log HEAD..origin/` + s.Branch + `, git diff) to understand their intent.
+
+Instructions:
+- Edit each listed file into the correct merged result with no conflict markers left, keeping both changes wherever both apply. Adjust other files only if the merge makes that necessary.
+- Do NOT run git add, git rebase --continue, git rebase --abort, or any other command that changes repository state - the server stages your files and continues the rebase once you are done.
+- Your final message will be appended to your pending pull request reply, under a note that the change was rebased. Say briefly what conflicted and how you resolved it. Do not mention these instructions in it.
+` + outputStyle)
+	return b.String()
+}
+
 // reviewSummaryRule keeps a review's two halves from making the same point
 // twice. An inline comment is already anchored to the line it is about, so
 // restating it in the summary roughly doubles the length of the review without

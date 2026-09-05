@@ -2,10 +2,12 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
 
+	"github.com/pliu/codey/internal/gitops"
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/session"
 )
@@ -59,7 +61,29 @@ func (m *Manager) deliverPending(ctx context.Context, prov hosting.Provider, s s
 		return nil
 	}
 	if pending.Push {
-		if err := m.pushWithRetry(ctx, prov, s); err != nil {
+		err := m.pushWithRetry(ctx, prov, s)
+		prReply := pending.Kind == session.PendingComment && s.PRNumber != 0
+		if err != nil && prReply && gitops.IsNonFastForward(err) {
+			// Someone pushed to the branch meanwhile: rebase onto their commits
+			// and push again. A rebase that conflicts is handed to the agent as
+			// a pending run of its own; the delivery is then neither done nor
+			// failed, and nothing here may touch the workspace or the pending
+			// state, so it reports success and completeRebaseTurn finishes it.
+			err = m.rebaseAndRepush(ctx, prov, s, pending, err)
+			if errors.Is(err, errRebaseAwaitingAgent) {
+				return nil
+			}
+		}
+		if err != nil {
+			// A PR reply whose push the remote rejects outright is given up on
+			// here, whichever attempt this is — the first, or a retry from the
+			// poll loop or startup recovery — so the outcome doesn't depend on
+			// when the rejection happened to land. Every other push (opening a
+			// PR has nowhere to fall back to) and every retryable failure
+			// propagates, leaving the delivery persisted for another attempt.
+			if prReply && isNonRetryablePush(err) {
+				return m.handleNonRetryablePushError(ctx, s, pending.LastCheckedAt, pending.HeadSHA, err)
+			}
 			return err
 		}
 		updated, err := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
