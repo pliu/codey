@@ -100,7 +100,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 			return false, err
 		}
 		s.BaseBranch = base
-		_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) { x.BaseBranch = base })
+		m.updateBestEffort(s.ID, "record base branch", func(x *session.Session) { x.BaseBranch = base })
 	}
 	if err := gitops.CreateBranch(s.Workspace, s.Branch); err != nil {
 		return false, err
@@ -141,23 +141,7 @@ func (m *Manager) completeIssueTurn(ctx context.Context, prov hosting.Provider, 
 	}
 
 	// Changes → open a PR that auto-closes the issue.
-	pushedSHA, err := gitops.HeadSHA(s.Workspace)
-	if err != nil {
-		return err
-	}
-	// Closes #N must appear in the PR body for GitHub auto-linking; keep it
-	// above the codey marker/footer so it stays a normal prose trailer.
-	desc := res.Result + fmt.Sprintf("\n\nCloses #%d", s.IssueNumber)
-	body := m.agentPRBody(s, desc, fmt.Sprintf("Opened by codey session `%s` for issue #%d", s.ID, s.IssueNumber))
-	pending := session.PendingDelivery{
-		Kind: session.PendingOpenPR, Title: title, Body: body,
-		HeadSHA: pushedSHA, Push: true,
-	}
-	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
-		return err
-	}
-	s.PendingDelivery = &pending
-	return m.deliverPending(ctx, prov, s)
+	return m.openPullRequest(ctx, prov, s, res, title)
 }
 
 func issueChangeTitle(s session.Session) string {
@@ -222,10 +206,8 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 }
 
 // runIssueTurnTask runs one asynchronous answer turn for a watched issue
-// session. On failure the workspace is released and the session returns to
-// watching so a later poll retries the same answers — unless the agent already
-// succeeded and only the delivery is pending, which the next poll retries on
-// its own.
+// session. On failure it reverts to watching so a later poll retries the same
+// answers (see revertWatchTurn).
 func (m *Manager) runIssueTurnTask(ctx context.Context, prov hosting.Provider, s session.Session, answers []session.Feedback) {
 	log.Printf("session %s: %d new answer(s) on issue %s/%s#%d on agent %q", s.ID, len(answers), s.Owner, s.Repo, s.IssueNumber, m.agentName(s))
 	updated, err := m.updateIfStatus(s.ID, session.StatusWatching, func(x *session.Session) { x.Status = session.StatusWorking })
@@ -237,14 +219,7 @@ func (m *Manager) runIssueTurnTask(ctx context.Context, prov hosting.Provider, s
 		return issueFeedbackPrompt(answers)
 	}, answers)
 	if err != nil {
-		if cur, ok, _ := m.store.Get(s.ID); !ok || (cur.PendingDelivery == nil && cur.PendingAgentRun == nil) {
-			// Leave the comment cursor unadvanced and return to watching so the
-			// next tick retries the same answers. (With a pending delivery the
-			// agent already succeeded; with a pending agent run it was interrupted:
-			// leave either one working for its dedicated retry path.)
-			m.releaseWorkspace(s)
-			_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
-		}
+		m.revertWatchTurn(s)
 	}
 	m.finishWatchTask(ctx, s, "issue turn", "Issue turn failed", err)
 }

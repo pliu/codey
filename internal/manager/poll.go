@@ -12,7 +12,6 @@ import (
 	"github.com/pliu/codey/internal/gitops"
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/session"
-	"github.com/pliu/codey/internal/textutil"
 )
 
 // reviewCommentBatchWindow is how long codey waits after the newest inline
@@ -22,18 +21,6 @@ import (
 // comments or commits are also pending — they're swept up with the batch.
 // PRs with no pending inline comments are unaffected. See checkSession.
 const reviewCommentBatchWindow = 15 * time.Minute
-
-var retryablePushInitialBackoff = time.Second
-var retryablePushMaxBackoff = time.Minute
-
-const branchCleanupMaxAttempts = 3
-
-// retryablePushMaxElapsed caps how long one delivery attempt keeps retrying a
-// push in-process. When it runs out the error is returned to the caller, which
-// leaves the pending delivery persisted and retries it on a later poll tick —
-// so a long outage (or a rejection misclassified as retryable) never wedges
-// the poll loop or pins a concurrency slot indefinitely.
-var retryablePushMaxElapsed = 15 * time.Minute
 
 // failPoll marks a watched session as failed and notifies. It is used only for
 // terminal poll failures — the PR, issue, or repository no longer exists — so
@@ -87,18 +74,11 @@ func (m *Manager) PollOnce() {
 		}
 		action := nextSessionAction(s)
 		if s.Status == session.StatusWorking {
-			switch action {
-			case actionResumeAgent:
-				m.startPendingAgentRun(s.ID)
-			case actionDeliver:
-				m.startPendingDelivery(s.ID)
-			case actionRunReview:
-				m.startReview(s.ID)
-			case actionRunInitial:
-				// Freshly created, recovered after a restart, or deferred by
-				// a full slot / usage-limit pause. The gate makes this a no-op
-				// until the session can run.
-				m.startInitial(s.ID)
+			// Freshly created, recovered after a restart, mid-continuation, or
+			// deferred by a full slot / usage-limit pause. The gate makes the
+			// launch a no-op until the session can run.
+			if start := m.starter(action); start != nil {
+				start(s.ID)
 			}
 			continue
 		}
@@ -108,7 +88,7 @@ func (m *Manager) PollOnce() {
 		// Don't poll the host for sessions whose agent is paused on a usage
 		// limit; the work is rediscovered (cursors don't advance) once the
 		// pause lifts.
-		if _, paused := m.gateFor(m.agentName(s)).paused(); paused {
+		if _, paused := m.sessionGate(s).paused(); paused {
 			continue
 		}
 		// A session watches its PR once one exists; before that, an
@@ -209,7 +189,7 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 		if len(newCommits) == 0 {
 			// Only our own commits (e.g. cursor update lost in a crash after
 			// a push); silently advance the cursor.
-			_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) { x.LastHeadSHA = headSHA })
+			m.updateBestEffort(s.ID, "advance head cursor past own commits", func(x *session.Session) { x.LastHeadSHA = headSHA })
 			s.LastHeadSHA = headSHA
 		}
 	}
@@ -220,7 +200,7 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 			// consume the comments so the next poll does not keep rediscovering
 			// them. Safe because this branch has no actionable feedback.
 			cursor := lastCheckedAfterFeedback(s.LastCheckedAt, batch)
-			_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) {
+			m.updateBestEffort(s.ID, "consume non-actionable comments", func(x *session.Session) {
 				x.LastCheckedAt = cursor
 			})
 		}
@@ -346,15 +326,8 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	if err != nil || !updated {
 		return err
 	}
-	// On failure, release the workspace and go back to watching; cursors only
-	// advance on success, so the next poll retries the same activity.
-	revert := func() {
-		m.releaseWorkspace(s)
-		_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) { x.Status = session.StatusWatching })
-	}
-
 	if err := freshWorkspace(prov, s, s.Branch); err != nil {
-		revert()
+		m.revertWatchTurn(s)
 		return err
 	}
 	prompt := workPrompt(promptFeedback, newCommits, s.LastHeadSHA, headSHA)
@@ -366,24 +339,32 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		HeadSHA:        headSHA,
 		Summary:        replySummary(promptFeedback, newCommits),
 	}
-	res, checkpointed, _, err := m.runCheckpointableAgentTurn(ctx, prov, s, "feedback", prompt, s.AgentSessionID, continuation)
-	if err != nil {
-		// A checkpointed turn keeps its cursor state in the continuation, to be
-		// applied when it completes; reverting here would let the poller
-		// rediscover the same feedback and work it twice.
-		if checkpointed {
-			return err
-		}
-		revert()
-		return err
+	res, _, _, err := m.runCheckpointableAgentTurn(ctx, prov, s, "feedback", prompt, s.AgentSessionID, continuation)
+	if err == nil {
+		err = m.completeFeedbackTurn(ctx, prov, s, res, continuation)
 	}
-	err = m.completeFeedbackTurn(ctx, prov, s, res, continuation)
 	if err != nil {
-		if cur, ok, _ := m.store.Get(s.ID); !ok || (cur.PendingDelivery == nil && cur.PendingAgentRun == nil) {
-			revert()
-		}
+		m.revertWatchTurn(s)
 	}
 	return err
+}
+
+// revertWatchTurn returns a watch-driven turn that failed to watching,
+// releasing its workspace, so the next poll rediscovers the same activity
+// (cursors only advance on success). A turn that left resumable state behind
+// — a checkpoint of an interrupted agent run, or the delivery of a finished
+// one — is left working instead, for its own retry path: reverting it would
+// let the poller rediscover the same feedback and work it twice.
+func (m *Manager) revertWatchTurn(s session.Session) {
+	if cur, ok, _ := m.store.Get(s.ID); ok && (cur.PendingDelivery != nil || cur.PendingAgentRun != nil) {
+		return
+	}
+	m.releaseWorkspace(s)
+	m.updateBestEffort(s.ID, "revert to watching", func(x *session.Session) {
+		if x.Status == session.StatusWorking {
+			x.Status = session.StatusWatching
+		}
+	})
 }
 
 func (m *Manager) completeFeedbackTurn(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result, continuation session.PendingAgentRun) error {
@@ -402,11 +383,8 @@ func (m *Manager) completeFeedbackTurn(ctx context.Context, prov hosting.Provide
 	pending := session.PendingDelivery{
 		Kind: session.PendingComment, Body: m.agentReplyBody(s, res.Result),
 		LastCheckedAt: continuation.LastCheckedAt, LastHeadSHA: newLastHead,
-		// The head the turn was based on, kept so that a push the remote
-		// rejects outright can still advance the cursor to what it saw (see
-		// deliverPending), on this attempt or a later one.
-		HeadSHA: continuation.HeadSHA,
-		Summary: continuation.Summary, Push: ahead > 0,
+		BaseHeadSHA: continuation.HeadSHA,
+		Summary:     continuation.Summary, Push: ahead > 0,
 	}
 	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
 		return err
@@ -415,84 +393,6 @@ func (m *Manager) completeFeedbackTurn(ctx context.Context, prov hosting.Provide
 	// On failure the workspace and pending payload stay intact: the next
 	// attempt retries only push/comment delivery, never the coding agent.
 	return m.deliverPending(ctx, prov, s)
-}
-
-func (m *Manager) pushWithRetry(ctx context.Context, prov hosting.Provider, s session.Session) error {
-	backoff := retryablePushInitialBackoff
-	deadline := time.Now().Add(retryablePushMaxElapsed)
-	for {
-		err := m.push(prov, s)
-		if err == nil {
-			return nil
-		}
-		if gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
-			return err
-		}
-		if !time.Now().Add(backoff).Before(deadline) {
-			return fmt.Errorf("push retries exhausted after %s: %w", retryablePushMaxElapsed, err)
-		}
-		log.Printf("session %s: retryable push error, retrying in %s: %v", s.ID, backoff, err)
-		if backoff > 0 {
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
-		}
-		backoff = nextPushBackoff(backoff)
-	}
-}
-
-func nextPushBackoff(d time.Duration) time.Duration {
-	if d <= 0 {
-		return 0
-	}
-	next := d * 2
-	if retryablePushMaxBackoff > 0 && next > retryablePushMaxBackoff {
-		return retryablePushMaxBackoff
-	}
-	return next
-}
-
-// handleNonRetryablePushError gives up on a PR reply whose push the remote
-// rejected outright: the reply is dropped, the cursors advance past the
-// activity it answered (headSHA is the remote head that activity was seen at;
-// an empty one, from a delivery persisted before it was recorded, leaves the
-// head cursor alone), and the session goes back to watching. The rejection is
-// surfaced on chat rather than retried, since repeating the same push cannot
-// get past it. When the cause was someone else's push to the branch, this is
-// reached only after rebasing onto their commits failed (see rebaseAndRepush);
-// the next poll then sees their commits as new activity and reviews them in
-// the usual way.
-func (m *Manager) handleNonRetryablePushError(ctx context.Context, s session.Session, lastCheckedAt time.Time, headSHA string, pushErr error) error {
-	msg := gitops.RedactToken(pushErr.Error())
-	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
-		x.Status = session.StatusWatching
-		x.LastCheckedAt = lastCheckedAt
-		if headSHA != "" {
-			x.LastHeadSHA = headSHA
-		}
-		x.ConsecutiveErrors = 0
-		x.Error = msg
-		x.PendingAgentRun = nil
-		x.PendingDelivery = nil
-	})
-	if err != nil {
-		return err
-	}
-	m.releaseWorkspace(s)
-	if !updated {
-		return nil
-	}
-	m.emit(ctx, s, session.EventError,
-		fmt.Sprintf("Push failed on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
-		"Git rejected the push with a non-retryable error:\n\n"+textutil.Truncate(msg, 1500)+
-			"\n\nThe reply for this activity was dropped and won't be retried automatically. If the branch moved because someone else pushed, codey tried to rebase onto their commits and could not (details above); it reviews their commits on its next poll. For an authorization or repository policy rejection, fix the cause and comment on the PR to retrigger codey.")
-	log.Printf("session %s: non-retryable push rejected on PR %s/%s#%d; advanced cursors and waiting for new activity",
-		s.ID, s.Owner, s.Repo, s.PRNumber)
-	return nil
 }
 
 func lastCheckedAfterFeedback(current time.Time, feedback []session.Feedback) time.Time {

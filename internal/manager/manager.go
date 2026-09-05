@@ -127,6 +127,9 @@ func (m *Manager) agentName(s session.Session) string {
 	return m.agents.Default()
 }
 
+// sessionGate is the gate of the agent a session runs on.
+func (m *Manager) sessionGate(s session.Session) *gate { return m.gateFor(m.agentName(s)) }
+
 // availableAgents returns the agents that can take work right now: discovered
 // on this host (per the registry's latest probe of installed CLIs) and not
 // paused for a usage limit. When exclude is non-empty it is omitted (used when
@@ -317,6 +320,16 @@ func (m *Manager) updateUnlessTerminal(id string, fn func(*session.Session)) (bo
 		updated = true
 	})
 	return updated, err
+}
+
+// updateBestEffort applies fn to a non-terminal session where a failed write
+// costs at most a repeat of work already done — a cursor that will be
+// re-derived, a base branch that will be resolved again — and so is logged
+// rather than returned. what names the update in that log line.
+func (m *Manager) updateBestEffort(id, what string, fn func(*session.Session)) {
+	if _, err := m.updateUnlessTerminal(id, fn); err != nil {
+		log.Printf("session %s: %s: %v", id, what, err)
+	}
 }
 
 // AvailableAgentNames returns the agent names discovered on this host.
@@ -521,7 +534,7 @@ func (m *Manager) launch(id string, gated bool, ready func(session.Session) bool
 	}
 	var g *gate
 	if gated {
-		g = m.gateFor(m.agentName(s))
+		g = m.sessionGate(s)
 	}
 	m.inflightMu.Lock()
 	if m.inflight[id] {
@@ -560,11 +573,9 @@ func (m *Manager) startFreshSession(id string) {
 	if err != nil || !ok || s.Status != session.StatusWorking {
 		return
 	}
-	if s.Mode == session.ModeReview {
-		m.startReview(id)
-		return
+	if start := m.starter(nextSessionAction(s)); start != nil {
+		start(id)
 	}
-	m.startInitial(id)
 }
 
 // failTask counts one failed attempt at a session's task. Until the configured
@@ -730,6 +741,8 @@ func (m *Manager) finishWith(s session.Session, status session.Status, cleanupBr
 	return true
 }
 
+const branchCleanupMaxAttempts = 3
+
 // retryBranchCleanup removes codey's remote feature branch and clears the
 // durable pending bit. Failures are counted persistently and retried only up
 // to branchCleanupMaxAttempts; housekeeping never reopens or fails the
@@ -846,27 +859,11 @@ func (m *Manager) Rerun(id string) error {
 // update matched s.Status and applied; store errors are returned to the caller.
 func (m *Manager) resume(s session.Session, before func(*session.Session)) (bool, error) {
 	action := nextSessionAction(s)
+	log.Printf("session %s: resuming: %s", s.ID, action)
 	next := session.StatusWorking
-	var start func(string)
-	switch action {
-	case actionResumeAgent:
-		log.Printf("session %s: resuming interrupted %s agent run", s.ID, s.PendingAgentRun.Kind)
-		start = m.startPendingAgentRun
-	case actionDeliver:
-		log.Printf("session %s: resuming pending %s delivery", s.ID, s.PendingDelivery.Kind)
-		start = m.startPendingDelivery
-	case actionRunReview:
-		log.Printf("session %s: resuming PR review task", s.ID)
-		start = m.startReview
-	case actionWatchPR:
-		log.Printf("session %s: resuming work unit via watching", s.ID)
+	start := m.starter(action)
+	if start == nil {
 		next = session.StatusWatching
-	case actionWatchIssue:
-		log.Printf("session %s: resuming issue turn via watching", s.ID)
-		next = session.StatusWatching
-	case actionRunInitial:
-		log.Printf("session %s: (re)starting initial task", s.ID)
-		start = m.startInitial
 	}
 	updated, err := m.updateIfStatus(s.ID, s.Status, func(x *session.Session) {
 		if before != nil {

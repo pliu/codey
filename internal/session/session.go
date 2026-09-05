@@ -126,21 +126,26 @@ const (
 // PendingDelivery preserves the result of a successful agent turn while its
 // Git or hosting-provider side effects are still incomplete. Retrying this
 // state never invokes the coding agent again.
-//
-// HeadSHA means something different per Kind: for PendingOpenPR it is the
-// local commit being pushed, for PendingReview the PR head under review, and
-// for a PendingComment on a PR the remote head the turn was based on — the
-// cursor to fall back to if the push is rejected outright.
 type PendingDelivery struct {
-	Kind          string    `json:"kind"`
-	Title         string    `json:"title,omitempty"`
-	Body          string    `json:"body,omitempty"`
-	HeadSHA       string    `json:"head_sha,omitempty"`
-	Review        *Review   `json:"review,omitempty"`
-	Push          bool      `json:"push,omitempty"`
+	Kind  string `json:"kind"`
+	Title string `json:"title,omitempty"`
+	Body  string `json:"body,omitempty"`
+	// HeadSHA is the commit the delivery is about: the local commit a
+	// PendingOpenPR pushes, or the PR head a PendingReview was written
+	// against.
+	HeadSHA string  `json:"head_sha,omitempty"`
+	Review  *Review `json:"review,omitempty"`
+	Push    bool    `json:"push,omitempty"`
+	// LastCheckedAt and LastHeadSHA are the cursors a PendingComment advances
+	// the session to once it is posted.
 	LastCheckedAt time.Time `json:"last_checked_at,omitzero"`
 	LastHeadSHA   string    `json:"last_head_sha,omitempty"`
-	Summary       string    `json:"summary,omitempty"`
+	// BaseHeadSHA is the remote head a PendingComment's turn was based on: the
+	// cursor to fall back to if its push is rejected outright, and the one
+	// left in place after a rebase so the commits rebased over are still
+	// reviewed.
+	BaseHeadSHA string `json:"base_head_sha,omitempty"`
+	Summary     string `json:"summary,omitempty"`
 	// RebaseRounds counts how many times this delivery has rebased onto a
 	// branch that moved under its push, and ConflictTurns how many agent turns
 	// the current rebase has spent resolving conflicts. Both are persisted so

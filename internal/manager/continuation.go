@@ -67,9 +67,10 @@ func (m *Manager) startPendingAgentRun(id string) {
 
 func (m *Manager) runPendingAgentTask(id string) {
 	ctx := context.Background()
+	fail := func(err error) { m.failTask(ctx, id, "agent continuation", "Agent continuation failed", err) }
 	s, ok, err := m.store.Get(id)
 	if err != nil {
-		m.failTask(ctx, id, "agent continuation", "Agent continuation failed", err)
+		fail(err)
 		return
 	}
 	if !ok || s.PendingAgentRun == nil {
@@ -78,16 +79,14 @@ func (m *Manager) runPendingAgentTask(id string) {
 	pending := *s.PendingAgentRun
 	prov, err := m.provider(s)
 	if err != nil {
-		m.failTask(ctx, id, "agent continuation", "Agent continuation failed", err)
+		fail(err)
 		return
 	}
 	if !workspaceCanResume(s.Workspace) {
-		if pending.Kind == session.PendingAgentRebase && s.PendingDelivery != nil {
-			// A fresh run cannot replace this turn: the mid-rebase workspace was
-			// the whole point. Give the delivery up the way a failed rebase does.
-			_ = m.handleNonRetryablePushError(ctx, s, s.PendingDelivery.LastCheckedAt, s.PendingDelivery.HeadSHA,
-				&rebaseFailure{rejection: "push of the reply was rejected because the branch moved (non-fast-forward)",
-					reason: "the mid-rebase workspace is missing"})
+		if pending.Kind == session.PendingAgentRebase {
+			// A fresh run cannot replace this turn: the mid-rebase workspace
+			// was the whole point.
+			m.giveUpRebaseTurn(ctx, s, "the mid-rebase workspace is missing")
 			return
 		}
 		m.abandonAgentContinuation(s, "workspace is missing or is not a Git repository")
@@ -96,7 +95,7 @@ func (m *Manager) runPendingAgentTask(id string) {
 	if pending.Kind == session.PendingAgentReview {
 		proceed, guardErr := m.reviewStillCurrent(ctx, prov, s, pending)
 		if guardErr != nil {
-			m.failTask(ctx, id, "agent continuation", "Agent continuation failed", guardErr)
+			fail(guardErr)
 			return
 		}
 		if !proceed {
@@ -122,7 +121,7 @@ func (m *Manager) runPendingAgentTask(id string) {
 				if saveErr == nil {
 					saveErr = fmt.Errorf("session %s no longer accepts an agent run", id)
 				}
-				m.failTask(ctx, id, "agent continuation", "Agent continuation failed", saveErr)
+				fail(saveErr)
 				return
 			}
 		}
@@ -131,7 +130,7 @@ func (m *Manager) runPendingAgentTask(id string) {
 			if le := agent.AsLimit(err); le != nil {
 				if res != nil && res.SessionID != "" {
 					pending.AgentSessionID = res.SessionID
-					_, _ = m.updateUnlessTerminal(id, func(x *session.Session) {
+					m.updateBestEffort(id, "record conversation of interrupted run", func(x *session.Session) {
 						x.AgentSessionID = res.SessionID
 						if x.PendingAgentRun != nil {
 							x.PendingAgentRun.AgentSessionID = res.SessionID
@@ -141,11 +140,11 @@ func (m *Manager) runPendingAgentTask(id string) {
 				m.pauseForLimit(le, id, m.agentName(s))
 				return
 			}
-			m.failTask(ctx, id, "agent continuation", "Agent continuation failed", err)
+			fail(err)
 			return
 		}
 		if res == nil {
-			m.failTask(ctx, id, "agent continuation", "Agent continuation failed", fmt.Errorf("agent continuation returned no result"))
+			fail(fmt.Errorf("agent continuation returned no result"))
 			return
 		}
 		if res.SessionID == "" {
@@ -162,7 +161,7 @@ func (m *Manager) runPendingAgentTask(id string) {
 			if saveErr == nil {
 				saveErr = fmt.Errorf("session %s no longer accepts a completed continuation", id)
 			}
-			m.failTask(ctx, id, "agent continuation", "Agent continuation failed", saveErr)
+			fail(saveErr)
 			return
 		}
 	}
@@ -175,7 +174,7 @@ func (m *Manager) runPendingAgentTask(id string) {
 			log.Printf("session %s: completed %s continuation finalization failed, will retry without rerunning agent: %v", id, pending.Kind, err)
 			return
 		}
-		m.failTask(ctx, id, "agent continuation", "Agent continuation failed", err)
+		fail(err)
 	}
 }
 
@@ -237,7 +236,10 @@ func (m *Manager) abandonAgentContinuation(s session.Session, reason string) {
 	if s.PendingAgentRun != nil && s.PendingAgentRun.WatchDriven {
 		next = session.StatusWatching
 	}
-	_, _ = m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
+	m.updateBestEffort(s.ID, "abandon continuation", func(x *session.Session) {
+		if x.Status != session.StatusWorking {
+			return
+		}
 		x.AgentSessionID = s.PendingAgentRun.PreviousAgentSessionID
 		x.PendingAgentRun = nil
 		x.Status = next

@@ -186,7 +186,7 @@ func (m *Manager) cloneForInitialTurn(prov hosting.Provider, s *session.Session)
 		return err
 	}
 	s.BaseBranch = base
-	_, _ = m.updateUnlessTerminal(s.ID, func(x *session.Session) { x.BaseBranch = base })
+	m.updateBestEffort(s.ID, "record base branch", func(x *session.Session) { x.BaseBranch = base })
 	return nil
 }
 
@@ -207,20 +207,29 @@ func (m *Manager) completeInitialTurn(ctx context.Context, prov hosting.Provider
 	if ahead == 0 {
 		return fmt.Errorf("agent produced no changes; its report: %s", textutil.Truncate(res.Result, 500))
 	}
+	return m.openPullRequest(ctx, prov, s, res, title)
+}
+
+// openPullRequest turns a turn's committed work into a pull request: the
+// agent's final message becomes the description, an issue-driven session's
+// gets the Closes trailer GitHub links on, and the push and PR creation go
+// through the durable delivery path. Shared by the initial implement turn and
+// an issue turn that decided to implement.
+func (m *Manager) openPullRequest(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result, title string) error {
 	pushedSHA, err := gitops.HeadSHA(s.Workspace)
 	if err != nil {
 		return err
 	}
-
 	desc := res.Result
 	footer := "Opened by codey session `" + s.ID + "`"
 	if s.IssueNumber != 0 {
+		// Closes #N must appear in the PR body for GitHub auto-linking; it
+		// stays above the codey marker/footer as a normal prose trailer.
 		desc += fmt.Sprintf("\n\nCloses #%d", s.IssueNumber)
 		footer += fmt.Sprintf(" for issue #%d", s.IssueNumber)
 	}
-	body := m.agentPRBody(s, desc, footer)
 	pending := session.PendingDelivery{
-		Kind: session.PendingOpenPR, Title: title, Body: body,
+		Kind: session.PendingOpenPR, Title: title, Body: m.agentPRBody(s, desc, footer),
 		HeadSHA: pushedSHA, Push: true,
 	}
 	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {

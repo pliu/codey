@@ -44,11 +44,16 @@ const maxRebaseRounds = 2
 // markers behind — is one the agent is not resolving.
 const maxConflictTurns = 3
 
-// errRebaseAwaitingAgent is how rebaseAndRepush reports that the rebase
-// stopped on conflicts it has handed to the agent: the delivery is neither
-// done nor failed, and its caller must leave the workspace and the pending
-// state exactly as they are.
+// errRebaseAwaitingAgent is how the rebase reports that it stopped on
+// conflicts it has handed to the agent: the delivery is neither done nor
+// failed, and its caller must leave the workspace and the pending state
+// exactly as they are.
 var errRebaseAwaitingAgent = errors.New("rebase conflicts handed to the agent")
+
+// nonFastForwardRejection describes the rejection a rebase was answering when
+// the original git message is no longer at hand (the rebase turn runs in a
+// later task than the push).
+const nonFastForwardRejection = "push of the reply was rejected because the branch moved (non-fast-forward)"
 
 // rebaseFailure is a non-fast-forward rejection that rebasing did not get
 // past. It is what the delivery gives up on: its message carries the rejection
@@ -93,7 +98,7 @@ func (m *Manager) rebaseAndRepush(ctx context.Context, prov hosting.Provider, s 
 		// crash loop cannot rebase forever.
 		pending.RebaseRounds++
 		pending.ConflictTurns = 0
-		if err := m.savePendingDeliveryProgress(s, pending); err != nil {
+		if err := m.saveRebaseState(s.ID, pending, nil); err != nil {
 			return err
 		}
 		conflicted, err := gitops.Rebase(s.Workspace, "origin/"+s.Branch)
@@ -101,7 +106,10 @@ func (m *Manager) rebaseAndRepush(ctx context.Context, prov hosting.Provider, s 
 			return m.giveUpRebase(s, rejection, "git rebase failed: "+gitops.RedactToken(err.Error()))
 		}
 		if conflicted {
-			return m.scheduleConflictTurn(s, pending, rejection)
+			if pending.ConflictTurns >= maxConflictTurns {
+				return m.giveUpRebase(s, rejection, conflictBudgetSpent(pending))
+			}
+			return m.scheduleConflictTurn(s, pending)
 		}
 		if err := m.finishRebase(s, pending); err != nil {
 			return err
@@ -140,29 +148,38 @@ func (m *Manager) giveUpRebase(s session.Session, rejection, reason string) erro
 	return &rebaseFailure{rejection: rejection, reason: reason}
 }
 
+// giveUpRebaseTurn ends a pending rebase turn that cannot run — its
+// mid-rebase workspace is gone, and a fresh run cannot stand in for it — by
+// giving the delivery up the way a failed rebase does.
+func (m *Manager) giveUpRebaseTurn(ctx context.Context, s session.Session, reason string) {
+	if s.PendingDelivery == nil {
+		return
+	}
+	err := m.handleNonRetryablePushError(ctx, s, *s.PendingDelivery,
+		m.giveUpRebase(s, nonFastForwardRejection, reason))
+	if err != nil {
+		log.Printf("session %s: give up rebase turn: %v", s.ID, err)
+	}
+}
+
+func conflictBudgetSpent(pending *session.PendingDelivery) string {
+	return fmt.Sprintf("still conflicted after %d resolution turn(s)", pending.ConflictTurns)
+}
+
 // scheduleConflictTurn checkpoints a rebase that stopped on conflicts as a
 // pending agent run for the session's own conversation, and reports
 // errRebaseAwaitingAgent. The workspace stays mid-rebase and the delivery
 // stays pending; the poll loop launches the turn through the agent gate and
-// completeRebaseTurn picks up from its output. The turn budget is enforced
-// here so the caller has one place to reach for another turn.
-func (m *Manager) scheduleConflictTurn(s session.Session, pending *session.PendingDelivery, rejection string) error {
-	if pending.ConflictTurns >= maxConflictTurns {
-		return m.giveUpRebase(s, rejection, fmt.Sprintf("still conflicted after %d resolution turn(s)", pending.ConflictTurns))
-	}
+// completeRebaseTurn picks up from its output. Callers check the turn budget
+// before reaching for another turn.
+func (m *Manager) scheduleConflictTurn(s session.Session, pending *session.PendingDelivery) error {
 	files, err := gitops.ConflictedFiles(s.Workspace)
 	if err != nil {
-		return m.giveUpRebase(s, rejection, "list conflicts: "+err.Error())
+		return err
 	}
 	pending.ConflictTurns++
 	again := pending.ConflictTurns > 1
-	updated, err := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
-		if x.PendingDelivery == nil {
-			return
-		}
-		x.PendingDelivery.Body = pending.Body
-		x.PendingDelivery.RebaseRounds = pending.RebaseRounds
-		x.PendingDelivery.ConflictTurns = pending.ConflictTurns
+	err = m.saveRebaseState(s.ID, pending, func(x *session.Session) {
 		x.PendingAgentRun = &session.PendingAgentRun{
 			Kind:                   session.PendingAgentRebase,
 			AgentSessionID:         x.AgentSessionID,
@@ -174,9 +191,6 @@ func (m *Manager) scheduleConflictTurn(s session.Session, pending *session.Pendi
 	})
 	if err != nil {
 		return err
-	}
-	if !updated {
-		return fmt.Errorf("session %s no longer accepts a rebase conflict turn", s.ID)
 	}
 	log.Printf("session %s: rebase conflicts in %s; scheduled resolution turn %d/%d for agent %q",
 		s.ID, strings.Join(files, ", "), pending.ConflictTurns, maxConflictTurns, m.agentName(s))
@@ -195,41 +209,23 @@ func (m *Manager) completeRebaseTurn(ctx context.Context, prov hosting.Provider,
 	if pd == nil {
 		return fmt.Errorf("session %s: rebase turn has no pending delivery to complete", s.ID)
 	}
-	const rejection = "push of the reply was rejected because the branch moved (non-fast-forward)"
 	giveUp := func(reason string) error {
-		return m.handleNonRetryablePushError(ctx, s, pd.LastCheckedAt, pd.HeadSHA, m.giveUpRebase(s, rejection, reason))
+		return m.handleNonRetryablePushError(ctx, s, *pd, m.giveUpRebase(s, nonFastForwardRejection, reason))
 	}
 	pd.Body = withRebaseNote(pd.Body, res.Result)
 	if gitops.RebaseInProgress(s.Workspace) {
-		conflicted, err := gitops.ConflictedFiles(s.Workspace)
+		stillConflicted, err := m.continueRebase(s)
 		if err != nil {
-			return giveUp("list conflicts: " + err.Error())
+			return giveUp(err.Error())
 		}
-		unresolved, err := gitops.FilesWithConflictMarkers(s.Workspace, conflicted)
-		if err != nil {
-			return giveUp("check resolution: " + err.Error())
-		}
-		if len(unresolved) == 0 {
-			conflicted, err := gitops.ContinueRebase(s.Workspace)
-			if err != nil {
-				return giveUp("continue rebase: " + gitops.RedactToken(err.Error()))
+		if stillConflicted {
+			if pd.ConflictTurns >= maxConflictTurns {
+				return giveUp(conflictBudgetSpent(pd))
 			}
-			unresolved = nil
-			if conflicted {
-				unresolved = []string{"(next commit)"}
+			if err := m.scheduleConflictTurn(s, pd); !errors.Is(err, errRebaseAwaitingAgent) {
+				return err
 			}
-		} else {
-			log.Printf("session %s: agent left conflict markers in %s", s.ID, strings.Join(unresolved, ", "))
-		}
-		if len(unresolved) > 0 {
-			err := m.scheduleConflictTurn(s, pd, rejection)
-			if errors.Is(err, errRebaseAwaitingAgent) {
-				return nil
-			}
-			if isNonRetryablePush(err) {
-				return m.handleNonRetryablePushError(ctx, s, pd.LastCheckedAt, pd.HeadSHA, err)
-			}
-			return err
+			return nil
 		}
 	}
 	if err := m.finishRebase(s, pd); err != nil {
@@ -237,6 +233,30 @@ func (m *Manager) completeRebaseTurn(ctx context.Context, prov hosting.Provider,
 	}
 	s.PendingAgentRun = nil
 	return m.deliverPending(ctx, prov, s)
+}
+
+// continueRebase resumes a rebase the agent was asked to resolve. It reports
+// stillConflicted when the agent left markers in place (git would commit them
+// as they are) or the rebase stops on a later commit; err is a failure of the
+// rebase itself.
+func (m *Manager) continueRebase(s session.Session) (stillConflicted bool, err error) {
+	conflicted, err := gitops.ConflictedFiles(s.Workspace)
+	if err != nil {
+		return false, fmt.Errorf("list conflicts: %w", err)
+	}
+	unresolved, err := gitops.FilesWithConflictMarkers(s.Workspace, conflicted)
+	if err != nil {
+		return false, fmt.Errorf("check resolution: %w", err)
+	}
+	if len(unresolved) > 0 {
+		log.Printf("session %s: agent left conflict markers in %s", s.ID, strings.Join(unresolved, ", "))
+		return true, nil
+	}
+	stillConflicted, err = gitops.ContinueRebase(s.Workspace)
+	if err != nil {
+		return false, fmt.Errorf("continue rebase: %s", gitops.RedactToken(err.Error()))
+	}
+	return stillConflicted, nil
 }
 
 // finishRebase records a completed rebase on the delivery and clears the
@@ -249,7 +269,7 @@ func (m *Manager) completeRebaseTurn(ctx context.Context, prov hosting.Provider,
 // from before the base head was recorded falls back to the rebased head,
 // forgoing that review.
 func (m *Manager) finishRebase(s session.Session, pending *session.PendingDelivery) error {
-	cursor := pending.HeadSHA
+	cursor := pending.BaseHeadSHA
 	if cursor == "" {
 		head, err := gitops.HeadSHA(s.Workspace)
 		if err != nil {
@@ -258,39 +278,33 @@ func (m *Manager) finishRebase(s session.Session, pending *session.PendingDelive
 		cursor = head
 	}
 	pending.LastHeadSHA = cursor
-	updated, err := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
+	return m.saveRebaseState(s.ID, pending, func(x *session.Session) { x.PendingAgentRun = nil })
+}
+
+// saveRebaseState persists what a rebase changes about the pending delivery
+// — the reply body, the head cursor, and the round and turn counters — plus
+// whatever extra the step needs to record in the same write (the conflict
+// turn it schedules, or the clearing of one). The session must still hold a
+// pending delivery: a rebase state with nothing to attach to means the
+// delivery ended under us.
+func (m *Manager) saveRebaseState(id string, pending *session.PendingDelivery, extra func(*session.Session)) error {
+	updated, err := m.updateUnlessTerminal(id, func(x *session.Session) {
 		if x.PendingDelivery == nil {
 			return
 		}
 		x.PendingDelivery.Body = pending.Body
-		x.PendingDelivery.LastHeadSHA = cursor
+		x.PendingDelivery.LastHeadSHA = pending.LastHeadSHA
 		x.PendingDelivery.RebaseRounds = pending.RebaseRounds
 		x.PendingDelivery.ConflictTurns = pending.ConflictTurns
-		x.PendingAgentRun = nil
-	})
-	if err != nil {
-		return err
-	}
-	if !updated {
-		return fmt.Errorf("session %s no longer accepts the rebased delivery", s.ID)
-	}
-	return nil
-}
-
-// savePendingDeliveryProgress persists the rebase counters on the delivery.
-func (m *Manager) savePendingDeliveryProgress(s session.Session, pending *session.PendingDelivery) error {
-	updated, err := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
-		if x.PendingDelivery == nil {
-			return
+		if extra != nil {
+			extra(x)
 		}
-		x.PendingDelivery.RebaseRounds = pending.RebaseRounds
-		x.PendingDelivery.ConflictTurns = pending.ConflictTurns
 	})
 	if err != nil {
 		return err
 	}
 	if !updated {
-		return fmt.Errorf("session %s no longer accepts the rebased delivery", s.ID)
+		return fmt.Errorf("session %s no longer accepts the rebased delivery", id)
 	}
 	return nil
 }

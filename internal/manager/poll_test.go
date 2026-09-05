@@ -1097,8 +1097,8 @@ func TestNonRetryablePushErrorOnRetryAttemptAlsoAdvancesCursor(t *testing.T) {
 	if cur.Status != session.StatusWorking || cur.PendingDelivery == nil || !cur.PendingDelivery.Push {
 		t.Fatalf("push exhaustion should leave the delivery pending, got status %q pending %+v", cur.Status, cur.PendingDelivery)
 	}
-	if cur.PendingDelivery.HeadSHA != s.LastHeadSHA {
-		t.Fatalf("pending reply should record the head it was based on: got %q, want %q", cur.PendingDelivery.HeadSHA, s.LastHeadSHA)
+	if cur.PendingDelivery.BaseHeadSHA != s.LastHeadSHA {
+		t.Fatalf("pending reply should record the head it was based on: got %q, want %q", cur.PendingDelivery.BaseHeadSHA, s.LastHeadSHA)
 	}
 
 	// The branch moved under us: the retry is rejected as non-fast-forward.

@@ -10,6 +10,7 @@ import (
 	"github.com/pliu/codey/internal/gitops"
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/session"
+	"github.com/pliu/codey/internal/textutil"
 )
 
 // startPendingDelivery launches a persisted post-agent continuation. It runs
@@ -82,7 +83,7 @@ func (m *Manager) deliverPending(ctx context.Context, prov hosting.Provider, s s
 			// PR has nowhere to fall back to) and every retryable failure
 			// propagates, leaving the delivery persisted for another attempt.
 			if prReply && isNonRetryablePush(err) {
-				return m.handleNonRetryablePushError(ctx, s, pending.LastCheckedAt, pending.HeadSHA, err)
+				return m.handleNonRetryablePushError(ctx, s, *pending, err)
 			}
 			return err
 		}
@@ -214,5 +215,95 @@ func (m *Manager) deliverReview(ctx context.Context, prov hosting.Provider, s se
 		}
 	}
 	m.completeReviewSession(ctx, s, pending.HeadSHA, "Posted PR review")
+	return nil
+}
+
+// Push retry policy: transient failures are retried with exponential backoff,
+// capped per attempt by retryablePushMaxElapsed. When that runs out the error
+// is returned to the caller, which leaves the pending delivery persisted and
+// retries it on a later poll tick — so a long outage (or a rejection
+// misclassified as retryable) never wedges the poll loop or pins a concurrency
+// slot indefinitely. Variables so tests can shrink them.
+var (
+	retryablePushInitialBackoff = time.Second
+	retryablePushMaxBackoff     = time.Minute
+	retryablePushMaxElapsed     = 15 * time.Minute
+)
+
+func (m *Manager) pushWithRetry(ctx context.Context, prov hosting.Provider, s session.Session) error {
+	backoff := retryablePushInitialBackoff
+	deadline := time.Now().Add(retryablePushMaxElapsed)
+	for {
+		err := m.push(prov, s)
+		if err == nil {
+			return nil
+		}
+		if gitops.ClassifyPushError(err) == gitops.PushErrorNonRetryable {
+			return err
+		}
+		if !time.Now().Add(backoff).Before(deadline) {
+			return fmt.Errorf("push retries exhausted after %s: %w", retryablePushMaxElapsed, err)
+		}
+		log.Printf("session %s: retryable push error, retrying in %s: %v", s.ID, backoff, err)
+		if backoff > 0 {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		backoff = nextPushBackoff(backoff)
+	}
+}
+
+func nextPushBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	next := d * 2
+	if retryablePushMaxBackoff > 0 && next > retryablePushMaxBackoff {
+		return retryablePushMaxBackoff
+	}
+	return next
+}
+
+// handleNonRetryablePushError gives up on a PR reply whose push the remote
+// rejected outright: the reply is dropped, the cursors advance past the
+// activity it answered (to the remote head that activity was seen at; a
+// delivery persisted before that head was recorded leaves the head cursor
+// alone), and the session goes back to watching. The rejection is
+// surfaced on chat rather than retried, since repeating the same push cannot
+// get past it. When the cause was someone else's push to the branch, this is
+// reached only after rebasing onto their commits failed (see rebaseAndRepush);
+// the next poll then sees their commits as new activity and reviews them in
+// the usual way.
+func (m *Manager) handleNonRetryablePushError(ctx context.Context, s session.Session, pending session.PendingDelivery, pushErr error) error {
+	msg := gitops.RedactToken(pushErr.Error())
+	updated, err := m.updateIfStatus(s.ID, session.StatusWorking, func(x *session.Session) {
+		x.Status = session.StatusWatching
+		x.LastCheckedAt = pending.LastCheckedAt
+		if pending.BaseHeadSHA != "" {
+			x.LastHeadSHA = pending.BaseHeadSHA
+		}
+		x.ConsecutiveErrors = 0
+		x.Error = msg
+		x.PendingAgentRun = nil
+		x.PendingDelivery = nil
+	})
+	if err != nil {
+		return err
+	}
+	m.releaseWorkspace(s)
+	if !updated {
+		return nil
+	}
+	m.emit(ctx, s, session.EventError,
+		fmt.Sprintf("Push failed on %s/%s #%d", s.Owner, s.Repo, s.PRNumber),
+		"Git rejected the push with a non-retryable error:\n\n"+textutil.Truncate(msg, 1500)+
+			"\n\nThe reply for this activity was dropped and won't be retried automatically. If the branch moved because someone else pushed, codey tried to rebase onto their commits and could not (details above); it reviews their commits on its next poll. For an authorization or repository policy rejection, fix the cause and comment on the PR to retrigger codey.")
+	log.Printf("session %s: non-retryable push rejected on PR %s/%s#%d; advanced cursors and waiting for new activity",
+		s.ID, s.Owner, s.Repo, s.PRNumber)
 	return nil
 }
