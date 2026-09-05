@@ -423,9 +423,10 @@ func TestCodexTokenPrices(t *testing.T) {
 	// Standard API text-token prices per 1M tokens, verified against the
 	// official OpenAI model pages. Pro models have no cached-input discount.
 	want := map[string]codexTokenPrice{
-		"gpt-5.6-sol":   {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
-		"gpt-5.6-terra": {InputPerM: 2.5, CachedInputPerM: 0.25, OutputPerM: 15},
-		"gpt-5.6-luna":  {InputPerM: 1, CachedInputPerM: 0.1, OutputPerM: 6},
+		"gpt-6-astra":   {InputPerM: 10, CachedInputPerM: 1, OutputPerM: 50},
+		"gpt-5.6-sol":   {InputPerM: 4, CachedInputPerM: 0.4, OutputPerM: 20},
+		"gpt-5.6-terra": {InputPerM: 2, CachedInputPerM: 0.2, OutputPerM: 12},
+		"gpt-5.6-luna":  {InputPerM: 0.2, CachedInputPerM: 0.02, OutputPerM: 1.2},
 		"gpt-5.5":       {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
 		"gpt-5.5-pro":   {InputPerM: 30, CachedInputPerM: 30, OutputPerM: 180},
 		"gpt-5.4":       {InputPerM: 2.5, CachedInputPerM: 0.25, OutputPerM: 15},
@@ -452,6 +453,23 @@ func TestCodexTokenPrices(t *testing.T) {
 		if got := codexTokenPrices[model]; got != wantPrice {
 			t.Errorf("%s price = %+v, want %+v", model, got, wantPrice)
 		}
+	}
+}
+
+func TestCodexPricesDisplayNameModel(t *testing.T) {
+	// The CLI names the model on turn.started; a display name ("GPT-6-Astra")
+	// case-folds onto its slug rather than falling through as unknown.
+	_, _, cost, _, errMsg := parseCodexOutput([]byte(`
+{"type":"thread.started","thread_id":"th-1"}
+{"type":"turn.started","model":"GPT-6-Astra"}
+{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200}}
+`), "", codexUsage{})
+	if errMsg != "" {
+		t.Fatalf("unexpected error: %s", errMsg)
+	}
+	// (600*10 + 400*1 + 200*50) / 1M = 0.0164.
+	if math.Abs(cost-0.0164) > 1e-9 {
+		t.Fatalf("cost = %.8f, want 0.0164", cost)
 	}
 }
 
@@ -582,6 +600,70 @@ printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","rea
 	}
 	if !closeEnough(res.CostUSD, 0.04) {
 		t.Fatalf("cost = %.8f, want 0.04 (both steps)", res.CostUSD)
+	}
+}
+
+// TestOpenCodeFreeTierPricedFromTokens covers the reason steps are priced from
+// their tokens at all: the free Muse Spark tier stamps every step cost 0, so
+// the reported figure would value a whole run at nothing.
+func TestOpenCodeFreeTierPricedFromTokens(t *testing.T) {
+	stubBin(t, "opencode", `
+printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","reason":"tool-calls","cost":0,"tokens":{"total":1100,"input":1000,"output":100,"reasoning":0,"cache":{"read":0,"write":0}}}}\n'
+printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"total":7910,"input":7613,"output":11,"reasoning":45,"cache":{"read":241,"write":0}}}}\n'`)
+	res, err := OpenCode{Model: "opencode/muse-spark-1.3-contributor-free"}.Run(context.Background(), t.TempDir(), "do it", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// At list rates: (1000*1.25 + 100*4.25)/1M = 0.001675, plus
+	// (7613*1.25 + 241*0.15 + 56*4.25)/1M = 0.0097904.
+	if !closeEnough(res.CostUSD, 0.0114654) {
+		t.Fatalf("cost = %.8f, want 0.0114654 (both steps at list rates)", res.CostUSD)
+	}
+}
+
+// TestOpenCodeBillsReasoningTokensAsOutput pins the token buckets apart. The
+// reported total is input + output + reasoning + cache.read, so reasoning is
+// its own bucket rather than part of output, and dropping it would understate
+// a thinking-heavy run.
+func TestOpenCodeBillsReasoningTokensAsOutput(t *testing.T) {
+	stubBin(t, "opencode", `
+printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"total":1000,"input":0,"output":0,"reasoning":1000,"cache":{"read":0,"write":0}}}}\n'`)
+	res, err := OpenCode{Model: "muse-spark-1.3"}.Run(context.Background(), t.TempDir(), "do it", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !closeEnough(res.CostUSD, 0.00425) {
+		t.Fatalf("cost = %.8f, want 0.00425 (1000 reasoning tokens at the output rate)", res.CostUSD)
+	}
+}
+
+// TestOpenCodeUnpricedModelKeepsReportedCost covers the fallback: a model with
+// no price entry cannot be valued from tokens, so what the CLI reported stands
+// even though token counts are present.
+func TestOpenCodeUnpricedModelKeepsReportedCost(t *testing.T) {
+	stubBin(t, "opencode", `
+printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","reason":"stop","cost":0.05,"tokens":{"input":1000,"output":100}}}\n'`)
+	res, err := OpenCode{Model: "anthropic/claude-sonnet-4"}.Run(context.Background(), t.TempDir(), "do it", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !closeEnough(res.CostUSD, 0.05) {
+		t.Fatalf("cost = %.8f, want the reported 0.05", res.CostUSD)
+	}
+}
+
+func TestNormalizeOpenCodeModel(t *testing.T) {
+	// opencode records the model with its provider prefix and its tier suffix;
+	// an unset model is whatever this host's opencode is configured for.
+	for in, want := range map[string]string{
+		"": "muse-spark-1.3-contributor-free",
+		"opencode/muse-spark-1.3-contributor-free": "muse-spark-1.3-contributor-free",
+		"muse-spark-1.3":              "muse-spark-1.3",
+		" Anthropic/Claude-Sonnet-4 ": "claude-sonnet-4",
+	} {
+		if got := normalizeOpenCodeModel(in); got != want {
+			t.Errorf("normalizeOpenCodeModel(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

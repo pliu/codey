@@ -44,14 +44,22 @@ type codexTokenPrice struct {
 	OutputPerM      float64
 }
 
-const codexDefaultModel = "gpt-5.5"
+// codexDefaultModel prices a stream that never names a model. Runs that pin no
+// --model take the model from ~/.codex/config.toml, which on this host is the
+// CLI's first-listed preset.
+const codexDefaultModel = "gpt-6-astra"
 
-// Standard OpenAI API text-token prices per 1M tokens. Codex's JSONL output
-// reports usage, not dollars, so keep this table aligned with API pricing docs.
+// Standard OpenAI API text-token prices per 1M tokens, short-context band.
+// Codex's JSONL output reports usage, not dollars, so keep this table aligned
+// with API pricing docs. Prompts above 272k input tokens bill at 2x input and
+// 1.5x output; usage events report thread-cumulative totals rather than each
+// request's prompt size, so that band cannot be detected here and long-context
+// turns price low.
 var codexTokenPrices = map[string]codexTokenPrice{
-	"gpt-5.6-sol":   {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
-	"gpt-5.6-terra": {InputPerM: 2.5, CachedInputPerM: 0.25, OutputPerM: 15},
-	"gpt-5.6-luna":  {InputPerM: 1, CachedInputPerM: 0.1, OutputPerM: 6},
+	"gpt-6-astra":   {InputPerM: 10, CachedInputPerM: 1, OutputPerM: 50},
+	"gpt-5.6-sol":   {InputPerM: 4, CachedInputPerM: 0.4, OutputPerM: 20},
+	"gpt-5.6-terra": {InputPerM: 2, CachedInputPerM: 0.2, OutputPerM: 12},
+	"gpt-5.6-luna":  {InputPerM: 0.2, CachedInputPerM: 0.02, OutputPerM: 1.2},
 	"gpt-5.5":       {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
 	"gpt-5.5-pro":   {InputPerM: 30, CachedInputPerM: 30, OutputPerM: 180},
 	"gpt-5.4":       {InputPerM: 2.5, CachedInputPerM: 0.25, OutputPerM: 15},
@@ -94,8 +102,11 @@ func codexUsageCostUSD(u codexUsage, model string) float64 {
 		(float64(u.OutputTokens) * price.OutputPerM)) / 1_000_000
 }
 
+// normalizeCodexModel maps a reported or configured model id to a price-table
+// key: the CLI's display names ("GPT-6-Astra") case-fold onto their slugs, and
+// a trailing date snapshot or -latest is stripped.
 func normalizeCodexModel(model string) string {
-	model = strings.TrimSpace(model)
+	model = strings.ToLower(strings.TrimSpace(model))
 	if model == "" {
 		return model
 	}
