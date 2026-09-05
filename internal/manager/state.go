@@ -73,3 +73,11 @@ func nextSessionAction(s session.Session) sessionAction {
 		return actionRunInitial
 	}
 }
+
+func (a sessionAction) ready(s session.Session) bool {
+	want := session.StatusWorking
+	if a == actionWatchPR || a == actionWatchIssue {
+		want = session.StatusWatching
+	}
+	return s.Status == want && nextSessionAction(s) == a
+}

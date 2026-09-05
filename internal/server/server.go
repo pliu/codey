@@ -9,10 +9,10 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"strconv"
 
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/manager"
-	"github.com/pliu/codey/internal/session"
 	"github.com/pliu/codey/internal/store"
 )
 
@@ -34,16 +34,6 @@ type createReviewSessionRequest struct {
 	PRNumber   int    `json:"pr_number"`
 	WebhookURL string `json:"webhook_url,omitempty"` // per-session notifications
 	Agent      string `json:"agent,omitempty"`       // coding agent; empty = default
-}
-
-// sessionResponse joins the session lifecycle record with its run log. Cost
-// and time are derived from every run, successful or failed, rather than kept
-// as a second set of mutable aggregates on the session document.
-type sessionResponse struct {
-	session.Session
-	AgentRuns        []session.AgentRun `json:"agent_runs"`
-	TotalCostUSD     float64            `json:"total_cost_usd"`
-	TotalTimeSeconds float64            `json:"total_time_seconds"`
 }
 
 // New builds the HTTP handler.
@@ -73,7 +63,7 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		resp, err := makeSessionResponse(st, s)
+		resp, _, err := st.GetSummary(s.ID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -97,7 +87,7 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			writeError(w, createReviewHTTPStatus(err), err.Error())
 			return
 		}
-		resp, err := makeSessionResponse(st, s)
+		resp, _, err := st.GetSummary(s.ID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -106,25 +96,16 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 	})
 
 	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) {
-		list, err := st.List()
+		summaries, err := st.ListSummaries()
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		responses := make([]sessionResponse, 0, len(list))
-		for _, s := range list {
-			resp, err := makeSessionResponse(st, s)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			responses = append(responses, resp)
-		}
-		writeJSON(w, http.StatusOK, responses)
+		writeJSON(w, http.StatusOK, summaries)
 	})
 
 	mux.HandleFunc("GET /api/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
-		s, ok, err := st.Get(r.PathValue("id"))
+		s, ok, err := st.GetSummary(r.PathValue("id"))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -133,12 +114,42 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			writeError(w, http.StatusNotFound, "session not found")
 			return
 		}
-		resp, err := makeSessionResponse(st, s)
+		writeJSON(w, http.StatusOK, s)
+	})
+
+	mux.HandleFunc("GET /api/sessions/{id}/runs", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		_, ok, err := st.GetSummary(id)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, resp)
+		if !ok {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		afterID := int64(0)
+		if raw := r.URL.Query().Get("after_id"); raw != "" {
+			afterID, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil || afterID < 0 {
+				writeError(w, http.StatusBadRequest, "after_id must be a non-negative integer")
+				return
+			}
+		}
+		limit := 50
+		if raw := r.URL.Query().Get("limit"); raw != "" {
+			limit, err = strconv.Atoi(raw)
+			if err != nil || limit < 1 || limit > 100 {
+				writeError(w, http.StatusBadRequest, "limit must be between 1 and 100")
+				return
+			}
+		}
+		page, err := st.ListAgentRunsPage(id, afterID, limit)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, page)
 	})
 
 	mux.HandleFunc("DELETE /api/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -156,10 +167,13 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
-		s, _, _ := st.Get(id)
-		resp, err := makeSessionResponse(st, s)
+		resp, ok, err := st.GetSummary(id)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !ok {
+			writeError(w, http.StatusNotFound, "session not found")
 			return
 		}
 		writeJSON(w, http.StatusAccepted, resp)
@@ -184,19 +198,6 @@ func New(m *manager.Manager, st store.Store) http.Handler {
 	mux.Handle("GET /", http.FileServer(http.FS(sub)))
 
 	return mux
-}
-
-func makeSessionResponse(st store.Store, s session.Session) (sessionResponse, error) {
-	runs, err := st.ListAgentRuns(s.ID)
-	if err != nil {
-		return sessionResponse{}, err
-	}
-	resp := sessionResponse{Session: s, AgentRuns: runs}
-	for _, run := range runs {
-		resp.TotalCostUSD += run.CostUSD
-		resp.TotalTimeSeconds += run.DurationSeconds
-	}
-	return resp, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

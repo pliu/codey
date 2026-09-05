@@ -141,7 +141,7 @@ func TestPRReviewTriggerUsesNamedAgentAndPostsStructuredReviewOnce(t *testing.T)
 		t.Fatalf("expected one posted review, got %d", len(fake.postedReviews))
 	}
 	got := fake.postedReviews[0]
-	if got.Event != "COMMENT" || !strings.Contains(got.Body, reviewMarker(reviewSession)) {
+	if !strings.Contains(got.Body, reviewMarker(reviewSession)) {
 		t.Fatalf("review missing event/marker: %+v", got)
 	}
 	if !strings.Contains(got.Body, "Review by `codex`") {
@@ -369,7 +369,7 @@ func TestReviewPromptCarriesPRAndLinkedIssueDiscussion(t *testing.T) {
 	}
 }
 
-func TestParseReviewResultAlwaysComment(t *testing.T) {
+func TestParseReviewResultIgnoresEvent(t *testing.T) {
 	tests := []struct {
 		name string
 		raw  string
@@ -386,8 +386,8 @@ func TestParseReviewResultAlwaysComment(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseReviewResult: %v", err)
 			}
-			if got.Event != "COMMENT" {
-				t.Fatalf("Event = %q, want COMMENT", got.Event)
+			if got.Body == "" {
+				t.Fatal("missing review summary")
 			}
 		})
 	}
@@ -421,7 +421,7 @@ func TestParseReviewResultRecoversWrappedJSON(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseReviewResult: %v", err)
 			}
-			if got.Event != "COMMENT" || got.Body == "" {
+			if got.Body == "" {
 				t.Fatalf("parsed review = %+v", got)
 			}
 		})
@@ -437,29 +437,6 @@ func TestParseReviewResultRejectsNonReviewOutput(t *testing.T) {
 		if _, err := parseReviewResult(raw); err == nil {
 			t.Fatalf("parseReviewResult(%q) unexpectedly succeeded", raw)
 		}
-	}
-}
-
-func TestValidateReviewAlwaysComment(t *testing.T) {
-	diffLines := map[string]map[int]bool{
-		"a.go": {10: true},
-	}
-	for _, event := range []string{"", "COMMENT", "REQUEST_CHANGES", "APPROVE", "approve", "bogus"} {
-		t.Run(event, func(t *testing.T) {
-			got := validateReview(session.Review{
-				Event: event,
-				Body:  "summary",
-				Comments: []session.ReviewComment{
-					{Path: "a.go", Line: 10, Body: "nits"},
-				},
-			}, diffLines)
-			if got.Event != "COMMENT" {
-				t.Fatalf("Event = %q, want COMMENT", got.Event)
-			}
-			if len(got.Comments) != 1 {
-				t.Fatalf("valid comment dropped: %+v", got.Comments)
-			}
-		})
 	}
 }
 

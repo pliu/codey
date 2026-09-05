@@ -89,9 +89,9 @@ func (m *Manager) rebaseAndRepush(ctx context.Context, prov hosting.Provider, s 
 	log.Printf("session %s: push to %s rejected as non-fast-forward; rebasing onto the updated branch", s.ID, s.Branch)
 	for {
 		if pending.RebaseRounds >= maxRebaseRounds {
-			return m.giveUpRebase(s, rejection, fmt.Sprintf("the branch moved again after %d rebase round(s)", pending.RebaseRounds))
+			return m.giveUpRebase(ctx, s, rejection, fmt.Sprintf("the branch moved again after %d rebase round(s)", pending.RebaseRounds))
 		}
-		if err := m.fetch(prov, s); err != nil {
+		if err := m.fetch(ctx, prov, s); err != nil {
 			return err
 		}
 		// The round is spent once the rebase starts, and persisted first so a
@@ -101,17 +101,20 @@ func (m *Manager) rebaseAndRepush(ctx context.Context, prov hosting.Provider, s 
 		if err := m.saveRebaseState(s.ID, pending, nil); err != nil {
 			return err
 		}
-		conflicted, err := gitops.Rebase(s.Workspace, "origin/"+s.Branch)
+		conflicted, err := gitops.Rebase(ctx, s.Workspace, "origin/"+s.Branch)
 		if err != nil {
-			return m.giveUpRebase(s, rejection, "git rebase failed: "+gitops.RedactToken(err.Error()))
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return m.giveUpRebase(ctx, s, rejection, "git rebase failed: "+gitops.RedactToken(err.Error()))
 		}
 		if conflicted {
 			if pending.ConflictTurns >= maxConflictTurns {
-				return m.giveUpRebase(s, rejection, conflictBudgetSpent(pending))
+				return m.giveUpRebase(ctx, s, rejection, conflictBudgetSpent(pending))
 			}
-			return m.scheduleConflictTurn(s, pending)
+			return m.scheduleConflictTurn(ctx, s, pending)
 		}
-		if err := m.finishRebase(s, pending); err != nil {
+		if err := m.finishRebase(ctx, s, pending); err != nil {
 			return err
 		}
 		pushErr = m.pushWithRetry(ctx, prov, s)
@@ -129,19 +132,19 @@ func (m *Manager) rebaseAndRepush(ctx context.Context, prov hosting.Provider, s 
 
 // fetch refreshes the remote URL (the agent turn strips the token from it)
 // and updates origin's refs.
-func (m *Manager) fetch(prov hosting.Provider, s session.Session) error {
-	if err := gitops.SetRemote(s.Workspace, prov.CloneURL(s.Owner, s.Repo)); err != nil {
+func (m *Manager) fetch(ctx context.Context, prov hosting.Provider, s session.Session) error {
+	if err := gitops.SetRemote(ctx, s.Workspace, prov.CloneURL(s.Owner, s.Repo)); err != nil {
 		return err
 	}
-	return gitops.Fetch(s.Workspace)
+	return gitops.Fetch(ctx, s.Workspace)
 }
 
 // giveUpRebase abandons a rebase that cannot be completed, restoring the
 // workspace if it was left mid-rebase, and returns the failure the delivery
 // gives up with.
-func (m *Manager) giveUpRebase(s session.Session, rejection, reason string) error {
-	if gitops.RebaseInProgress(s.Workspace) {
-		if err := gitops.AbortRebase(s.Workspace); err != nil {
+func (m *Manager) giveUpRebase(ctx context.Context, s session.Session, rejection, reason string) error {
+	if gitops.RebaseInProgress(ctx, s.Workspace) {
+		if err := gitops.AbortRebase(ctx, s.Workspace); err != nil {
 			log.Printf("session %s: abort rebase: %v", s.ID, err)
 		}
 	}
@@ -156,7 +159,7 @@ func (m *Manager) giveUpRebaseTurn(ctx context.Context, s session.Session, reaso
 		return
 	}
 	err := m.handleNonRetryablePushError(ctx, s, *s.PendingDelivery,
-		m.giveUpRebase(s, nonFastForwardRejection, reason))
+		m.giveUpRebase(ctx, s, nonFastForwardRejection, reason))
 	if err != nil {
 		log.Printf("session %s: give up rebase turn: %v", s.ID, err)
 	}
@@ -172,8 +175,8 @@ func conflictBudgetSpent(pending *session.PendingDelivery) string {
 // stays pending; the poll loop launches the turn through the agent gate and
 // completeRebaseTurn picks up from its output. Callers check the turn budget
 // before reaching for another turn.
-func (m *Manager) scheduleConflictTurn(s session.Session, pending *session.PendingDelivery) error {
-	files, err := gitops.ConflictedFiles(s.Workspace)
+func (m *Manager) scheduleConflictTurn(ctx context.Context, s session.Session, pending *session.PendingDelivery) error {
+	files, err := gitops.ConflictedFiles(ctx, s.Workspace)
 	if err != nil {
 		return err
 	}
@@ -210,25 +213,28 @@ func (m *Manager) completeRebaseTurn(ctx context.Context, prov hosting.Provider,
 		return fmt.Errorf("session %s: rebase turn has no pending delivery to complete", s.ID)
 	}
 	giveUp := func(reason string) error {
-		return m.handleNonRetryablePushError(ctx, s, *pd, m.giveUpRebase(s, nonFastForwardRejection, reason))
+		return m.handleNonRetryablePushError(ctx, s, *pd, m.giveUpRebase(ctx, s, nonFastForwardRejection, reason))
 	}
 	pd.Body = withRebaseNote(pd.Body, res.Result)
-	if gitops.RebaseInProgress(s.Workspace) {
-		stillConflicted, err := m.continueRebase(s)
+	if gitops.RebaseInProgress(ctx, s.Workspace) {
+		stillConflicted, err := m.continueRebase(ctx, s)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return giveUp(err.Error())
 		}
 		if stillConflicted {
 			if pd.ConflictTurns >= maxConflictTurns {
 				return giveUp(conflictBudgetSpent(pd))
 			}
-			if err := m.scheduleConflictTurn(s, pd); !errors.Is(err, errRebaseAwaitingAgent) {
+			if err := m.scheduleConflictTurn(ctx, s, pd); !errors.Is(err, errRebaseAwaitingAgent) {
 				return err
 			}
 			return nil
 		}
 	}
-	if err := m.finishRebase(s, pd); err != nil {
+	if err := m.finishRebase(ctx, s, pd); err != nil {
 		return err
 	}
 	s.PendingAgentRun = nil
@@ -239,8 +245,8 @@ func (m *Manager) completeRebaseTurn(ctx context.Context, prov hosting.Provider,
 // stillConflicted when the agent left markers in place (git would commit them
 // as they are) or the rebase stops on a later commit; err is a failure of the
 // rebase itself.
-func (m *Manager) continueRebase(s session.Session) (stillConflicted bool, err error) {
-	conflicted, err := gitops.ConflictedFiles(s.Workspace)
+func (m *Manager) continueRebase(ctx context.Context, s session.Session) (stillConflicted bool, err error) {
+	conflicted, err := gitops.ConflictedFiles(ctx, s.Workspace)
 	if err != nil {
 		return false, fmt.Errorf("list conflicts: %w", err)
 	}
@@ -252,7 +258,7 @@ func (m *Manager) continueRebase(s session.Session) (stillConflicted bool, err e
 		log.Printf("session %s: agent left conflict markers in %s", s.ID, strings.Join(unresolved, ", "))
 		return true, nil
 	}
-	stillConflicted, err = gitops.ContinueRebase(s.Workspace)
+	stillConflicted, err = gitops.ContinueRebase(ctx, s.Workspace)
 	if err != nil {
 		return false, fmt.Errorf("continue rebase: %s", gitops.RedactToken(err.Error()))
 	}
@@ -268,10 +274,10 @@ func (m *Manager) continueRebase(s session.Session) (stillConflicted bool, err e
 // own rebased commit is filtered out of that by committer name. A delivery
 // from before the base head was recorded falls back to the rebased head,
 // forgoing that review.
-func (m *Manager) finishRebase(s session.Session, pending *session.PendingDelivery) error {
+func (m *Manager) finishRebase(ctx context.Context, s session.Session, pending *session.PendingDelivery) error {
 	cursor := pending.BaseHeadSHA
 	if cursor == "" {
-		head, err := gitops.HeadSHA(s.Workspace)
+		head, err := gitops.HeadSHA(ctx, s.Workspace)
 		if err != nil {
 			return err
 		}

@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"log"
 	"os"
 	"path/filepath"
@@ -15,11 +16,11 @@ import (
 // pushing.
 
 // push refreshes the remote URL (in case the provider token rotated) and pushes.
-func (m *Manager) push(prov hosting.Provider, s session.Session) error {
-	if err := gitops.SetRemote(s.Workspace, prov.CloneURL(s.Owner, s.Repo)); err != nil {
+func (m *Manager) push(ctx context.Context, prov hosting.Provider, s session.Session) error {
+	if err := gitops.SetRemote(ctx, s.Workspace, prov.CloneURL(s.Owner, s.Repo)); err != nil {
 		return err
 	}
-	return gitops.Push(s.Workspace, s.Branch)
+	return gitops.Push(ctx, s.Workspace, s.Branch)
 }
 
 // stripRemoteToken swaps the workspace's tokenized remote for the plain clone
@@ -27,8 +28,8 @@ func (m *Manager) push(prov hosting.Provider, s session.Session) error {
 // comments, issue bodies), so the token must not sit in .git/config where a
 // prompt-injected instruction could read it. The full branch history is
 // already local, and push re-embeds the token when it's needed.
-func stripRemoteToken(prov hosting.Provider, s session.Session) error {
-	return gitops.SetRemote(s.Workspace, prov.PlainCloneURL(s.Owner, s.Repo))
+func stripRemoteToken(ctx context.Context, prov hosting.Provider, s session.Session) error {
+	return gitops.SetRemote(ctx, s.Workspace, prov.PlainCloneURL(s.Owner, s.Repo))
 }
 
 // clearWorkspace removes any leftover clone and ensures the workspaces parent
@@ -43,11 +44,11 @@ func clearWorkspace(s session.Session) error {
 
 // freshWorkspace resets the session's workspace to a fresh clone of branch
 // ("" = the provider's default branch).
-func freshWorkspace(prov hosting.Provider, s session.Session, branch string) error {
+func freshWorkspace(ctx context.Context, prov hosting.Provider, s session.Session, branch string) error {
 	if err := clearWorkspace(s); err != nil {
 		return err
 	}
-	return gitops.Clone(prov.CloneURL(s.Owner, s.Repo), s.Workspace, branch)
+	return gitops.Clone(ctx, prov.CloneURL(s.Owner, s.Repo), s.Workspace, branch)
 }
 
 // commitIfDirty stages and commits any uncommitted workspace changes, then
@@ -58,17 +59,17 @@ func freshWorkspace(prov hosting.Provider, s session.Session, branch string) err
 // previously ignored AheadCount failures, this is an intentional behavior
 // alignment with the initial/issue paths — a persistent failure retries until
 // MaxConsecutiveErrors rather than limping with an unpushed commit.
-func commitIfDirty(workdir, message, baseRef string) (ahead int, err error) {
-	changed, err := gitops.HasChanges(workdir)
+func commitIfDirty(ctx context.Context, workdir, message, baseRef string) (ahead int, err error) {
+	changed, err := gitops.HasChanges(ctx, workdir)
 	if err != nil {
 		return 0, err
 	}
 	if changed {
-		if err := gitops.CommitAll(workdir, message); err != nil {
+		if err := gitops.CommitAll(ctx, workdir, message); err != nil {
 			return 0, err
 		}
 	}
-	return gitops.AheadCount(workdir, baseRef)
+	return gitops.AheadCount(ctx, workdir, baseRef)
 }
 
 // releaseWorkspace deletes the clone; it is recreated on demand for the next

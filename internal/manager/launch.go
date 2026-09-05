@@ -12,52 +12,93 @@ import (
 // per session and gated per agent, with one error policy for tasks that give
 // up.
 
-// launch runs task(id) in a goroutine when a concurrency slot is free for the
-// session's agent, the agent is not paused for a usage limit, and the session
-// isn't already launched. Otherwise it does nothing: the session stays pending
-// and the poll loop relaunches it once a slot frees or the pause lifts. A
-// non-nil ready filter can veto the launch based on the loaded session. When
-// gated is false the agent gate is bypassed — only the inflight dedup applies —
-// for tasks that don't consume coding-agent quota or concurrency.
-func (m *Manager) launch(id string, gated bool, ready func(session.Session) bool, task func(string)) {
-	s, ok, err := m.store.Get(id)
-	if err != nil || !ok {
+// runningTask owns cancellation and workspace cleanup until its worker exits.
+type runningTask struct {
+	cancel  context.CancelFunc
+	cleanup bool
+}
+
+// launch admits an expected action under the session's inflight lock. It
+// revalidates immediately before dispatch, so every task has the same guard.
+func (m *Manager) launch(id string, action sessionAction, task func(context.Context, session.Session)) {
+	m.inflightMu.Lock()
+	if m.ctx.Err() != nil || m.stopping || m.inflight[id] != nil {
+		m.inflightMu.Unlock()
 		return
 	}
-	if ready != nil && !ready(s) {
+	s, ok, err := m.store.Get(id)
+	if err != nil || !ok || !action.ready(s) {
+		m.inflightMu.Unlock()
 		return
 	}
 	var g *gate
-	if gated {
+	if action != actionDeliver {
 		g = m.sessionGate(s)
-	}
-	m.inflightMu.Lock()
-	if m.inflight[id] {
-		m.inflightMu.Unlock()
-		return
 	}
 	if g != nil && !g.acquire() {
 		m.inflightMu.Unlock()
 		return
 	}
-	m.inflight[id] = true
+	ctx, cancel := context.WithCancel(m.ctx)
+	running := &runningTask{cancel: cancel}
+	m.inflight[id] = running
+	m.tasks.Add(1)
 	m.inflightMu.Unlock()
 	go func() {
+		defer m.tasks.Done()
 		defer func() {
+			cancel()
 			if g != nil {
 				g.release()
 			}
 			m.inflightMu.Lock()
+			// Keep admission locked until terminal cleanup finishes.
+			if running.cleanup {
+				m.releaseWorkspace(s)
+			}
 			delete(m.inflight, id)
-			relaunchFresh := m.relaunchFresh[id]
+			relaunch := m.relaunchFresh[id]
 			delete(m.relaunchFresh, id)
 			m.inflightMu.Unlock()
-			if relaunchFresh {
+			if relaunch {
 				m.startFreshSession(id)
 			}
 		}()
-		task(id)
+		current, ok, err := m.store.Get(id)
+		if err != nil || !ok || !action.ready(current) || ctx.Err() != nil {
+			return
+		}
+		task(ctx, current)
 	}()
+}
+
+// Shutdown stops admission and cancels owned tasks, then waits for their
+// checkpoints and process cleanup before the caller closes persistence.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.inflightMu.Lock()
+	m.stopping = true
+	m.cancel()
+	m.inflightMu.Unlock()
+	done := make(chan struct{})
+	go func() { m.tasks.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// releaseWhenIdle prevents a close from deleting an active agent's workspace.
+func (m *Manager) releaseWhenIdle(s session.Session) {
+	m.inflightMu.Lock()
+	defer m.inflightMu.Unlock()
+	if task := m.inflight[s.ID]; task != nil {
+		task.cleanup = true
+		task.cancel()
+		return
+	}
+	m.releaseWorkspace(s)
 }
 
 // startFreshSession starts the initial action for a just-reassigned session.
@@ -82,6 +123,17 @@ func (m *Manager) startFreshSession(id string) {
 // session outright. kind names the task in logs; eventTitle heads the
 // notification when the session gives up.
 func (m *Manager) failTask(ctx context.Context, id, kind, eventTitle string, err error) {
+	s, ok, getErr := m.store.Get(id)
+	if getErr != nil || !ok {
+		return
+	}
+	m.handleTaskError(ctx, s, countFailures, kind, eventTitle, err)
+}
+
+func (m *Manager) countTaskFailure(ctx context.Context, id, kind, eventTitle string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
 	gaveUp := false
 	updated, _ := m.updateUnlessTerminal(id, func(s *session.Session) {
 		s.ConsecutiveErrors++

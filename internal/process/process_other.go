@@ -1,20 +1,24 @@
 //go:build !unix
 
-package agent
+package process
 
 import "os/exec"
 
 // Process groups are a POSIX facility. Elsewhere cancellation reaches the CLI
 // process only, and whatever it spawned is left to the operating system —
-// runCLI's WaitDelay still bounds how long a leftover process can hold the
+// exec.Cmd's WaitDelay still bounds how long a leftover process can hold the
 // turn open.
-func setProcessGroup(*exec.Cmd) {}
+func SetGroup(*exec.Cmd) {}
 
-func interruptTree(cmd *exec.Cmd) error {
+func Interrupt(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
 		return nil
 	}
 	return cmd.Process.Kill()
 }
 
-func killTree(*exec.Cmd) {}
+func Kill(cmd *exec.Cmd) {
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}

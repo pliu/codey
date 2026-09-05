@@ -15,27 +15,18 @@ import (
 	"github.com/pliu/codey/internal/gitops"
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/session"
+	"github.com/pliu/codey/internal/store"
 )
 
 // startReview launches the one-shot review task for a pending review session.
 func (m *Manager) startReview(id string) {
-	m.launch(id, true, func(s session.Session) bool {
-		return s.Mode == session.ModeReview && s.Status == session.StatusWorking
-	}, m.runReviewTask)
+	m.launch(id, actionRunReview, m.runReviewTask)
 }
 
-func (m *Manager) runReviewTask(id string) {
-	ctx := context.Background()
+func (m *Manager) runReviewTask(ctx context.Context, s session.Session) {
+	id := s.ID
 	fail := func(err error) { m.failTask(ctx, id, "PR review", "PR review failed", err) }
 
-	s, ok, err := m.store.Get(id)
-	if err != nil {
-		fail(err)
-		return
-	}
-	if !ok || s.Mode != session.ModeReview {
-		return
-	}
 	prov, err := m.provider(s)
 	if err != nil {
 		fail(err)
@@ -64,7 +55,7 @@ func (m *Manager) runReviewTask(id string) {
 		fail(err)
 		return
 	}
-	if err := gitops.ClonePullRequest(prov.CloneURL(s.Owner, s.Repo), s.Workspace, s.PRNumber); err != nil {
+	if err := gitops.ClonePullRequest(ctx, prov.CloneURL(s.Owner, s.Repo), s.Workspace, s.PRNumber); err != nil {
 		fail(err)
 		return
 	}
@@ -80,12 +71,12 @@ func (m *Manager) runReviewTask(id string) {
 	}
 	conv.Feedback = withoutReviewTriggers(conv.Feedback, m.cfg.PRReviewTrigger)
 	prompt := reviewPrompt(s, conv, m.linkedIssues(ctx, prov, s, conv.Body))
-	res, _, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "review", prompt, "", session.PendingAgentRun{
+	res, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "review", prompt, "", session.PendingAgentRun{
 		Kind: session.PendingAgentReview, OriginalPrompt: prompt, HeadSHA: headSHA,
 	})
 	if err != nil {
-		if le := agent.AsLimit(err); le != nil {
-			m.handleAgentLimit(le, s, startupLimit)
+		if classifyTurnError(err) == turnLimited {
+			m.handleAgentLimit(agent.AsLimit(err), s, startupLimit)
 			return
 		}
 		fail(err)
@@ -435,7 +426,7 @@ func (m *Manager) createReview(ctx context.Context, req reviewRequest) (session.
 	s.ReviewTriggerCommentID = req.triggerCommentID
 	s.LastHeadSHA = headSHA
 	if err := m.store.Put(s); err != nil {
-		if isDuplicateClaim(err) {
+		if errors.Is(err, store.ErrClaimConflict) {
 			return session.Session{}, errTriggerClaimed
 		}
 		return session.Session{}, err
@@ -461,8 +452,6 @@ func prURLFor(prov hosting.Provider, owner, repo string, number int) string {
 }
 
 type structuredReview struct {
-	// Event is ignored: reviews are always submitted as COMMENT.
-	Event    string                    `json:"event"`
 	Summary  string                    `json:"summary"`
 	Comments []structuredReviewComment `json:"comments"`
 }
@@ -488,8 +477,6 @@ func parseReviewResult(raw string) (session.Review, error) {
 		}
 	}
 	var r session.Review
-	// Reviews are always comments — never approve or request changes.
-	r.Event = "COMMENT"
 	r.Body = strings.TrimSpace(sr.Summary)
 	for _, c := range sr.Comments {
 		r.Comments = append(r.Comments, session.ReviewComment{
@@ -532,8 +519,6 @@ func embeddedStructuredReview(raw string) (structuredReview, bool) {
 }
 
 func validateReview(r session.Review, diffLines map[string]map[int]bool) session.Review {
-	// Reviews are always comments — never approve or request changes.
-	r.Event = "COMMENT"
 	if strings.TrimSpace(r.Body) == "" {
 		r.Body = "Codey reviewed this pull request."
 	}

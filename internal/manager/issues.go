@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/pliu/codey/internal/gitops"
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/session"
+	"github.com/pliu/codey/internal/store"
 )
 
 // createIssueSession atomically claims a labeled issue. claimed is false when
@@ -36,7 +38,7 @@ func (m *Manager) createIssueSession(prov hosting.Provider, iss session.Issue) (
 	s.IssueNumber = iss.Number
 	s.IssueURL = iss.HTMLURL
 	if err := m.store.Put(s); err != nil {
-		if isDuplicateClaim(err) {
+		if errors.Is(err, store.ErrClaimConflict) {
 			return session.Session{}, false, nil
 		}
 		return session.Session{}, false, err
@@ -91,23 +93,23 @@ func (m *Manager) issueAgentDirective(body string) (agentName, remaining string)
 // the base branch, which is only known after the clone resolves the
 // repository's default branch.
 func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s session.Session, buildPrompt func(session.Session) string, handled []session.Feedback) (bool, error) {
-	if err := freshWorkspace(prov, s, s.BaseBranch); err != nil {
+	if err := freshWorkspace(ctx, prov, s, s.BaseBranch); err != nil {
 		return false, err
 	}
 	if s.BaseBranch == "" {
-		base, err := gitops.CurrentBranch(s.Workspace)
+		base, err := gitops.CurrentBranch(ctx, s.Workspace)
 		if err != nil {
 			return false, err
 		}
 		s.BaseBranch = base
 		m.updateBestEffort(s.ID, "record base branch", func(x *session.Session) { x.BaseBranch = base })
 	}
-	if err := gitops.CreateBranch(s.Workspace, s.Branch); err != nil {
+	if err := gitops.CreateBranch(ctx, s.Workspace, s.Branch); err != nil {
 		return false, err
 	}
 	prompt := buildPrompt(s)
 	lastCheckedAt := lastCheckedAfterFeedback(s.LastCheckedAt, handled)
-	res, _, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "issue", prompt, s.AgentSessionID, session.PendingAgentRun{
+	res, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "issue", prompt, s.AgentSessionID, session.PendingAgentRun{
 		Kind:           session.PendingAgentIssue,
 		OriginalPrompt: prompt,
 		WatchDriven:    handled != nil,
@@ -121,7 +123,7 @@ func (m *Manager) handleIssueTurn(ctx context.Context, prov hosting.Provider, s 
 
 func (m *Manager) completeIssueTurn(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result, lastCheckedAt time.Time) error {
 	title := issueChangeTitle(s)
-	ahead, err := commitIfDirty(s.Workspace, title, "origin/"+s.BaseBranch)
+	ahead, err := commitIfDirty(ctx, s.Workspace, title, "origin/"+s.BaseBranch)
 	if err != nil {
 		return err
 	}
@@ -199,7 +201,11 @@ func (m *Manager) checkIssue(ctx context.Context, s session.Session) error {
 	// work unit: a full slot or usage-limit pause makes this a no-op and the
 	// same answers are rediscovered on a later poll (the comment cursor only
 	// advances on success).
-	m.launch(s.ID, true, isWatching, func(string) {
+	observed := s
+	m.launch(s.ID, actionWatchIssue, func(ctx context.Context, s session.Session) {
+		if s.LastCheckedAt != observed.LastCheckedAt {
+			return
+		}
 		m.runIssueTurnTask(ctx, prov, s, answers)
 	})
 	return nil

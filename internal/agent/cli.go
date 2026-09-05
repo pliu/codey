@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/pliu/codey/internal/process"
 	"github.com/pliu/codey/internal/textutil"
 )
 
@@ -60,8 +61,8 @@ func runCLI(ctx context.Context, workdir, name string, args ...string) (stdout, 
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = workdir
 	cmd.Env = agentEnv()
-	setProcessGroup(cmd)
-	cmd.Cancel = func() error { return interruptTree(cmd) }
+	process.SetGroup(cmd)
+	cmd.Cancel = func() error { return process.Interrupt(cmd) }
 	cmd.WaitDelay = cliWaitDelay
 
 	var stdoutBuffer, stderrBuffer bytes.Buffer
@@ -71,7 +72,7 @@ func runCLI(ctx context.Context, workdir, name string, args ...string) (stdout, 
 		return nil, nil, err
 	}
 	err = cmd.Wait()
-	killTree(cmd)
+	process.Kill(cmd)
 	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
 		// The CLI itself ran to completion and everything it wrote is in the
 		// buffers; the wait was only held up by a process it left behind,

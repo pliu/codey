@@ -1,10 +1,12 @@
 package gitops
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestRedactToken(t *testing.T) {
@@ -109,86 +111,86 @@ func TestClassifyPushError(t *testing.T) {
 func TestWorkflow(t *testing.T) {
 	dir := t.TempDir()
 	origin := filepath.Join(dir, "origin.git")
-	if _, err := run("", "init", "--bare", origin); err != nil {
+	if _, err := run(context.Background(), "", "init", "--bare", origin); err != nil {
 		t.Fatalf("init bare: %v", err)
 	}
-	if empty, err := RemoteIsEmpty(origin); err != nil || !empty {
+	if empty, err := RemoteIsEmpty(context.Background(), origin); err != nil || !empty {
 		t.Fatalf("RemoteIsEmpty before initialization = %v, %v; want true, nil", empty, err)
 	}
 
 	// Clone the empty repo and initialize main (the new-repo bootstrap path).
 	ws := filepath.Join(dir, "ws")
-	if err := Clone(origin, ws, ""); err != nil {
+	if err := Clone(context.Background(), origin, ws, ""); err != nil {
 		t.Fatalf("clone empty: %v", err)
 	}
-	if RefExists(ws, "origin/main") {
+	if RefExists(context.Background(), ws, "origin/main") {
 		t.Fatal("origin/main should not exist yet")
 	}
-	if err := CheckoutB(ws, "main"); err != nil {
+	if err := CheckoutB(context.Background(), ws, "main"); err != nil {
 		t.Fatalf("checkout -B main on unborn branch: %v", err)
 	}
-	if err := CommitEmpty(ws, "Initialize repository"); err != nil {
+	if err := CommitEmpty(context.Background(), ws, "Initialize repository"); err != nil {
 		t.Fatalf("empty commit: %v", err)
 	}
-	if err := Push(ws, "main"); err != nil {
+	if err := Push(context.Background(), ws, "main"); err != nil {
 		t.Fatalf("push main: %v", err)
 	}
-	if !RefExists(ws, "origin/main") {
+	if !RefExists(context.Background(), ws, "origin/main") {
 		t.Fatal("origin/main should exist after push")
 	}
-	if empty, err := RemoteIsEmpty(origin); err != nil || empty {
+	if empty, err := RemoteIsEmpty(context.Background(), origin); err != nil || empty {
 		t.Fatalf("RemoteIsEmpty after initialization = %v, %v; want false, nil", empty, err)
 	}
 
 	// Feature branch with a real change (the implement path).
-	if err := CreateBranch(ws, "codey/test"); err != nil {
+	if err := CreateBranch(context.Background(), ws, "codey/test"); err != nil {
 		t.Fatalf("create branch: %v", err)
 	}
-	if changed, err := HasChanges(ws); err != nil || changed {
+	if changed, err := HasChanges(context.Background(), ws); err != nil || changed {
 		t.Fatalf("HasChanges on clean tree = %v, %v", changed, err)
 	}
 	if err := os.WriteFile(filepath.Join(ws, "feature.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if changed, _ := HasChanges(ws); !changed {
+	if changed, _ := HasChanges(context.Background(), ws); !changed {
 		t.Fatal("HasChanges should detect the new file")
 	}
-	if err := CommitAll(ws, "Add feature"); err != nil {
+	if err := CommitAll(context.Background(), ws, "Add feature"); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if changed, _ := HasChanges(ws); changed {
+	if changed, _ := HasChanges(context.Background(), ws); changed {
 		t.Fatal("tree should be clean after commit")
 	}
-	ahead, err := AheadCount(ws, "origin/main")
+	ahead, err := AheadCount(context.Background(), ws, "origin/main")
 	if err != nil || ahead != 1 {
 		t.Fatalf("AheadCount = %d, %v, want 1", ahead, err)
 	}
-	sha, err := HeadSHA(ws)
+	sha, err := HeadSHA(context.Background(), ws)
 	if err != nil || len(sha) != 40 {
 		t.Fatalf("HeadSHA = %q, %v", sha, err)
 	}
-	if err := SetRemote(ws, origin); err != nil {
+	if err := SetRemote(context.Background(), ws, origin); err != nil {
 		t.Fatalf("set remote: %v", err)
 	}
-	if err := Push(ws, "codey/test"); err != nil {
+	if err := Push(context.Background(), ws, "codey/test"); err != nil {
 		t.Fatalf("push branch: %v", err)
 	}
 
 	// Verify from a fresh clone of the branch (the work-unit reopen path).
 	ws2 := filepath.Join(dir, "ws2")
-	if err := Clone(origin, ws2, "codey/test"); err != nil {
+	if err := Clone(context.Background(), origin, ws2, "codey/test"); err != nil {
 		t.Fatalf("clone branch: %v", err)
 	}
-	if b, _ := CurrentBranch(ws2); b != "codey/test" {
+	if b, _ := CurrentBranch(context.Background(), ws2); b != "codey/test" {
 		t.Fatalf("CurrentBranch = %q", b)
 	}
-	if sha2, _ := HeadSHA(ws2); sha2 != sha {
+	if sha2, _ := HeadSHA(context.Background(), ws2); sha2 != sha {
 		t.Fatalf("pushed sha mismatch: %s != %s", sha2, sha)
 	}
 	if _, err := os.Stat(filepath.Join(ws2, "feature.txt")); err != nil {
 		t.Fatalf("feature.txt missing in fresh clone: %v", err)
 	}
-	if err := Checkout(ws2, "main"); err != nil {
+	if err := Checkout(context.Background(), ws2, "main"); err != nil {
 		t.Fatalf("checkout main: %v", err)
 	}
 }
@@ -201,34 +203,34 @@ func rebaseFixture(t *testing.T, file, theirFile string) (ws string) {
 	t.Helper()
 	dir := t.TempDir()
 	origin := filepath.Join(dir, "origin.git")
-	if _, err := run("", "init", "--bare", origin); err != nil {
+	if _, err := run(context.Background(), "", "init", "--bare", origin); err != nil {
 		t.Fatal(err)
 	}
 	seed := filepath.Join(dir, "seed")
-	if err := Clone(origin, seed, ""); err != nil {
+	if err := Clone(context.Background(), origin, seed, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckoutB(seed, "feature"); err != nil {
+	if err := CheckoutB(context.Background(), seed, "feature"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(seed, "shared.txt"), []byte("base\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := CommitAll(seed, "seed"); err != nil {
+	if err := CommitAll(context.Background(), seed, "seed"); err != nil {
 		t.Fatal(err)
 	}
-	if err := Push(seed, "feature"); err != nil {
+	if err := Push(context.Background(), seed, "feature"); err != nil {
 		t.Fatal(err)
 	}
 
 	ws = filepath.Join(dir, "ws")
-	if err := Clone(origin, ws, "feature"); err != nil {
+	if err := Clone(context.Background(), origin, ws, "feature"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(ws, file), []byte("codey\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := CommitAll(ws, "codey change"); err != nil {
+	if err := CommitAll(context.Background(), ws, "codey change"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -236,13 +238,13 @@ func rebaseFixture(t *testing.T, file, theirFile string) (ws string) {
 	if err := os.WriteFile(filepath.Join(seed, theirFile), []byte("theirs\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := run(seed, "add", "-A"); err != nil {
+	if _, err := run(context.Background(), seed, "add", "-A"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := run(seed, "-c", "user.name=Bob", "-c", "user.email=bob@example.com", "commit", "-m", "their change"); err != nil {
+	if _, err := run(context.Background(), seed, "-c", "user.name=Bob", "-c", "user.email=bob@example.com", "commit", "-m", "their change"); err != nil {
 		t.Fatal(err)
 	}
-	if err := Push(seed, "feature"); err != nil {
+	if err := Push(context.Background(), seed, "feature"); err != nil {
 		t.Fatal(err)
 	}
 	return ws
@@ -250,46 +252,46 @@ func rebaseFixture(t *testing.T, file, theirFile string) (ws string) {
 
 func TestRebaseOntoMovedBranchCleanly(t *testing.T) {
 	ws := rebaseFixture(t, "mine.txt", "theirs.txt")
-	err := Push(ws, "feature")
+	err := Push(context.Background(), ws, "feature")
 	if !IsNonFastForward(err) || ClassifyPushError(err) != PushErrorNonRetryable {
 		t.Fatalf("push onto a moved branch should be a non-fast-forward rejection, got %v", err)
 	}
-	if err := Fetch(ws); err != nil {
+	if err := Fetch(context.Background(), ws); err != nil {
 		t.Fatal(err)
 	}
-	conflicted, err := Rebase(ws, "origin/feature")
+	conflicted, err := Rebase(context.Background(), ws, "origin/feature")
 	if err != nil || conflicted {
 		t.Fatalf("rebase = (conflicted=%v, %v), want clean", conflicted, err)
 	}
-	if RebaseInProgress(ws) {
+	if RebaseInProgress(context.Background(), ws) {
 		t.Fatal("a clean rebase must not leave the workspace mid-rebase")
 	}
-	if err := Push(ws, "feature"); err != nil {
+	if err := Push(context.Background(), ws, "feature"); err != nil {
 		t.Fatalf("push after rebase: %v", err)
 	}
 	// The rebased commit is still codey's: it is filtered out of external
 	// commits by committer name when it comes back off the PR.
-	if out, _ := run(ws, "log", "-1", "--format=%cn"); out != CommitterName {
+	if out, _ := run(context.Background(), ws, "log", "-1", "--format=%cn"); out != CommitterName {
 		t.Fatalf("rebased commit committer = %q, want %q", out, CommitterName)
 	}
-	if ahead, err := AheadCount(ws, "origin/feature"); err != nil || ahead != 0 {
+	if ahead, err := AheadCount(context.Background(), ws, "origin/feature"); err != nil || ahead != 0 {
 		t.Fatalf("after push, ahead = %d, %v; want 0", ahead, err)
 	}
 }
 
 func TestRebaseConflictResolveAndContinue(t *testing.T) {
 	ws := rebaseFixture(t, "shared.txt", "shared.txt")
-	if err := Fetch(ws); err != nil {
+	if err := Fetch(context.Background(), ws); err != nil {
 		t.Fatal(err)
 	}
-	conflicted, err := Rebase(ws, "origin/feature")
+	conflicted, err := Rebase(context.Background(), ws, "origin/feature")
 	if err != nil || !conflicted {
 		t.Fatalf("rebase = (conflicted=%v, %v), want a conflict", conflicted, err)
 	}
-	if !RebaseInProgress(ws) {
+	if !RebaseInProgress(context.Background(), ws) {
 		t.Fatal("a conflicted rebase must leave the workspace mid-rebase")
 	}
-	files, err := ConflictedFiles(ws)
+	files, err := ConflictedFiles(context.Background(), ws)
 	if err != nil || len(files) != 1 || files[0] != "shared.txt" {
 		t.Fatalf("ConflictedFiles = %v, %v; want [shared.txt]", files, err)
 	}
@@ -297,54 +299,72 @@ func TestRebaseConflictResolveAndContinue(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, "shared.txt"), []byte("theirs\ncodey\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	conflicted, err = ContinueRebase(ws)
+	conflicted, err = ContinueRebase(context.Background(), ws)
 	if err != nil || conflicted {
 		t.Fatalf("ContinueRebase = (conflicted=%v, %v), want finished", conflicted, err)
 	}
-	if RebaseInProgress(ws) {
+	if RebaseInProgress(context.Background(), ws) {
 		t.Fatal("rebase should be finished")
 	}
-	if err := Push(ws, "feature"); err != nil {
+	if err := Push(context.Background(), ws, "feature"); err != nil {
 		t.Fatalf("push after resolution: %v", err)
 	}
-	if out, _ := run(ws, "log", "-1", "--format=%cn %s"); out != CommitterName+" codey change" {
+	if out, _ := run(context.Background(), ws, "log", "-1", "--format=%cn %s"); out != CommitterName+" codey change" {
 		t.Fatalf("rebased commit = %q", out)
 	}
 }
 
 func TestRebaseConflictResolvedAsTheirsSkipsEmptyCommit(t *testing.T) {
 	ws := rebaseFixture(t, "shared.txt", "shared.txt")
-	if err := Fetch(ws); err != nil {
+	if err := Fetch(context.Background(), ws); err != nil {
 		t.Fatal(err)
 	}
-	if conflicted, err := Rebase(ws, "origin/feature"); err != nil || !conflicted {
+	if conflicted, err := Rebase(context.Background(), ws, "origin/feature"); err != nil || !conflicted {
 		t.Fatalf("rebase = (conflicted=%v, %v), want a conflict", conflicted, err)
 	}
 	// Resolving in favor of the incoming change leaves codey's commit empty.
 	if err := os.WriteFile(filepath.Join(ws, "shared.txt"), []byte("theirs\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if conflicted, err := ContinueRebase(ws); err != nil || conflicted {
+	if conflicted, err := ContinueRebase(context.Background(), ws); err != nil || conflicted {
 		t.Fatalf("ContinueRebase = (conflicted=%v, %v), want finished", conflicted, err)
 	}
-	if ahead, err := AheadCount(ws, "origin/feature"); err != nil || ahead != 0 {
+	if ahead, err := AheadCount(context.Background(), ws, "origin/feature"); err != nil || ahead != 0 {
 		t.Fatalf("an emptied commit should be dropped: ahead = %d, %v", ahead, err)
 	}
 }
 
 func TestAbortRebaseRestoresWorkspace(t *testing.T) {
 	ws := rebaseFixture(t, "shared.txt", "shared.txt")
-	before, _ := HeadSHA(ws)
-	if err := Fetch(ws); err != nil {
+	before, _ := HeadSHA(context.Background(), ws)
+	if err := Fetch(context.Background(), ws); err != nil {
 		t.Fatal(err)
 	}
-	if conflicted, err := Rebase(ws, "origin/feature"); err != nil || !conflicted {
+	if conflicted, err := Rebase(context.Background(), ws, "origin/feature"); err != nil || !conflicted {
 		t.Fatalf("rebase = (conflicted=%v, %v), want a conflict", conflicted, err)
 	}
-	if err := AbortRebase(ws); err != nil {
+	if err := AbortRebase(context.Background(), ws); err != nil {
 		t.Fatal(err)
 	}
-	if after, _ := HeadSHA(ws); after != before || RebaseInProgress(ws) {
-		t.Fatalf("abort should restore HEAD %s, got %s (in progress: %v)", before, after, RebaseInProgress(ws))
+	if after, _ := HeadSHA(context.Background(), ws); after != before || RebaseInProgress(context.Background(), ws) {
+		t.Fatalf("abort should restore HEAD %s, got %s (in progress: %v)", before, after, RebaseInProgress(context.Background(), ws))
+	}
+}
+
+func TestGitCommandHonorsCancellation(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\nsleep 30\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := run(ctx, "", "fetch")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancellation=%v", err)
+	}
+	if time.Since(started) > 2*time.Second {
+		t.Fatal("Git descendants kept the command running after cancellation")
 	}
 }

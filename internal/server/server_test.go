@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,7 +34,7 @@ func newTestServer(t *testing.T) (http.Handler, store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := manager.New(st, hosting.NewRegistry(hosting.NewGitHub("dummy")), agents, nil, manager.Config{
+	m := manager.New(context.Background(), st, hosting.NewRegistry(hosting.NewGitHub("dummy")), agents, nil, manager.Config{
 		WorkspaceDir: filepath.Join(t.TempDir(), "workspaces"), AgentTimeout: time.Minute, MaxConsecutiveErrors: 3,
 	})
 	return New(m, st), st
@@ -157,19 +158,37 @@ func TestSessionResponsesUseAgentRunsAndDerivedTotals(t *testing.T) {
 	if strings.Contains(w.Body.String(), `"interactions"`) {
 		t.Fatalf("response still contains interactions: %s", w.Body.String())
 	}
-	var got sessionResponse
+	var got session.Summary
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got.AgentRuns) != 2 || got.AgentRuns[0].Output != "first output" || got.AgentRuns[1].Error != "invalid output" {
-		t.Fatalf("agent runs = %+v", got.AgentRuns)
+	if got.AgentRunCount != 2 {
+		t.Fatalf("run count = %d", got.AgentRunCount)
+	}
+	if strings.Contains(w.Body.String(), "first output") || strings.Contains(w.Body.String(), "agent_runs") {
+		t.Fatal("summary returned run payloads")
+	}
+	pageResponse := do(t, h, "GET", "/api/sessions/runs/runs?limit=1", "")
+	var page session.AgentRunPage
+	if err := json.Unmarshal(pageResponse.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.AgentRuns) != 1 || page.AgentRuns[0].Output != "first output" || !page.HasMore {
+		t.Fatalf("first page=%+v", page)
+	}
+	pageResponse = do(t, h, "GET", fmt.Sprintf("/api/sessions/runs/runs?limit=1&after_id=%d", page.NextAfterID), "")
+	if err := json.Unmarshal(pageResponse.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.AgentRuns) != 1 || page.AgentRuns[0].Error != "invalid output" || page.HasMore {
+		t.Fatalf("second page=%+v", page)
 	}
 	if math.Abs(got.TotalCostUSD-0.3) > 0.000001 || got.TotalTimeSeconds != 5 {
 		t.Fatalf("derived totals = cost %.6f, time %.6f", got.TotalCostUSD, got.TotalTimeSeconds)
 	}
 
 	w = do(t, h, "GET", "/api/sessions", "")
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"agent_runs"`) || !strings.Contains(w.Body.String(), `"failed prompt"`) {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"agent_run_count":2`) || strings.Contains(w.Body.String(), `"failed prompt"`) {
 		t.Fatalf("list response = %d: %s", w.Code, w.Body.String())
 	}
 }
@@ -268,6 +287,34 @@ func TestServesWebUI(t *testing.T) {
 	} {
 		if !strings.Contains(w.Body.String(), want) {
 			t.Fatalf("web UI missing %q", want)
+		}
+	}
+}
+
+func TestRunPaginationValidation(t *testing.T) {
+	h, st := newTestServer(t)
+	if err := st.Put(session.Session{ID: "s", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"limit=0", "limit=101", "limit=bad", "after_id=-1", "after_id=bad"} {
+		if w := do(t, h, "GET", "/api/sessions/s/runs?"+query, ""); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: status=%d", query, w.Code)
+		}
+	}
+	if w := do(t, h, "GET", "/api/sessions/missing/runs", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("missing status=%d", w.Code)
+	}
+}
+func TestSummaryDoesNotExposeCheckpointFields(t *testing.T) {
+	h, st := newTestServer(t)
+	s := session.Session{ID: "private", CreatedAt: time.Now(), Workspace: "secret-workspace", AgentResumeState: "secret-resume", PendingAgentRun: &session.PendingAgentRun{CompletedOutput: "secret-output"}, PendingDelivery: &session.PendingDelivery{Body: "secret-delivery"}}
+	if err := st.Put(s); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/sessions", "/api/sessions/private"} {
+		w := do(t, h, "GET", path, "")
+		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "secret-") || strings.Contains(w.Body.String(), "pending_") {
+			t.Fatalf("summary leaked internal state: %s", w.Body)
 		}
 	}
 }

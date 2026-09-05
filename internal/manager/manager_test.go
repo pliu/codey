@@ -355,7 +355,7 @@ func newTestManagerN(t *testing.T, fake *fakeProvider) (*Manager, store.Store, *
 	// Register stub agents so CreateSession validation passes; lifecycle tests
 	// drive behavior via runAgentOverride, the dispatch test via these fns.
 	agents := newAgentRegistry(t, &stubAgent{name: "claude"}, &stubAgent{name: "codex"})
-	m := New(st, hosting.NewRegistry(fake), agents, rec, cfg)
+	m := New(context.Background(), st, hosting.NewRegistry(fake), agents, rec, cfg)
 	// Make random agent selection deterministic: always pick the first available
 	// agent (claude, since Names() is sorted), so lifecycle tests that create a
 	// session without naming an agent run on claude.
@@ -526,7 +526,7 @@ func waitInitialIdle(t *testing.T, m *Manager, id string) {
 	waitCond(t, "initial task "+id+" to finish", func() bool {
 		m.inflightMu.Lock()
 		defer m.inflightMu.Unlock()
-		return !m.inflight[id]
+		return m.inflight[id] == nil
 	})
 }
 
@@ -830,7 +830,7 @@ func TestAgentTurnsSeeTokenFreeRemote(t *testing.T) {
 			t.Fatalf("agent turn %d saw remote %q, want credential-free %q", i, url, fake.plain)
 		}
 	}
-	// Pushes must still land: push() restores the credentialed URL.
+	// Pushes must still land: push(context.Background(), ) restores the credentialed URL.
 	if got := gitOut(t, fake.bare, "rev-parse", s.Branch); got != s2.LastHeadSHA {
 		t.Fatalf("pushed sha mismatch: origin=%s cursor=%s", got, s2.LastHeadSHA)
 	}
@@ -928,7 +928,7 @@ func TestRerunPropagatesResumeUpdateError(t *testing.T) {
 
 	failing := &failingUpdateStore{Store: st, err: fmt.Errorf("db down")}
 	agents := newAgentRegistry(t, &stubAgent{name: "claude"})
-	m := New(failing, hosting.NewRegistry(&fakeProvider{}), agents, nil, Config{
+	m := New(context.Background(), failing, hosting.NewRegistry(&fakeProvider{}), agents, nil, Config{
 		WorkspaceDir: filepath.Join(t.TempDir(), "workspaces"), AgentTimeout: time.Minute, MaxConsecutiveErrors: 3,
 	})
 

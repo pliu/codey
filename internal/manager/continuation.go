@@ -30,53 +30,47 @@ func continuationPrompt(pending session.PendingAgentRun) string {
 }
 
 // checkpointAgentRun records an interrupted turn — cut short by a usage limit
-// or by AgentTimeout — as a pending agent run, so the work is resumed from the
+// by AgentTimeout, or by shutdown — as a pending agent run, so work resumes from the
 // agent's own conversation instead of replayed from the top. It needs a
 // conversation to resume: without an ID (an agent that died before naming one)
 // there is nothing to point a checkpoint at, and the caller falls back to a
 // fresh run.
-func (m *Manager) checkpointAgentRun(s session.Session, pending session.PendingAgentRun, res *agent.Result, resumeID string) (bool, error) {
+func (m *Manager) checkpointAgentRun(s session.Session, pending session.PendingAgentRun, res *agent.Result, resumeID string) error {
 	agentSessionID := resumeID
 	if res != nil && res.SessionID != "" {
 		agentSessionID = res.SessionID
 	}
 	if agentSessionID == "" {
-		return false, nil
+		return nil
 	}
 	pending.AgentSessionID = agentSessionID
 	pending.PreviousAgentSessionID = s.AgentSessionID
+	if s.PendingAgentRun != nil {
+		pending.PreviousAgentSessionID = s.PendingAgentRun.PreviousAgentSessionID
+	}
 	updated, err := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 		x.AgentSessionID = agentSessionID
 		x.PendingAgentRun = &pending
 	})
 	if err != nil {
-		return false, err
+		return err
 	}
 	if !updated {
-		return false, fmt.Errorf("session %s no longer accepts an agent continuation", s.ID)
+		return fmt.Errorf("session %s no longer accepts an agent continuation", s.ID)
 	}
 	log.Printf("session %s: checkpointed interrupted %s run for agent session %s", s.ID, pending.Kind, agentSessionID)
-	return true, nil
+	return nil
 }
 
 func (m *Manager) startPendingAgentRun(id string) {
-	m.launch(id, true, func(s session.Session) bool {
-		return s.Status == session.StatusWorking && s.PendingAgentRun != nil
-	}, m.runPendingAgentTask)
+	m.launch(id, actionResumeAgent, m.runPendingAgentTask)
 }
 
-func (m *Manager) runPendingAgentTask(id string) {
-	ctx := context.Background()
+func (m *Manager) runPendingAgentTask(ctx context.Context, s session.Session) {
+	id := s.ID
 	fail := func(err error) { m.failTask(ctx, id, "agent continuation", "Agent continuation failed", err) }
-	s, ok, err := m.store.Get(id)
-	if err != nil {
-		fail(err)
-		return
-	}
-	if !ok || s.PendingAgentRun == nil {
-		return
-	}
 	pending := *s.PendingAgentRun
+
 	prov, err := m.provider(s)
 	if err != nil {
 		fail(err)
@@ -125,56 +119,21 @@ func (m *Manager) runPendingAgentTask(id string) {
 				return
 			}
 		}
-		res, err = m.runAgentTurn(ctx, prov, s, pending.Kind, prompt, pending.AgentSessionID)
+		res, _, err = m.runCheckpointableAgentTurn(ctx, prov, s, pending.Kind, prompt, pending.AgentSessionID, pending)
 		if err != nil {
-			if le := agent.AsLimit(err); le != nil {
-				if res != nil && res.SessionID != "" {
-					pending.AgentSessionID = res.SessionID
-					m.updateBestEffort(id, "record conversation of interrupted run", func(x *session.Session) {
-						x.AgentSessionID = res.SessionID
-						if x.PendingAgentRun != nil {
-							x.PendingAgentRun.AgentSessionID = res.SessionID
-						}
-					})
-				}
-				m.pauseForLimit(le, id, m.agentName(s))
-				return
-			}
 			fail(err)
 			return
 		}
-		if res == nil {
-			fail(fmt.Errorf("agent continuation returned no result"))
-			return
-		}
-		if res.SessionID == "" {
-			res.SessionID = pending.AgentSessionID
-		}
 		pending.AgentSessionID = res.SessionID
-		pending.Completed = true
-		pending.CompletedOutput = res.Result
-		updated, saveErr := m.updateUnlessTerminal(id, func(x *session.Session) {
-			x.AgentSessionID = res.SessionID
-			x.PendingAgentRun = &pending
-		})
-		if saveErr != nil || !updated {
-			if saveErr == nil {
-				saveErr = fmt.Errorf("session %s no longer accepts a completed continuation", id)
-			}
-			fail(saveErr)
-			return
-		}
+		pending.Completed, pending.CompletedOutput = true, res.Result
 	}
 
 	if err := m.completeAgentContinuation(ctx, prov, s, pending, res); err != nil {
+		policy := countFailures
 		if pending.WatchDriven {
-			// Watch-driven work historically retries transient failures without
-			// consuming its feedback cursor. The completed output remains durable,
-			// so the next poll retries only local/provider finalization.
-			log.Printf("session %s: completed %s continuation finalization failed, will retry without rerunning agent: %v", id, pending.Kind, err)
-			return
+			policy = retryFinalizationFailures
 		}
-		fail(err)
+		m.handleTaskError(ctx, s, policy, "continuation finalization", "Agent continuation failed", err)
 	}
 }
 

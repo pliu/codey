@@ -69,6 +69,10 @@ type Config struct {
 const DefaultPRReviewTrigger = "/codey review"
 
 type Manager struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	tasks    sync.WaitGroup
+	stopping bool
 	store    store.Store
 	registry *hosting.Registry
 	agents   *agent.Registry
@@ -82,7 +86,7 @@ type Manager struct {
 	// inflight dedupes task launches (which run in goroutines): without it,
 	// CreateSession and a poll tick could start the same session twice.
 	inflightMu sync.Mutex
-	inflight   map[string]bool
+	inflight   map[string]*runningTask
 	// relaunchFresh marks an in-flight initial task that switched agents after
 	// an immediate startup limit. The launch wrapper consumes the mark after it
 	// releases the old agent's slot, then starts the replacement immediately.
@@ -101,18 +105,20 @@ type Manager struct {
 
 const defaultStartupLimitWindow = 5 * time.Second
 
-func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, notifier notify.Notifier, cfg Config) *Manager {
+func New(ctx context.Context, st store.Store, registry *hosting.Registry, agents *agent.Registry, notifier notify.Notifier, cfg Config) *Manager {
 	if notifier == nil {
 		notifier = notify.Nop{}
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	return &Manager{
+		ctx: ctx, cancel: cancel,
 		store:              st,
 		registry:           registry,
 		agents:             agents,
 		notifier:           notifier,
 		cfg:                cfg,
 		gates:              make(map[string]*gate),
-		inflight:           make(map[string]bool),
+		inflight:           make(map[string]*runningTask),
 		relaunchFresh:      make(map[string]bool),
 		randIntn:           mrand.IntN,
 		startupLimitWindow: defaultStartupLimitWindow,
@@ -379,10 +385,6 @@ func feedbackFromAllowedUsers(all []session.Feedback, allowedUsers map[string]st
 	return allowed, ignored
 }
 
-func isDuplicateClaim(err error) bool {
-	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unique")
-}
-
 // sessionRef is the number a notification should reference: the PR once one
 // exists, otherwise the triggering issue.
 func sessionRef(s session.Session) int {
@@ -404,7 +406,6 @@ func (m *Manager) finishPR(s session.Session, status session.Status) bool {
 }
 
 func (m *Manager) finishWith(s session.Session, status session.Status, cleanupBranch bool) bool {
-	m.releaseWorkspace(s)
 	updated, _ := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
 		x.Status = status
 		x.PendingAgentRun = nil
@@ -415,6 +416,7 @@ func (m *Manager) finishWith(s session.Session, status session.Status, cleanupBr
 	if !updated {
 		return false
 	}
+	m.releaseWhenIdle(s)
 	switch status {
 	case session.StatusMerged:
 		m.emit(context.Background(), s, session.EventMerged,

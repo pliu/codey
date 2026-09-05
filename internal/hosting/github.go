@@ -63,7 +63,7 @@ var _ Provider = (*GitHub)(nil)
 
 func NewGitHub(token string) *GitHub {
 	return &GitHub{
-		gh:    github.NewClient(nil).WithAuthToken(token),
+		gh:    github.NewClient(&http.Client{Timeout: 30 * time.Second}).WithAuthToken(token),
 		token: token,
 	}
 }

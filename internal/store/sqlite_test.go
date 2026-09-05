@@ -1,7 +1,10 @@
 package store
 
 import (
+	"database/sql"
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -246,7 +249,7 @@ func TestSQLiteBackfillRunsOncePerSchemaVersion(t *testing.T) {
 	if got, ok, err := st2.GetByIssue("github", "owner", "repo", 7); err != nil || !ok || got.ID != "legacy" {
 		t.Fatalf("GetByIssue after backfill: got=%+v ok=%v err=%v", got, ok, err)
 	}
-	if v, ok, err := st2.GetMeta(schemaVersionKey); err != nil || !ok || v != schemaVersion {
+	if v, ok, err := st2.getMeta(schemaVersionKey); err != nil || !ok || v != schemaVersion {
 		t.Fatalf("schema version after migrate = %q ok=%v err=%v, want %q", v, ok, err, schemaVersion)
 	}
 
@@ -338,7 +341,7 @@ func TestSQLiteMigrationNormalizesCreatedAt(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := st.PutMeta(schemaVersionKey, "2"); err != nil {
+	if err := st.putMeta(schemaVersionKey, "2"); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -351,7 +354,82 @@ func TestSQLiteMigrationNormalizesCreatedAt(t *testing.T) {
 	if len(list) != 2 || list[0].ID != "early" || list[1].ID != "late" {
 		t.Fatalf("List after migration = [%s %s], want [early late]", list[0].ID, list[1].ID)
 	}
-	if v, _, err := st2.GetMeta(schemaVersionKey); err != nil || v != schemaVersion {
+	if v, _, err := st2.getMeta(schemaVersionKey); err != nil || v != schemaVersion {
 		t.Fatalf("schema version after migration = %q err=%v, want %q", v, err, schemaVersion)
+	}
+}
+
+func TestConstraintErrorsDistinguishClaimsAndIDs(t *testing.T) {
+	st := newTestStore(t, filepath.Join(t.TempDir(), "s.db"))
+	first := session.Session{ID: "first", Provider: "github", Owner: "o", Repo: "r", IssueNumber: 1, CreatedAt: time.Now()}
+	if err := st.Put(first); err != nil {
+		t.Fatal(err)
+	}
+	sameID := first
+	sameID.IssueNumber = 2
+	if err := st.Put(sameID); !errors.Is(err, ErrIDConflict) || errors.Is(err, ErrClaimConflict) {
+		t.Fatalf("id conflict=%v", err)
+	}
+	sameIssue := first
+	sameIssue.ID = "second"
+	if err := st.Put(sameIssue); !errors.Is(err, ErrClaimConflict) || errors.Is(err, ErrIDConflict) {
+		t.Fatalf("claim conflict=%v", err)
+	}
+	first.ID = "review"
+	first.IssueNumber = 0
+	first.ReviewTriggerCommentID = 42
+	if err := st.Put(first); err != nil {
+		t.Fatal(err)
+	}
+	first.ID = "duplicate-review"
+	if err := st.Put(first); !errors.Is(err, ErrClaimConflict) {
+		t.Fatalf("review conflict=%v", err)
+	}
+}
+
+func TestSummaryMigrationAndPagination(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	// Seed the schema used before duration_seconds existed.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range currentSchemaStatements {
+		stmt = strings.Replace(stmt, ",\n\t\tduration_seconds        REAL NOT NULL DEFAULT 0", "", 1)
+		if _, err = db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	_, err = db.Exec(`INSERT INTO agent_runs (session_id,kind,agent,prompt,output,error,agent_session_id,resume_agent_session_id,cost_usd,started_at,completed_at) VALUES ('s','initial','codex','large prompt','large output','','','',0.25,?,?)`, start.Format(time.RFC3339Nano), start.Add(123456789*time.Nanosecond).Format(time.RFC3339Nano))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	st := newTestStore(t, path)
+	if err := st.Put(session.Session{ID: "s", CreatedAt: start}); err != nil {
+		t.Fatal(err)
+	}
+	summary, ok, err := st.GetSummary("s")
+	if err != nil || !ok {
+		t.Fatalf("summary ok=%v err=%v", ok, err)
+	}
+	if summary.AgentRunCount != 1 || summary.TotalCostUSD != 0.25 || summary.TotalTimeSeconds != 0.123456789 {
+		t.Fatalf("migrated totals=%+v", summary)
+	}
+	page, err := st.ListAgentRunsPage("s", 0, 1)
+	if err != nil || page.HasMore || len(page.AgentRuns) != 1 {
+		t.Fatalf("first page=%+v err=%v", page, err)
+	}
+	if err := st.RecordAgentRun(session.AgentRun{SessionID: "s", StartedAt: start, CompletedAt: start.Add(-time.Second), CostUSD: 0.5}); err != nil {
+		t.Fatal(err)
+	}
+	next, err := st.ListAgentRunsPage("s", page.NextAfterID, 1)
+	if err != nil || len(next.AgentRuns) != 1 || next.AgentRuns[0].ID <= page.NextAfterID {
+		t.Fatalf("appended page=%+v err=%v", next, err)
+	}
+	summary, _, err = st.GetSummary("s")
+	if err != nil || summary.TotalTimeSeconds != 0.123456789 || summary.TotalCostUSD != 0.75 || summary.AgentRunCount != 2 {
+		t.Fatalf("totals after append=%+v err=%v", summary, err)
 	}
 }

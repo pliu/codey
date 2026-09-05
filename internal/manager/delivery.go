@@ -17,21 +17,12 @@ import (
 // ungated (only the inflight dedup applies): pushing and provider API calls do
 // not consume coding-agent quota or concurrency.
 func (m *Manager) startPendingDelivery(id string) {
-	m.launch(id, false, func(s session.Session) bool {
-		return s.Status == session.StatusWorking && s.PendingDelivery != nil
-	}, m.runPendingDeliveryTask)
+	m.launch(id, actionDeliver, m.runPendingDeliveryTask)
 }
 
-func (m *Manager) runPendingDeliveryTask(id string) {
-	ctx := context.Background()
-	s, ok, err := m.store.Get(id)
-	if err != nil {
-		m.failTask(ctx, id, "pending delivery", "Delivery failed", err)
-		return
-	}
-	if !ok || s.PendingDelivery == nil {
-		return
-	}
+func (m *Manager) runPendingDeliveryTask(ctx context.Context, s session.Session) {
+	id := s.ID
+
 	prov, err := m.provider(s)
 	if err == nil {
 		err = m.deliverPending(ctx, prov, s)
@@ -57,6 +48,9 @@ func (m *Manager) savePendingDelivery(id, agentSessionID string, pending session
 }
 
 func (m *Manager) deliverPending(ctx context.Context, prov hosting.Provider, s session.Session) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	pending := s.PendingDelivery
 	if pending == nil {
 		return nil
@@ -234,7 +228,10 @@ func (m *Manager) pushWithRetry(ctx context.Context, prov hosting.Provider, s se
 	backoff := retryablePushInitialBackoff
 	deadline := time.Now().Add(retryablePushMaxElapsed)
 	for {
-		err := m.push(prov, s)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := m.push(ctx, prov, s)
 		if err == nil {
 			return nil
 		}

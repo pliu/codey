@@ -4,6 +4,7 @@ package gitops
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/pliu/codey/internal/process"
 )
 
 // CommitterName is the identity codey commits under; it is also used to
@@ -91,8 +95,14 @@ func containsAny(err error, phrases []string) bool {
 	return false
 }
 
-func run(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+func run(ctx context.Context, dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	process.SetGroup(cmd)
+	cmd.Cancel = func() error { process.Kill(cmd); return nil }
+	cmd.WaitDelay = 5 * time.Second
+	defer process.Kill(cmd)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -100,6 +110,9 @@ func run(dir string, args ...string) (string, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("git %s: %w", RedactToken(strings.Join(args, " ")), ctx.Err())
+		}
 		// Redact the args too: clone/remote URLs embed the token.
 		return "", fmt.Errorf("git %s: %v: %s",
 			RedactToken(strings.Join(args, " ")), err, RedactToken(strings.TrimSpace(stderr.String())))
@@ -107,13 +120,13 @@ func run(dir string, args ...string) (string, error) {
 	return strings.TrimSpace(stdout.String()), nil
 }
 
-func Clone(url, dir, branch string) error {
+func Clone(ctx context.Context, url, dir, branch string) error {
 	args := []string{"clone"}
 	if branch != "" {
 		args = append(args, "--branch", branch)
 	}
 	args = append(args, url, dir)
-	_, err := run("", args...)
+	_, err := run(ctx, "", args...)
 	return err
 }
 
@@ -127,49 +140,49 @@ func PullRequestBranch(number int) string {
 // ClonePullRequest clones the repository (all branches, so the pull request's
 // base is available as origin/<base> for diffing) and checks the pull request
 // head out as PullRequestBranch(number).
-func ClonePullRequest(url, dir string, number int) error {
-	if err := Clone(url, dir, ""); err != nil {
+func ClonePullRequest(ctx context.Context, url, dir string, number int) error {
+	if err := Clone(ctx, url, dir, ""); err != nil {
 		return err
 	}
 	branch := PullRequestBranch(number)
 	ref := fmt.Sprintf("pull/%d/head:%s", number, branch)
-	if _, err := run(dir, "fetch", "origin", ref); err != nil {
+	if _, err := run(ctx, dir, "fetch", "origin", ref); err != nil {
 		return err
 	}
-	return Checkout(dir, branch)
+	return Checkout(ctx, dir, branch)
 }
 
 // RemoteIsEmpty reports whether a remote has no refs and therefore no
 // commits. It is used to recognize an issue filed on a repository that exists
 // on the hosting provider but has never been initialized.
-func RemoteIsEmpty(url string) (bool, error) {
-	out, err := run("", "ls-remote", url)
+func RemoteIsEmpty(ctx context.Context, url string) (bool, error) {
+	out, err := run(ctx, "", "ls-remote", url)
 	if err != nil {
 		return false, err
 	}
 	return out == "", nil
 }
 
-func CurrentBranch(dir string) (string, error) {
-	return run(dir, "rev-parse", "--abbrev-ref", "HEAD")
+func CurrentBranch(ctx context.Context, dir string) (string, error) {
+	return run(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
 }
 
 // RefExists reports whether a ref (e.g. "origin/main") resolves to a commit.
-func RefExists(dir, ref string) bool {
-	_, err := run(dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+func RefExists(ctx context.Context, dir, ref string) bool {
+	_, err := run(ctx, dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	return err == nil
 }
 
 // Checkout switches to an existing branch.
-func Checkout(dir, branch string) error {
-	_, err := run(dir, "checkout", branch)
+func Checkout(ctx context.Context, dir, branch string) error {
+	_, err := run(ctx, dir, "checkout", branch)
 	return err
 }
 
 // CheckoutB creates-or-resets a branch (git checkout -B); also works on the
 // unborn branch of a freshly cloned empty repository.
-func CheckoutB(dir, branch string) error {
-	_, err := run(dir, "checkout", "-B", branch)
+func CheckoutB(ctx context.Context, dir, branch string) error {
+	_, err := run(ctx, dir, "checkout", "-B", branch)
 	return err
 }
 
@@ -185,35 +198,35 @@ func identityArgs(args ...string) []string {
 
 // CommitEmpty creates a commit with no files, used to initialize the base
 // branch of a brand-new repository so a PR can target it.
-func CommitEmpty(dir, message string) error {
-	_, err := run(dir, identityArgs("commit", "--allow-empty", "-m", message)...)
+func CommitEmpty(ctx context.Context, dir, message string) error {
+	_, err := run(ctx, dir, identityArgs("commit", "--allow-empty", "-m", message)...)
 	return err
 }
 
-func CreateBranch(dir, name string) error {
-	_, err := run(dir, "checkout", "-b", name)
+func CreateBranch(ctx context.Context, dir, name string) error {
+	_, err := run(ctx, dir, "checkout", "-b", name)
 	return err
 }
 
-func HasChanges(dir string) (bool, error) {
-	out, err := run(dir, "status", "--porcelain")
+func HasChanges(ctx context.Context, dir string) (bool, error) {
+	out, err := run(ctx, dir, "status", "--porcelain")
 	if err != nil {
 		return false, err
 	}
 	return out != "", nil
 }
 
-func CommitAll(dir, message string) error {
-	if _, err := run(dir, "add", "-A"); err != nil {
+func CommitAll(ctx context.Context, dir, message string) error {
+	if _, err := run(ctx, dir, "add", "-A"); err != nil {
 		return err
 	}
-	_, err := run(dir, identityArgs("commit", "-m", message)...)
+	_, err := run(ctx, dir, identityArgs("commit", "-m", message)...)
 	return err
 }
 
 // Fetch updates the workspace's view of origin.
-func Fetch(dir string) error {
-	_, err := run(dir, "fetch", "origin")
+func Fetch(ctx context.Context, dir string) error {
+	_, err := run(ctx, dir, "fetch", "origin")
 	return err
 }
 
@@ -222,9 +235,9 @@ func Fetch(dir string) error {
 // conflict markers in the files ConflictedFiles names; the caller resolves
 // them and calls ContinueRebase, or calls AbortRebase. err is any other
 // failure, after which the workspace is not mid-rebase.
-func Rebase(dir, ref string) (conflicted bool, err error) {
-	_, err = run(dir, identityArgs("rebase", ref)...)
-	if err != nil && RebaseInProgress(dir) {
+func Rebase(ctx context.Context, dir, ref string) (conflicted bool, err error) {
+	_, err = run(ctx, dir, identityArgs("rebase", ref)...)
+	if err != nil && RebaseInProgress(ctx, dir) {
 		return true, nil
 	}
 	return false, err
@@ -232,9 +245,9 @@ func Rebase(dir, ref string) (conflicted bool, err error) {
 
 // RebaseInProgress reports whether the workspace is stopped in the middle of a
 // rebase.
-func RebaseInProgress(dir string) bool {
+func RebaseInProgress(ctx context.Context, dir string) bool {
 	for _, state := range []string{"rebase-merge", "rebase-apply"} {
-		path, err := run(dir, "rev-parse", "--git-path", state)
+		path, err := run(ctx, dir, "rev-parse", "--git-path", state)
 		if err != nil {
 			continue
 		}
@@ -249,8 +262,8 @@ func RebaseInProgress(dir string) bool {
 }
 
 // ConflictedFiles lists the paths a stopped rebase left unmerged.
-func ConflictedFiles(dir string) ([]string, error) {
-	out, err := run(dir, "diff", "--name-only", "--diff-filter=U")
+func ConflictedFiles(ctx context.Context, dir string) ([]string, error) {
+	out, err := run(ctx, dir, "diff", "--name-only", "--diff-filter=U")
 	if err != nil {
 		return nil, err
 	}
@@ -290,37 +303,37 @@ func FilesWithConflictMarkers(dir string, files []string) ([]string, error) {
 // rather than failed. conflicted reports that the rebase stopped again on a
 // later commit; err is any other failure, after which the rebase is still in
 // progress and should be aborted.
-func ContinueRebase(dir string) (conflicted bool, err error) {
-	if _, err := run(dir, "add", "-A"); err != nil {
+func ContinueRebase(ctx context.Context, dir string) (conflicted bool, err error) {
+	if _, err := run(ctx, dir, "add", "-A"); err != nil {
 		return false, err
 	}
 	// diff --cached --quiet exits 0 when the index matches HEAD, i.e. the
 	// resolution produced an empty commit.
-	if _, stagedErr := run(dir, "diff", "--cached", "--quiet"); stagedErr == nil {
-		_, err = run(dir, identityArgs("rebase", "--skip")...)
+	if _, stagedErr := run(ctx, dir, "diff", "--cached", "--quiet"); stagedErr == nil {
+		_, err = run(ctx, dir, identityArgs("rebase", "--skip")...)
 	} else {
 		// core.editor=true keeps git from opening an editor for the message.
-		_, err = run(dir, identityArgs("-c", "core.editor=true", "rebase", "--continue")...)
+		_, err = run(ctx, dir, identityArgs("-c", "core.editor=true", "rebase", "--continue")...)
 	}
-	if err != nil && RebaseInProgress(dir) {
+	if err != nil && RebaseInProgress(ctx, dir) {
 		return true, nil
 	}
 	return false, err
 }
 
 // AbortRebase returns the workspace to the state before a stopped rebase.
-func AbortRebase(dir string) error {
-	_, err := run(dir, "rebase", "--abort")
+func AbortRebase(ctx context.Context, dir string) error {
+	_, err := run(ctx, dir, "rebase", "--abort")
 	return err
 }
 
-func HeadSHA(dir string) (string, error) {
-	return run(dir, "rev-parse", "HEAD")
+func HeadSHA(ctx context.Context, dir string) (string, error) {
+	return run(ctx, dir, "rev-parse", "HEAD")
 }
 
 // AheadCount returns the number of commits HEAD is ahead of the given ref.
-func AheadCount(dir, ref string) (int, error) {
-	out, err := run(dir, "rev-list", "--count", ref+"..HEAD")
+func AheadCount(ctx context.Context, dir, ref string) (int, error) {
+	out, err := run(ctx, dir, "rev-list", "--count", ref+"..HEAD")
 	if err != nil {
 		return 0, err
 	}
@@ -329,12 +342,12 @@ func AheadCount(dir, ref string) (int, error) {
 
 // SetRemote refreshes the origin URL; called before every push so workspaces
 // keep working if GITHUB_TOKEN is rotated between restarts.
-func SetRemote(dir, url string) error {
-	_, err := run(dir, "remote", "set-url", "origin", url)
+func SetRemote(ctx context.Context, dir, url string) error {
+	_, err := run(ctx, dir, "remote", "set-url", "origin", url)
 	return err
 }
 
-func Push(dir, branch string) error {
-	_, err := run(dir, "push", "-u", "origin", branch)
+func Push(ctx context.Context, dir, branch string) error {
+	_, err := run(ctx, dir, "push", "-u", "origin", branch)
 	return err
 }

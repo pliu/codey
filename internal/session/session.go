@@ -94,9 +94,9 @@ const (
 	PendingAgentRebase = "rebase"
 )
 
-// PendingAgentRun checkpoints an agent turn interrupted by a usage limit. The
+// PendingAgentRun checkpoints an interrupted or completed agent turn. The
 // workspace and conversation are preserved so a later attempt can resume the
-// same turn instead of starting it over. Once the resumed agent finishes,
+// same turn instead of starting it over. Once the agent finishes,
 // CompletedOutput is saved before local finalization so restart recovery does
 // not invoke the agent a second time.
 type PendingAgentRun struct {
@@ -281,10 +281,9 @@ type Comment struct {
 }
 
 // Review is a structured pull request review to submit to the hosting
-// provider. Event is always COMMENT (never APPROVE or REQUEST_CHANGES).
+// provider. The provider always submits it as a comment.
 type Review struct {
 	Body     string
-	Event    string
 	Comments []ReviewComment
 }
 

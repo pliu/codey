@@ -3,12 +3,16 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pliu/codey/internal/agent"
@@ -21,6 +25,8 @@ import (
 
 func main() {
 	cfg := loadConfig()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	st, err := store.NewSQLite(filepath.Join(cfg.DataDir, "sessions.db"))
 	if err != nil {
@@ -54,29 +60,64 @@ func main() {
 		log.Fatalf("agents: %v (DEFAULT_AGENT=%q)", err, defaultAgent)
 	}
 	log.Printf("agents: %v available of %v (default %q)", agents.Available(), agents.Names(), agents.Default())
-	agents.AutoRefresh(time.Minute)
+	stopRefresh := agents.AutoRefresh(time.Minute)
+	defer stopRefresh()
 
-	mgr := manager.New(st, registry, agents, buildNotifier(), cfg.Manager)
+	mgr := manager.New(ctx, st, registry, agents, buildNotifier(), cfg.Manager)
 
 	if err := mgr.RecoverOnStartup(); err != nil {
 		log.Fatalf("recover sessions: %v", err)
 	}
 
+	pollDone := make(chan struct{})
 	go func() {
+		defer close(pollDone)
 		ticker := time.NewTicker(cfg.PollInterval)
 		defer ticker.Stop()
 		// Poll immediately so a restart picks up pending work without waiting
 		// out the first interval.
 		for {
 			mgr.PollOnce()
-			<-ticker.C
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
 
 	log.Printf("codey listening on :%s (poll interval %s, data dir %s)",
 		cfg.Port, cfg.PollInterval, cfg.DataDir)
-	if err := http.ListenAndServe(":"+cfg.Port, server.New(mgr, st)); err != nil {
-		log.Fatal(err)
+	srv := &http.Server{Addr: ":" + cfg.Port, Handler: server.New(mgr, st), ReadHeaderTimeout: 10 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.ListenAndServe() }()
+	var serverFailure error
+	select {
+	case <-ctx.Done():
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			serverFailure = err
+			log.Printf("HTTP server: %v", err)
+		}
+		stop()
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		// Do not close persistence while an HTTP handler still uses it.
+		log.Fatalf("HTTP shutdown: %v", err)
+	}
+	if err := mgr.Shutdown(shutdownCtx); err != nil {
+		// Do not close the store underneath an agent still saving its checkpoint.
+		log.Fatalf("task shutdown: %v", err)
+	}
+	select {
+	case <-pollDone:
+	case <-shutdownCtx.Done():
+		log.Fatalf("poll shutdown: %v", shutdownCtx.Err())
+	}
+	if serverFailure != nil {
+		log.Fatal(serverFailure)
 	}
 }
 

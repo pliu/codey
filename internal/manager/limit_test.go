@@ -188,7 +188,7 @@ func TestInterruptedAgentRunRecoversAfterManagerRestart(t *testing.T) {
 
 	// A new manager has no in-memory inflight or pause state, just the durable
 	// session and workspace left by the interrupted process.
-	m2 := New(st, m.registry, m.agents, m.notifier, m.cfg)
+	m2 := New(context.Background(), st, m.registry, m.agents, m.notifier, m.cfg)
 	m2.randIntn = func(int) int { return 0 }
 	var calls atomic.Int32
 	var preserved atomic.Bool
@@ -241,7 +241,7 @@ func TestCompletedContinuationRecoverySkipsAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m2 := New(st, m.registry, m.agents, m.notifier, m.cfg)
+	m2 := New(context.Background(), st, m.registry, m.agents, m.notifier, m.cfg)
 	var called atomic.Bool
 	m2.runAgentOverride = func(context.Context, string, string, string) (*agent.Result, error) {
 		called.Store(true)

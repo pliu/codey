@@ -83,7 +83,7 @@ func requireConflictCheckpoint(t *testing.T, st store.Store, s session.Session) 
 	if cur.PendingAgentRun == nil || cur.PendingAgentRun.Kind != session.PendingAgentRebase || !cur.PendingAgentRun.NotStarted {
 		t.Fatalf("conflict should checkpoint a not-started rebase turn: %+v", cur.PendingAgentRun)
 	}
-	if !gitops.RebaseInProgress(cur.Workspace) {
+	if !gitops.RebaseInProgress(context.Background(), cur.Workspace) {
 		t.Fatal("workspace should be left mid-rebase for the agent")
 	}
 	return cur
@@ -298,7 +298,7 @@ func TestRebaseTurnPausesOnUsageLimit(t *testing.T) {
 	if calls.Load() != 2 || cur.Status != session.StatusWorking || cur.PendingAgentRun == nil || cur.PendingAgentRun.NotStarted || cur.ConsecutiveErrors != 0 {
 		t.Fatalf("limit should pause with the checkpoint kept, not fail: calls=%d session=%+v", calls.Load(), cur)
 	}
-	if !gitops.RebaseInProgress(cur.Workspace) {
+	if !gitops.RebaseInProgress(context.Background(), cur.Workspace) {
 		t.Fatal("workspace should stay mid-rebase through the pause")
 	}
 

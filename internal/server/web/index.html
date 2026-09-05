@@ -298,6 +298,7 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const expandedSessions = new Set();
+const sessionRuns = new Map();
 const expandedAgentRuns = new Set();
 const renderedSessionKeys = new Map();
 // Known lifecycle statuses (see internal/session). Always offered in the
@@ -423,7 +424,7 @@ function renderSessions() {
   }
 
   const nodes = list.map((s) => {
-    const renderKey = JSON.stringify(s) + `|expanded:${expandedSessions.has(s.id)}`;
+    const renderKey = JSON.stringify(s) + `|expanded:${expandedSessions.has(s.id)}|runs:${sessionRuns.get(s.id)?.revision || 0}`;
     let node = existing.get(s.id);
     if (!node || renderedSessionKeys.get(s.id) !== renderKey) {
       const template = document.createElement("template");
@@ -461,10 +462,43 @@ function updateRelativeTimes(root) {
 async function loadSessions() {
   try {
     const r = await fetch("/api/sessions");
+    if (!r.ok) throw new Error("Unable to load sessions");
     allSessions = (await r.json()) || [];
+    for (const s of allSessions) {
+      const history = sessionRuns.get(s.id);
+      if (expandedSessions.has(s.id) && (!history || (!history.hasMore && s.agent_run_count > history.runs.length))) loadSessionRuns(s.id);
+    }
     updateFilterOptions(allSessions);
     renderSessions();
   } catch (e) { /* keep last view */ }
+}
+
+// Fetch run payloads only for expanded cards, advancing by stable run ID.
+async function loadSessionRuns(id) {
+  let history = sessionRuns.get(id);
+  if (!history) {
+    history = { runs: [], afterID: 0, hasMore: false, loading: false, error: "", revision: 0 };
+    sessionRuns.set(id, history);
+  }
+  if (history.loading) return;
+  history.revision++;
+  history.loading = true;
+  history.error = "";
+  renderSessions();
+  try {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/runs?after_id=${history.afterID}&limit=50`);
+    if (!response.ok) throw new Error("Unable to load runs. Please retry.");
+    const page = await response.json();
+    history.runs.push(...page.agent_runs);
+    history.afterID = page.next_after_id;
+    history.hasMore = page.has_more;
+  } catch (error) {
+    history.error = error.message;
+  } finally {
+    history.revision++;
+    history.loading = false;
+    renderSessions();
+  }
 }
 
 // sessionRepoURL prefers the original repo_url so registry.Resolve hits the
@@ -485,10 +519,11 @@ function sessionPRLabel(s) {
 function renderSession(s) {
   const issue = s.issue_url ? `<a href="${esc(s.issue_url)}" target="_blank" rel="noopener">issue #${s.issue_number}</a>` : "";
   const pr = s.pr_url ? `<a href="${esc(s.pr_url)}" target="_blank" rel="noopener">PR #${s.pr_number}</a>` : "";
-  const runs = s.agent_runs || [];
+  const history = sessionRuns.get(s.id);
+  const runs = history ? history.runs : [];
   const expanded = expandedSessions.has(s.id);
-  const toggle = runs.length
-    ? `<button class="ghost" data-toggle="${esc(s.id)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "Hide runs" : `Runs (${runs.length})`}</button>`
+  const toggle = s.agent_run_count
+    ? `<button class="ghost" data-toggle="${esc(s.id)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "Hide runs" : `Runs (${s.agent_run_count})`}</button>`
     : "";
   const active = s.status === "watching" || s.status === "working";
   const del = active ? `<a href="#" data-del="${esc(s.id)}">close</a>` : "";
@@ -499,8 +534,8 @@ function renderSession(s) {
     ? `<a href="#" data-review="${esc(s.id)}">review</a>` : "";
   const errLine = s.error ? `<div class="prompt" style="color:var(--err)">${esc(s.error)}</div>` : "";
   const agent = s.agent ? `<span class="agent" title="coding agent">${esc(s.agent)}</span>` : "";
-  const details = expanded && runs.length
-    ? `<div class="runs">${runs.map(renderAgentRun).join("")}</div>`
+  const details = expanded
+    ? `<div class="runs">${runs.map(renderAgentRun).join("")}${history && history.loading ? `<p>Loading runs…</p>` : ""}${history && history.error ? `<p>${esc(history.error)}</p>` : ""}${history && !history.loading && (history.hasMore || history.error) ? `<button class="ghost" data-more-runs="${esc(s.id)}">${history.error ? "Retry" : "Load more runs"}</button>` : ""}</div>`
     : "";
   return `<div class="card" data-session-id="${esc(s.id)}">
     <div class="top">
@@ -556,10 +591,17 @@ $("sessions").addEventListener("click", async (e) => {
   if (toggleID) {
     e.preventDefault();
     if (expandedSessions.has(toggleID)) expandedSessions.delete(toggleID);
-    else expandedSessions.add(toggleID);
+    else {
+      expandedSessions.add(toggleID);
+      const history = sessionRuns.get(toggleID);
+      const summary = allSessions.find((s) => s.id === toggleID);
+      if (!history || history.error || (!history.hasMore && summary.agent_run_count > history.runs.length)) loadSessionRuns(toggleID);
+    }
     renderSessions();
     return;
   }
+  const moreID = e.target.getAttribute("data-more-runs");
+  if (moreID) { e.preventDefault(); loadSessionRuns(moreID); return; }
   const delID = e.target.getAttribute("data-del");
   if (delID) {
     e.preventDefault();

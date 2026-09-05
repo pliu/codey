@@ -10,6 +10,7 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/pliu/codey/internal/session"
 )
@@ -47,7 +48,8 @@ var currentSchemaStatements = []string{
 		resume_agent_session_id TEXT NOT NULL,
 		cost_usd                REAL NOT NULL,
 		started_at              TEXT NOT NULL,
-		completed_at            TEXT NOT NULL
+		completed_at            TEXT NOT NULL,
+		duration_seconds        REAL NOT NULL DEFAULT 0
 	)`,
 	`CREATE INDEX IF NOT EXISTS agent_runs_session_id
 	ON agent_runs(session_id, id)`,
@@ -88,7 +90,7 @@ func NewSQLite(path string) (*SQLite, error) {
 // backfill needs to run.
 const (
 	schemaVersionKey = "schema_version"
-	schemaVersion    = "3"
+	schemaVersion    = "4"
 )
 
 // createdAtFormat is RFC 3339 with fixed-width nanoseconds. Unlike
@@ -118,7 +120,7 @@ func (st *SQLite) migrate() error {
 			}
 		}
 	}
-	ver, _, err := st.GetMeta(schemaVersionKey)
+	ver, _, err := st.getMeta(schemaVersionKey)
 	if err != nil {
 		return err
 	}
@@ -132,7 +134,7 @@ func (st *SQLite) migrate() error {
 	// Version 3 rewrote created_at in the fixed-width createdAtFormat; earlier
 	// versions stored RFC3339Nano, whose trimmed trailing zeros break the
 	// lexicographic ORDER BY for timestamps within the same second.
-	if ver != schemaVersion {
+	if ver == "" || ver == "1" || ver == "2" {
 		if err := st.normalizeCreatedAt(); err != nil {
 			return err
 		}
@@ -154,10 +156,13 @@ func (st *SQLite) migrate() error {
 	if _, err := st.db.Exec(`DELETE FROM meta WHERE key = 'pr_review_trigger_cursor'`); err != nil {
 		return fmt.Errorf("remove stale review trigger cursor: %w", err)
 	}
+	if err := st.migrateRunDurations(); err != nil {
+		return err
+	}
 	// Record the version only after the schema and any required extracted-column
 	// backfill succeeded.
 	if ver != schemaVersion {
-		if err := st.PutMeta(schemaVersionKey, schemaVersion); err != nil {
+		if err := st.putMeta(schemaVersionKey, schemaVersion); err != nil {
 			return err
 		}
 	}
@@ -327,7 +332,7 @@ func (st *SQLite) Put(s session.Session) error {
 		s.ID, string(data), s.CreatedAt.UTC().Format(createdAtFormat),
 		nullString(s.Provider), nullString(s.Owner), nullString(s.Repo), nullIssueNumber(s), nullReviewTriggerID(s))
 	if err != nil {
-		return fmt.Errorf("put session %s: %w", s.ID, err)
+		return fmt.Errorf("put session %s: %w", s.ID, classifyConstraint(err))
 	}
 	return nil
 }
@@ -376,9 +381,23 @@ func (st *SQLite) Update(id string, fn func(*session.Session)) error {
 		WHERE id = ?`,
 		string(updated), nullString(s.Provider), nullString(s.Owner), nullString(s.Repo),
 		nullIssueNumber(s), nullReviewTriggerID(s), id); err != nil {
-		return fmt.Errorf("update session %s: %w", id, err)
+		return fmt.Errorf("update session %s: %w", id, classifyConstraint(err))
 	}
 	return tx.Commit()
+}
+
+// Keep driver-specific result codes behind the persistence boundary.
+func classifyConstraint(err error) error {
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) {
+		switch coded.Code() {
+		case sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+			return fmt.Errorf("%w: %w", ErrIDConflict, err)
+		case sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+			return fmt.Errorf("%w: %w", ErrClaimConflict, err)
+		}
+	}
+	return err
 }
 
 func (st *SQLite) RecordAgentRun(run session.AgentRun) error {
@@ -386,12 +405,12 @@ func (st *SQLite) RecordAgentRun(run session.AgentRun) error {
 		INSERT INTO agent_runs (
 			session_id, kind, agent, prompt, output, error,
 			agent_session_id, resume_agent_session_id, cost_usd,
-			started_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			started_at, completed_at, duration_seconds
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		run.SessionID, run.Kind, run.Agent, run.Prompt, run.Output, run.Error,
 		run.AgentSessionID, run.ResumeAgentSessionID, run.CostUSD,
 		run.StartedAt.UTC().Format(time.RFC3339Nano),
-		run.CompletedAt.UTC().Format(time.RFC3339Nano))
+		run.CompletedAt.UTC().Format(time.RFC3339Nano), max(0, run.CompletedAt.Sub(run.StartedAt).Seconds()))
 	if err != nil {
 		return fmt.Errorf("record agent run for session %s: %w", run.SessionID, err)
 	}
@@ -399,19 +418,41 @@ func (st *SQLite) RecordAgentRun(run session.AgentRun) error {
 }
 
 func (st *SQLite) ListAgentRuns(sessionID string) ([]session.AgentRun, error) {
+	return st.listAgentRuns(sessionID, 0, -1)
+}
+
+func (st *SQLite) ListAgentRunsPage(sessionID string, afterID int64, limit int) (session.AgentRunPage, error) {
+	if afterID < 0 || limit < 1 || limit > 100 {
+		return session.AgentRunPage{}, fmt.Errorf("invalid run pagination")
+	}
+	runs, err := st.listAgentRuns(sessionID, afterID, limit+1)
+	if err != nil {
+		return session.AgentRunPage{}, err
+	}
+	page := session.AgentRunPage{AgentRuns: runs, NextAfterID: afterID, HasMore: len(runs) > limit}
+	if page.HasMore {
+		page.AgentRuns = runs[:limit]
+	}
+	if len(page.AgentRuns) > 0 {
+		page.NextAfterID = page.AgentRuns[len(page.AgentRuns)-1].ID
+	}
+	return page, nil
+}
+
+func (st *SQLite) listAgentRuns(sessionID string, afterID int64, limit int) ([]session.AgentRun, error) {
 	rows, err := st.db.Query(`
 		SELECT id, session_id, kind, agent, prompt, output, error,
 		       agent_session_id, resume_agent_session_id, cost_usd,
 		       started_at, completed_at
 		FROM agent_runs
-		WHERE session_id = ?
-		ORDER BY id`, sessionID)
+		WHERE session_id = ? AND id > ?
+		ORDER BY id LIMIT ?`, sessionID, afterID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list agent runs for session %s: %w", sessionID, err)
 	}
 	defer rows.Close()
 
-	var out []session.AgentRun
+	out := make([]session.AgentRun, 0)
 	for rows.Next() {
 		var run session.AgentRun
 		var startedAt, completedAt string
@@ -441,7 +482,7 @@ func (st *SQLite) ListAgentRuns(sessionID string) ([]session.AgentRun, error) {
 	return out, nil
 }
 
-func (st *SQLite) GetMeta(key string) (string, bool, error) {
+func (st *SQLite) getMeta(key string) (string, bool, error) {
 	var value string
 	err := st.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -453,7 +494,7 @@ func (st *SQLite) GetMeta(key string) (string, bool, error) {
 	return value, true, nil
 }
 
-func (st *SQLite) PutMeta(key, value string) error {
+func (st *SQLite) putMeta(key, value string) error {
 	_, err := st.db.Exec(`
 		INSERT INTO meta (key, value) VALUES (?, ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)

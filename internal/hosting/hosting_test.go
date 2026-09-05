@@ -2,7 +2,9 @@ package hosting
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"github.com/pliu/codey/internal/session"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -315,5 +317,27 @@ func TestParsePatchRightLinesSurvivesNoNewlineMarker(t *testing.T) {
 	}
 	if len(lines) != 3 {
 		t.Errorf("got %d right lines, want 3: %v", len(lines), lines)
+	}
+}
+
+func TestPostReviewAlwaysSubmitsComment(t *testing.T) {
+	mux := http.NewServeMux()
+	var event string
+	mux.HandleFunc("POST /repos/o/r/pulls/1/reviews", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Event string `json:"event"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		event = req.Event
+		fmt.Fprint(w, `{"id":1}`)
+	})
+	c := newTestGitHub(t, mux)
+	if err := c.PostReview(context.Background(), "o", "r", 1, "head", session.Review{Body: "review"}); err != nil {
+		t.Fatal(err)
+	}
+	if event != "COMMENT" {
+		t.Fatalf("submitted event=%q", event)
 	}
 }

@@ -73,7 +73,7 @@ func (r *Registry) Refresh() []string {
 // goroutine — like a config reloader, so installing or removing an agent CLI
 // is picked up without a restart — and logs whenever the available set
 // changes. It returns a function that stops the loop; the server runs it for
-// the life of the process and never calls it.
+// the life of the process and stops it during shutdown.
 func (r *Registry) AutoRefresh(interval time.Duration) (stop func()) {
 	ticker := time.NewTicker(interval)
 	done := make(chan struct{})

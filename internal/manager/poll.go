@@ -43,12 +43,15 @@ func (m *Manager) failPoll(s session.Session, err error) {
 // PollOnce checks every watched session for merge/close, new comments, and
 // new commits. Overlapping ticks are skipped.
 func (m *Manager) PollOnce() {
+	if m.ctx.Err() != nil {
+		return
+	}
 	if !m.polling.CompareAndSwap(false, true) {
 		return
 	}
 	defer m.polling.Store(false)
 
-	ctx := context.Background()
+	ctx := m.ctx
 
 	// Discover newly-labeled issues and spin up sessions for them.
 	m.pollIssues(ctx)
@@ -226,7 +229,11 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 	// agent turn from blocking the poll loop; the watching→working flip in
 	// runWorkUnit and launch's inflight dedup keep a later tick from
 	// double-processing the same activity while the unit runs.
-	m.launch(s.ID, true, isWatching, func(string) {
+	observed := s
+	m.launch(s.ID, actionWatchPR, func(ctx context.Context, s session.Session) {
+		if s.LastCheckedAt != observed.LastCheckedAt || s.LastHeadSHA != observed.LastHeadSHA {
+			return
+		}
 		m.finishWatchTask(ctx, s, "work unit", "PR work unit failed",
 			m.runWorkUnit(ctx, prov, s, promptFeedback, batch, newCommits, headSHA))
 	})
@@ -235,7 +242,6 @@ func (m *Manager) checkSession(ctx context.Context, s session.Session) error {
 
 // isWatching is the launch ready filter for watch-driven tasks; the
 // watching→working flip inside the task re-guards atomically.
-func isWatching(s session.Session) bool { return s.Status == session.StatusWatching }
 
 // finishWatchTask applies the poll loop's error policy to an asynchronous
 // watch-driven task (a PR work unit or an issue answer turn): usage limits
@@ -246,32 +252,7 @@ func isWatching(s session.Session) bool { return s.Status == session.StatusWatch
 // activity (cursors only advance on success). eventTitle heads the
 // notification if a timeout is the one that exhausts the error budget.
 func (m *Manager) finishWatchTask(ctx context.Context, s session.Session, kind, eventTitle string, err error) {
-	if err == nil {
-		return
-	}
-	if le := agent.AsLimit(err); le != nil {
-		// Not a real failure: hold this agent and retry once it refreshes.
-		m.pauseForLimit(le, s.ID, m.agentName(s))
-		return
-	}
-	if errors.Is(err, hosting.ErrNotFound) {
-		log.Printf("session %s: %s error, no longer exists: %v", s.ID, kind, err)
-		m.failPoll(s, err)
-		return
-	}
-	if errors.Is(err, errAgentTimeout) {
-		// A timeout is counted the same on every attempt: the first turn of a
-		// one-shot task and every continuation already go through failTask, so
-		// the watch-driven first turn must too, or the error budget means one
-		// thing here and another everywhere else. Counting it does not discard
-		// the work: the checkpoint (when the turn had a conversation to save)
-		// stays on the session, so the retry — automatic below the threshold,
-		// a manual rerun at it — continues the conversation rather than
-		// starting the turn over.
-		m.failTask(ctx, s.ID, kind, eventTitle, err)
-		return
-	}
-	log.Printf("session %s: %s error, will retry: %v", s.ID, kind, err)
+	m.handleTaskError(ctx, s, retryWatchFailures, kind, eventTitle, err)
 }
 
 // withoutReviewTriggers drops the top-level review-trigger comments from PR
@@ -326,7 +307,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 	if err != nil || !updated {
 		return err
 	}
-	if err := freshWorkspace(prov, s, s.Branch); err != nil {
+	if err := freshWorkspace(ctx, prov, s, s.Branch); err != nil {
 		m.revertWatchTurn(s)
 		return err
 	}
@@ -339,7 +320,7 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		HeadSHA:        headSHA,
 		Summary:        replySummary(promptFeedback, newCommits),
 	}
-	res, _, _, err := m.runCheckpointableAgentTurn(ctx, prov, s, "feedback", prompt, s.AgentSessionID, continuation)
+	res, _, err := m.runCheckpointableAgentTurn(ctx, prov, s, "feedback", prompt, s.AgentSessionID, continuation)
 	if err == nil {
 		err = m.completeFeedbackTurn(ctx, prov, s, res, continuation)
 	}
@@ -369,12 +350,12 @@ func (m *Manager) revertWatchTurn(s session.Session) {
 
 func (m *Manager) completeFeedbackTurn(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result, continuation session.PendingAgentRun) error {
 	newLastHead := continuation.HeadSHA
-	ahead, err := commitIfDirty(s.Workspace, "Address PR feedback", "origin/"+s.Branch)
+	ahead, err := commitIfDirty(ctx, s.Workspace, "Address PR feedback", "origin/"+s.Branch)
 	if err != nil {
 		return err
 	}
 	if ahead > 0 {
-		newLastHead, err = gitops.HeadSHA(s.Workspace)
+		newLastHead, err = gitops.HeadSHA(ctx, s.Workspace)
 		if err != nil {
 			return err
 		}

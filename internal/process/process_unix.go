@@ -1,24 +1,24 @@
 //go:build unix
 
-package agent
+package process
 
 import (
 	"os/exec"
 	"syscall"
 )
 
-// setProcessGroup gives the CLI a process group of its own, led by the CLI
+// SetGroup gives the CLI a process group of its own, led by the CLI
 // itself, so everything it spawns can be signalled as a unit without the
 // signal also reaching the codey server.
-func setProcessGroup(cmd *exec.Cmd) {
+func SetGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-// interruptTree asks the CLI and everything it spawned to stop.
-func interruptTree(cmd *exec.Cmd) error { return signalTree(cmd, syscall.SIGINT) }
+// Interrupt asks the CLI and everything it spawned to stop.
+func Interrupt(cmd *exec.Cmd) error { return signalTree(cmd, syscall.SIGINT) }
 
-// killTree kills the CLI and everything it spawned outright.
-func killTree(cmd *exec.Cmd) { _ = signalTree(cmd, syscall.SIGKILL) }
+// Kill kills the CLI and everything it spawned outright.
+func Kill(cmd *exec.Cmd) { _ = signalTree(cmd, syscall.SIGKILL) }
 
 // signalTree sends sig to every process in the CLI's group. The group id is
 // the CLI's own pid, and the kernel holds that id reserved for as long as the

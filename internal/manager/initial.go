@@ -20,11 +20,7 @@ import (
 // startInitial launches the initial implement-and-open-PR task for a pending
 // session (status working, no PR yet).
 func (m *Manager) startInitial(id string) {
-	m.launch(id, true, initialTaskReady, m.runInitialTask)
-}
-
-func initialTaskReady(s session.Session) bool {
-	return s.Status == session.StatusWorking && nextSessionAction(s) == actionRunInitial
+	m.launch(id, actionRunInitial, m.runInitialTask)
 }
 
 // runInitialTask clones the repo, has the coding agent implement the feature,
@@ -32,27 +28,17 @@ func initialTaskReady(s session.Session) bool {
 // watching. An issue-driven session on an initialized repository takes a
 // different first turn - it assesses the issue before writing anything - and
 // hands off to handleIssueTurn.
-func (m *Manager) runInitialTask(id string) {
-	ctx := context.Background()
+func (m *Manager) runInitialTask(ctx context.Context, s session.Session) {
+	id := s.ID
 	fail := func(err error) { m.failTask(ctx, id, "initial task", "Session failed", err) }
 
-	s, ok, err := m.store.Get(id)
-	if err != nil {
-		fail(err)
-		return
-	}
-	// A previous task can finish after polling or launch read the session.
-	// Recheck before replacing the workspace or invoking the agent.
-	if !ok || !initialTaskReady(s) {
-		return
-	}
 	prov, err := m.provider(s)
 	if err != nil {
 		fail(err)
 		return
 	}
 
-	proceed, err := m.promoteEmptyRepoIssue(prov, &s)
+	proceed, err := m.promoteEmptyRepoIssue(ctx, prov, &s)
 	if err != nil {
 		fail(err)
 		return
@@ -67,8 +53,8 @@ func (m *Manager) runInitialTask(id string) {
 		log.Printf("session %s: picking up issue %s/%s#%d on agent %q", id, s.Owner, s.Repo, s.IssueNumber, m.agentName(s))
 		startupLimit, err := m.handleIssueTurn(ctx, prov, s, issuePrompt, nil)
 		if err != nil {
-			if le := agent.AsLimit(err); le != nil {
-				m.handleAgentLimit(le, s, startupLimit)
+			if classifyTurnError(err) == turnLimited {
+				m.handleAgentLimit(agent.AsLimit(err), s, startupLimit)
 				return
 			}
 			fail(err)
@@ -87,12 +73,12 @@ func (m *Manager) runInitialTask(id string) {
 	if s.NewRepo {
 		prompt = designPrompt(s.Prompt, s.Owner+"/"+s.Repo, s.Branch)
 	}
-	res, _, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "initial", prompt, "", session.PendingAgentRun{
+	res, startupLimit, err := m.runCheckpointableAgentTurn(ctx, prov, s, "initial", prompt, "", session.PendingAgentRun{
 		Kind: session.PendingAgentInitial, OriginalPrompt: prompt,
 	})
 	if err != nil {
-		if le := agent.AsLimit(err); le != nil {
-			m.handleAgentLimit(le, s, startupLimit)
+		if classifyTurnError(err) == turnLimited {
+			m.handleAgentLimit(agent.AsLimit(err), s, startupLimit)
 			return
 		}
 		fail(err)
@@ -110,11 +96,11 @@ func (m *Manager) runInitialTask(id string) {
 // retries and startup recovery stay on the design-first path once main exists.
 // proceed is false when the session went terminal under us, which is the
 // caller's cue to stop without failing anything.
-func (m *Manager) promoteEmptyRepoIssue(prov hosting.Provider, s *session.Session) (proceed bool, err error) {
+func (m *Manager) promoteEmptyRepoIssue(ctx context.Context, prov hosting.Provider, s *session.Session) (proceed bool, err error) {
 	if s.IssueNumber == 0 || s.NewRepo {
 		return true, nil
 	}
-	empty, err := gitops.RemoteIsEmpty(prov.CloneURL(s.Owner, s.Repo))
+	empty, err := gitops.RemoteIsEmpty(ctx, prov.CloneURL(s.Owner, s.Repo))
 	if err != nil || !empty {
 		return err == nil, err
 	}
@@ -146,10 +132,10 @@ func (m *Manager) prepareInitialWorkspace(ctx context.Context, prov hosting.Prov
 		if err := m.bootstrapNewRepo(ctx, prov, *s); err != nil {
 			return err
 		}
-	} else if err := m.cloneForInitialTurn(prov, s); err != nil {
+	} else if err := m.cloneForInitialTurn(ctx, prov, s); err != nil {
 		return err
 	}
-	return gitops.CreateBranch(s.Workspace, s.Branch)
+	return gitops.CreateBranch(ctx, s.Workspace, s.Branch)
 }
 
 // bootstrapNewRepo creates the repository (idempotent), clones it (empty on the
@@ -160,34 +146,34 @@ func (m *Manager) bootstrapNewRepo(ctx context.Context, prov hosting.Provider, s
 	if err := prov.EnsureRepo(ctx, s.Owner, s.Repo, s.Private); err != nil {
 		return err
 	}
-	if err := gitops.Clone(prov.CloneURL(s.Owner, s.Repo), s.Workspace, ""); err != nil {
+	if err := gitops.Clone(ctx, prov.CloneURL(s.Owner, s.Repo), s.Workspace, ""); err != nil {
 		return err
 	}
-	if gitops.RefExists(s.Workspace, "origin/"+s.BaseBranch) {
+	if gitops.RefExists(ctx, s.Workspace, "origin/"+s.BaseBranch) {
 		// A previous interrupted attempt already initialized the base.
-		return gitops.Checkout(s.Workspace, s.BaseBranch)
+		return gitops.Checkout(ctx, s.Workspace, s.BaseBranch)
 	}
-	if err := gitops.CheckoutB(s.Workspace, s.BaseBranch); err != nil {
+	if err := gitops.CheckoutB(ctx, s.Workspace, s.BaseBranch); err != nil {
 		return err
 	}
-	if err := gitops.CommitEmpty(s.Workspace, "Initialize repository"); err != nil {
+	if err := gitops.CommitEmpty(ctx, s.Workspace, "Initialize repository"); err != nil {
 		return err
 	}
-	return gitops.Push(s.Workspace, s.BaseBranch)
+	return gitops.Push(ctx, s.Workspace, s.BaseBranch)
 }
 
 // cloneForInitialTurn clones an existing repository, resolving and persisting
 // the base branch when the caller didn't name one: the clone is what reveals
 // the repository's default branch, and every later turn needs that recorded
 // (it is what the work is diffed and merged against).
-func (m *Manager) cloneForInitialTurn(prov hosting.Provider, s *session.Session) error {
-	if err := gitops.Clone(prov.CloneURL(s.Owner, s.Repo), s.Workspace, s.BaseBranch); err != nil {
+func (m *Manager) cloneForInitialTurn(ctx context.Context, prov hosting.Provider, s *session.Session) error {
+	if err := gitops.Clone(ctx, prov.CloneURL(s.Owner, s.Repo), s.Workspace, s.BaseBranch); err != nil {
 		return err
 	}
 	if s.BaseBranch != "" {
 		return nil
 	}
-	base, err := gitops.CurrentBranch(s.Workspace)
+	base, err := gitops.CurrentBranch(ctx, s.Workspace)
 	if err != nil {
 		return err
 	}
@@ -206,7 +192,7 @@ func (m *Manager) completeInitialTurn(ctx context.Context, prov hosting.Provider
 	}
 	// Agents are told not to use git, but count commits ahead of base in case
 	// they committed anyway; zero commits and zero changes means nothing to PR.
-	ahead, err := commitIfDirty(s.Workspace, title, "origin/"+s.BaseBranch)
+	ahead, err := commitIfDirty(ctx, s.Workspace, title, "origin/"+s.BaseBranch)
 	if err != nil {
 		return err
 	}
@@ -222,7 +208,7 @@ func (m *Manager) completeInitialTurn(ctx context.Context, prov hosting.Provider
 // through the durable delivery path. Shared by the initial implement turn and
 // an issue turn that decided to implement.
 func (m *Manager) openPullRequest(ctx context.Context, prov hosting.Provider, s session.Session, res *agent.Result, title string) error {
-	pushedSHA, err := gitops.HeadSHA(s.Workspace)
+	pushedSHA, err := gitops.HeadSHA(ctx, s.Workspace)
 	if err != nil {
 		return err
 	}
