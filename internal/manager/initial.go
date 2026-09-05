@@ -20,7 +20,11 @@ import (
 // startInitial launches the initial implement-and-open-PR task for a pending
 // session (status working, no PR yet).
 func (m *Manager) startInitial(id string) {
-	m.launch(id, true, nil, m.runInitialTask)
+	m.launch(id, true, initialTaskReady, m.runInitialTask)
+}
+
+func initialTaskReady(s session.Session) bool {
+	return s.Status == session.StatusWorking && nextSessionAction(s) == actionRunInitial
 }
 
 // runInitialTask clones the repo, has the coding agent implement the feature,
@@ -37,7 +41,9 @@ func (m *Manager) runInitialTask(id string) {
 		fail(err)
 		return
 	}
-	if !ok {
+	// A previous task can finish after polling or launch read the session.
+	// Recheck before replacing the workspace or invoking the agent.
+	if !ok || !initialTaskReady(s) {
 		return
 	}
 	prov, err := m.provider(s)

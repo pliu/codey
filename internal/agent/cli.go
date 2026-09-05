@@ -88,7 +88,7 @@ type runOutcome struct {
 	name   string  // agent name, for messages and limit detection
 	result *Result // returned alongside any error, so callers keep the id and partial output
 	runErr error   // the CLI's exit error, if it failed
-	stdout []byte  // the whole stream: quoted on a parse failure, searched for a limit notice
+	stdout []byte  // the whole stream, quoted on a parse failure or missing conversation id
 	stderr []byte
 	// detail is the CLI's own account of a failed run, preferred over stderr
 	// in the error when runErr is set; "" when the output carried none.
@@ -106,15 +106,16 @@ type runOutcome struct {
 // finishRun applies the epilogue every adapter shares. A failed process is
 // reported with the CLI's own message when it gave one, an undecodable
 // stream with the stream, and an error the CLI reported in good output with
-// that error; each is first checked for a usage-limit notice, which becomes a
-// LimitError instead so the manager pauses rather than fails.
+// that error. Only error messages and stderr are checked for usage-limit
+// notices: stdout can contain tool output or agent prose quoting those same
+// phrases without the provider having rejected the run.
 func finishRun(o runOutcome) (*Result, error) {
 	if o.runErr != nil {
 		detail := o.detail
 		if detail == "" {
 			detail = string(o.stderr)
 		}
-		if le := limitErrorFor(o.name, detail+"\n"+string(o.stderr)+"\n"+string(o.stdout)); le != nil {
+		if le := limitErrorFor(o.name, o.detail+"\n"+o.reported+"\n"+string(o.stderr)); le != nil {
 			return o.result, le
 		}
 		return o.result, fmt.Errorf("%s failed: %w: %s", o.name, o.runErr, textutil.Truncate(detail, 2000))

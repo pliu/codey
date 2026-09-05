@@ -101,3 +101,46 @@ func TestClaudeReturnsLimitErrorWhenSubscriptionAccessIsDisabled(t *testing.T) {
 		t.Fatalf("limit error not populated: %+v", le)
 	}
 }
+
+func TestAgentLimitDetectionUsesErrorOutput(t *testing.T) {
+	for _, tc := range []struct {
+		agent       Agent
+		output      string
+		limitOutput string
+	}{
+		{ClaudeCode{}, `{"subtype":"success","result":"configuration: session limit = 10"}`, `{"subtype":"error","is_error":true,"result":"session limit reached"}`},
+		{Codex{}, `{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"configuration: session limit = 10"}}`, `{"type":"error","message":"session limit reached"}`},
+		{Grok{}, `{"type":"result","text":"configuration: session limit = 10"}`, `{"type":"error","message":"session limit reached"}`},
+		{OpenCode{}, `{"type":"text","part":{"type":"text","text":"configuration: session limit = 10"}}`, `{"type":"error","error":{"name":"UnknownError","data":{"message":"session limit reached"}}}`},
+		{Agy{}, `{"status":"SUCCESS","response":"configuration: session limit = 10"}`, `{"status":"ERROR","error":"session limit reached"}`},
+	} {
+		t.Run(tc.agent.Name(), func(t *testing.T) {
+			for _, scenario := range []struct {
+				name      string
+				output    string
+				stderr    string
+				exit      int
+				wantLimit bool
+			}{
+				{"ordinary_output", tc.output, "connection reset by peer", 1, false},
+				{"reported_limit_nonzero_exit", tc.limitOutput, "connection reset by peer", 1, true},
+				{"reported_limit_zero_exit", tc.limitOutput, "", 0, true},
+				{"stderr_limit", "", "session limit reached", 1, true},
+			} {
+				t.Run(scenario.name, func(t *testing.T) {
+					stubBin(t, tc.agent.Name(), fmt.Sprintf("cat <<'CODEY_OUTPUT'\n%s\nCODEY_OUTPUT\necho '%s' >&2\nexit %d", scenario.output, scenario.stderr, scenario.exit))
+					res, err := tc.agent.Run(context.Background(), t.TempDir(), "inspect config", "conversation-1", "")
+					if err == nil {
+						t.Fatal("expected a failed run")
+					}
+					if got := AsLimit(err) != nil; got != scenario.wantLimit {
+						t.Fatalf("usage limit = %v, want %v: %v", got, scenario.wantLimit, err)
+					}
+					if res == nil || res.SessionID != "conversation-1" {
+						t.Fatalf("failed run lost its conversation: %+v", res)
+					}
+				})
+			}
+		})
+	}
+}
