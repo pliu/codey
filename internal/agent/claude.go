@@ -3,10 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
-
-	"github.com/pliu/codey/internal/textutil"
 )
 
 // ClaudeCode drives the Claude Code CLI (`claude -p`).
@@ -84,20 +81,14 @@ func (c ClaudeCode) Run(ctx context.Context, workdir, prompt, resumeID, _ string
 			result.SessionID = cliResult.SessionID
 		}
 	}
-	if runErr != nil {
-		if le := limitErrorFor("claude", string(stderr)+"\n"+string(stdout)); le != nil {
-			return result, le
-		}
-		return result, fmt.Errorf("claude failed: %w: %s", runErr, textutil.Truncate(string(stderr), 2000))
+	var reported string
+	if parseErr == nil && (cliResult.IsError || (cliResult.Subtype != "" && cliResult.Subtype != "success")) {
+		// The subtype names the failure ("error_max_turns"); the result is
+		// whatever the CLI had to say about it, which may be the limit notice.
+		reported = strings.TrimSpace(cliResult.Subtype + ": " + cliResult.Result)
 	}
-	if parseErr != nil {
-		return result, fmt.Errorf("parse claude output: %w: %s", parseErr, textutil.Truncate(string(stdout), 2000))
-	}
-	if cliResult.IsError || (cliResult.Subtype != "" && cliResult.Subtype != "success") {
-		if le := limitErrorFor("claude", cliResult.Result+" "+cliResult.Subtype); le != nil {
-			return result, le
-		}
-		return result, fmt.Errorf("claude run ended with %q: %s", cliResult.Subtype, textutil.Truncate(cliResult.Result, 2000))
-	}
-	return result, nil
+	return finishRun(runOutcome{
+		name: "claude", result: result, runErr: runErr, stdout: stdout, stderr: stderr,
+		parseErr: parseErr, reported: reported,
+	})
 }

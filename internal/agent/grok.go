@@ -3,10 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
-
-	"github.com/pliu/codey/internal/textutil"
 )
 
 // Grok drives the Grok Build CLI (`grok -p`).
@@ -89,24 +86,15 @@ func (g Grok) Run(ctx context.Context, workdir, prompt, resumeID, _ string) (*Re
 		}
 	}
 
-	if runErr != nil {
-		detail := string(stderr)
-		if parseErr == nil && res.Type == "error" && res.Message != "" {
-			detail = res.Message
+	var reported string
+	if parseErr == nil && res.Type == "error" {
+		reported = res.Message
+		if reported == "" {
+			reported = "error object without a message"
 		}
-		if le := limitErrorFor("grok", detail+"\n"+string(stdout)); le != nil {
-			return result, le
-		}
-		return result, fmt.Errorf("grok failed: %w: %s", runErr, textutil.Truncate(detail, 2000))
 	}
-	if parseErr != nil {
-		return result, fmt.Errorf("parse grok output: %w: %s", parseErr, textutil.Truncate(string(stdout), 2000))
-	}
-	if res.Type == "error" {
-		if le := limitErrorFor("grok", res.Message); le != nil {
-			return result, le
-		}
-		return result, fmt.Errorf("grok run ended with error: %s", textutil.Truncate(res.Message, 2000))
-	}
-	return result, nil
+	return finishRun(runOutcome{
+		name: "grok", result: result, runErr: runErr, stdout: stdout, stderr: stderr,
+		detail: reported, parseErr: parseErr, reported: reported,
+	})
 }

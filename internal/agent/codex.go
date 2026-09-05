@@ -4,10 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
-
-	"github.com/pliu/codey/internal/textutil"
 )
 
 // Codex drives the OpenAI Codex CLI (`codex exec`).
@@ -83,29 +80,10 @@ func (c Codex) Run(ctx context.Context, workdir, prompt, resumeID, resumeState s
 			result.ResumeState = string(b)
 		}
 	}
-	if runErr != nil {
-		// The reported message is bounded like every other message this
-		// returns; it is empty when the stream carried no error event, which
-		// is where stderr takes over.
-		detail := textutil.Truncate(codexErr, 2000)
-		if detail == "" {
-			detail = textutil.Truncate(string(stderr), 2000)
-		}
-		if le := limitErrorFor("codex", codexErr+"\n"+string(stderr)); le != nil {
-			return result, le
-		}
-		return result, fmt.Errorf("codex failed: %w: %s", runErr, detail)
-	}
-	if codexErr != "" {
-		if le := limitErrorFor("codex", codexErr); le != nil {
-			return result, le
-		}
-		return result, fmt.Errorf("codex run reported an error: %s", textutil.Truncate(codexErr, 2000))
-	}
-	if sessionID == "" {
-		return result, fmt.Errorf("codex output missing thread id: %s", textutil.Truncate(string(stdout), 2000))
-	}
-	return result, nil
+	return finishRun(runOutcome{
+		name: "codex", result: result, runErr: runErr, stdout: stdout, stderr: stderr,
+		detail: codexErr, reported: codexErr, needsID: true,
+	})
 }
 
 // parseCodexOutput scans the JSONL stream for the thread id, the last agent

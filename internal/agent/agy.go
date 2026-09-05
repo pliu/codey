@@ -3,11 +3,8 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
-
-	"github.com/pliu/codey/internal/textutil"
 )
 
 // Agy drives the Google Antigravity CLI (`agy -p`).
@@ -114,40 +111,15 @@ func (a Agy) Run(ctx context.Context, workdir, prompt, resumeID, _ string) (*Res
 	if parseErr == nil {
 		result.Result = res.Response
 	}
-	if runErr != nil {
-		// res.Error is the CLI's own message and can be long — an invalid
-		// model selection reports the whole model list — so it is bounded like
-		// every other message this returns. It is empty whenever parsing
-		// failed, so stderr covers that case too.
-		detail := textutil.Truncate(res.Error, 2000)
-		if detail == "" {
-			detail = textutil.Truncate(string(stderr), 2000)
-		}
-		if le := limitErrorFor("agy", detail+"\n"+string(stdout)); le != nil {
-			return result, le
-		}
-		return result, fmt.Errorf("agy failed: %w: %s", runErr, detail)
+	// res.Error is the CLI's own account of a failure (an invalid model
+	// selection reports the whole model list); a non-SUCCESS status without
+	// one is still a failure.
+	reported := res.Error
+	if parseErr == nil && reported == "" && res.Status != "" && res.Status != "SUCCESS" {
+		reported = "run ended with status " + res.Status
 	}
-	if parseErr != nil {
-		return result, fmt.Errorf("parse agy output: %w: %s", parseErr, textutil.Truncate(string(stdout), 2000))
-	}
-	if res.Status != "" && res.Status != "SUCCESS" {
-		if le := limitErrorFor("agy", res.Error); le != nil {
-			return result, le
-		}
-		if res.Error == "" {
-			res.Error = "agy run ended with status " + res.Status
-		}
-		return result, fmt.Errorf("agy run reported an error: %s", textutil.Truncate(res.Error, 2000))
-	}
-	if res.Error != "" {
-		if le := limitErrorFor("agy", res.Error); le != nil {
-			return result, le
-		}
-		return result, fmt.Errorf("agy run reported an error: %s", textutil.Truncate(res.Error, 2000))
-	}
-	if sessionID == "" {
-		return result, fmt.Errorf("agy output missing conversation id: %s", textutil.Truncate(string(stdout), 2000))
-	}
-	return result, nil
+	return finishRun(runOutcome{
+		name: "agy", result: result, runErr: runErr, stdout: stdout, stderr: stderr,
+		detail: res.Error, parseErr: parseErr, reported: reported, needsID: true,
+	})
 }

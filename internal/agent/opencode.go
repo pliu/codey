@@ -4,12 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
-
-	"github.com/pliu/codey/internal/textutil"
 )
 
 // OpenCode drives the opencode CLI (`opencode run`).
@@ -102,29 +99,10 @@ func (o OpenCode) Run(ctx context.Context, workdir, prompt, resumeID, _ string) 
 		sessionID = resumeID
 	}
 	result := &Result{SessionID: sessionID, Result: message, CostUSD: costUSD}
-	if runErr != nil {
-		// The reported message is bounded like every other message this
-		// returns; it is empty when the stream carried no error event, which
-		// is where stderr takes over.
-		detail := textutil.Truncate(errMsg, 2000)
-		if detail == "" {
-			detail = textutil.Truncate(string(stderr), 2000)
-		}
-		if le := limitErrorFor("opencode", detail+"\n"+string(stdout)); le != nil {
-			return result, le
-		}
-		return result, fmt.Errorf("opencode failed: %w: %s", runErr, detail)
-	}
-	if errMsg != "" {
-		if le := limitErrorFor("opencode", errMsg); le != nil {
-			return result, le
-		}
-		return result, fmt.Errorf("opencode run reported an error: %s", textutil.Truncate(errMsg, 2000))
-	}
-	if sessionID == "" {
-		return result, fmt.Errorf("opencode output missing session id: %s", textutil.Truncate(string(stdout), 2000))
-	}
-	return result, nil
+	return finishRun(runOutcome{
+		name: "opencode", result: result, runErr: runErr, stdout: stdout, stderr: stderr,
+		detail: errMsg, reported: errMsg, needsID: true,
+	})
 }
 
 // parseOpenCodeOutput scans the JSONL stream for the session id, the final

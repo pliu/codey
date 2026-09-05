@@ -8,10 +8,19 @@
 // The package is split by concern:
 //   - manager.go: shared state, session creation, and manual lifecycle
 //     operations (rerun, close, startup recovery).
+//   - state.go: which task a session's persisted state calls for next.
+//   - agents.go: agent selection, per-agent gating, and usage-limit pauses.
+//   - launch.go: running tasks, deduped per session and gated per agent.
+//   - workspace.go: clones, commits, pushes, and the token-free remote.
 //   - initial.go: a session's first turn - workspace, agent, pull request.
+//   - turn.go: one agent turn, with its timeout and checkpoint.
+//   - continuation.go: resuming a checkpointed turn.
+//   - delivery.go: the durable push/PR/comment/review step after a turn.
+//   - rebase.go: a reply whose push was rejected because the branch moved.
 //   - poll.go: the poll loop and the PR work unit (comments/commits -> reply).
 //   - issues.go: label-driven issue sessions.
 //   - review.go: one-shot PR review sessions (comment triggers and API).
+//   - branch_cleanup.go: deleting the remote branch after merge or close.
 //   - prompts.go: the prompt templates sent to coding agents.
 //   - quoting.go: how a comment history is rendered into those prompts.
 //   - markers.go: the markers and footers codey stamps its own posts with, and
@@ -26,7 +35,6 @@ import (
 	"fmt"
 	"log"
 	mrand "math/rand/v2"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -34,7 +42,6 @@ import (
 	"time"
 
 	"github.com/pliu/codey/internal/agent"
-	"github.com/pliu/codey/internal/gitops"
 	"github.com/pliu/codey/internal/hosting"
 	"github.com/pliu/codey/internal/notify"
 	"github.com/pliu/codey/internal/session"
@@ -110,146 +117,6 @@ func New(st store.Store, registry *hosting.Registry, agents *agent.Registry, not
 		randIntn:           mrand.IntN,
 		startupLimitWindow: defaultStartupLimitWindow,
 	}
-}
-
-// gateFor returns the gate for an agent, creating it on first use. Each agent
-// has its own concurrency cap and usage-limit pause.
-func (m *Manager) gateFor(agentName string) *gate {
-	m.gatesMu.Lock()
-	defer m.gatesMu.Unlock()
-	g, ok := m.gates[agentName]
-	if !ok {
-		g = newGate(m.cfg.MaxConcurrency)
-		m.gates[agentName] = g
-	}
-	return g
-}
-
-// agentName resolves the agent a session runs on, falling back to the default
-// for older sessions stored before the field existed.
-func (m *Manager) agentName(s session.Session) string {
-	if s.Agent != "" {
-		return s.Agent
-	}
-	return m.agents.Default()
-}
-
-// sessionGate is the gate of the agent a session runs on.
-func (m *Manager) sessionGate(s session.Session) *gate { return m.gateFor(m.agentName(s)) }
-
-// availableAgents returns the agents that can take work right now: discovered
-// on this host (per the registry's latest probe of installed CLIs) and not
-// paused for a usage limit. When exclude is non-empty it is omitted (used when
-// reassigning away from a throttled agent).
-func (m *Manager) availableAgents(exclude string) []string {
-	var available []string
-	for _, name := range m.agents.Available() {
-		if name == exclude {
-			continue
-		}
-		if _, paused := m.gateFor(name).paused(); !paused {
-			available = append(available, name)
-		}
-	}
-	return available
-}
-
-// pickAgent resolves the coding agent for a new session. A caller-specified
-// agent is honored verbatim. When none is specified, one is chosen at random
-// from the agents that are currently available — discovered on this host and
-// not paused on a usage limit — so sessions spread across the providers that
-// still have budget. When every discovered agent is paused, it falls back to
-// the default; if the default itself isn't discovered on this host, another
-// discovered agent is picked at random instead. The chosen name is stored on
-// the session and reused for every later turn, so a session never switches
-// agents mid-flight.
-func (m *Manager) pickAgent(requested string) string {
-	if requested != "" {
-		return requested
-	}
-	if available := m.availableAgents(""); len(available) > 0 {
-		return available[m.randIntn(len(available))]
-	}
-	discovered := m.agents.Available()
-	if len(discovered) == 0 || m.agents.IsAvailable(m.agents.Default()) {
-		return m.agents.Default()
-	}
-	return discovered[m.randIntn(len(discovered))]
-}
-
-// pauseForLimit holds every session on the agent until its usage limit is
-// expected to refresh (the reported reset time, or now + LimitCooldown when the
-// agent didn't report one). The paused sessions are retried automatically: the
-// poll loop relaunches pending initial tasks and rediscovers watched-PR work
-// once the pause lifts.
-func (m *Manager) pauseForLimit(le *agent.LimitError, sessionID, agentName string) {
-	until := le.RetryAt
-	if until.IsZero() {
-		until = time.Now().Add(m.cfg.LimitCooldown)
-	}
-	m.gateFor(agentName).pause(until)
-	log.Printf("session %s: agent %q hit a usage limit; pausing its sessions until %s",
-		sessionID, agentName, until.UTC().Format(time.RFC3339))
-}
-
-// handleAgentLimit is what a one-shot task does when its agent turn came back
-// throttled: restart the session on another agent if the limit rejected it at
-// startup, otherwise hold this agent until its budget refreshes and let the
-// poll loop pick the work back up.
-//
-// Whether the turn was checkpointed does not enter into it. A checkpoint pins
-// the partially-completed turn to this agent and workspace, so it can only be
-// resumed after a pause — which is what the non-startup branch does anyway, and
-// runCheckpointableAgentTurn never reports a checkpoint and a startup limit
-// together (a startup limit returns before checkpointing). Callers that keep a
-// checkpointed workspace alive rather than reverting it, like runWorkUnit, need
-// the flag; deciding between these two responses does not.
-func (m *Manager) handleAgentLimit(le *agent.LimitError, s session.Session, startupLimit bool) {
-	if startupLimit {
-		m.restartAfterStartupLimit(le, s)
-		return
-	}
-	m.pauseForLimit(le, s.ID, m.agentName(s))
-}
-
-// restartAfterStartupLimit reacts to a limit that rejected an auto-selected
-// agent within the startup window. It pauses that agent, discards any provider
-// conversation/resume state the failed startup happened to return, clears the
-// workspace, and immediately relaunches the session on another available
-// agent. If every other agent is unavailable, the session remains pending and
-// retries fresh after the failed agent's pause lifts.
-func (m *Manager) restartAfterStartupLimit(le *agent.LimitError, s session.Session) {
-	if current, ok, err := m.store.Get(s.ID); err == nil && ok {
-		s = current
-	}
-	current := m.agentName(s)
-	m.pauseForLimit(le, s.ID, current)
-	available := m.availableAgents(current)
-	if len(available) == 0 {
-		return // nothing else free; wait out current's throttle
-	}
-	next := available[m.randIntn(len(available))]
-	updated, err := m.updateUnlessTerminal(s.ID, func(x *session.Session) {
-		x.Agent = next
-		x.AgentSessionID = ""
-		x.AgentResumeState = ""
-		x.PendingAgentRun = nil
-		x.PendingDelivery = nil
-		x.ConsecutiveErrors = 0
-		x.Error = ""
-	})
-	if err != nil || !updated {
-		if err != nil {
-			log.Printf("session %s: reset after agent %q startup limit: %v", s.ID, current, err)
-		}
-		return
-	}
-	m.releaseWorkspace(s)
-	m.inflightMu.Lock()
-	m.relaunchFresh[s.ID] = true
-	m.inflightMu.Unlock()
-	log.Printf("session %s: agent %q hit a startup limit; restarting fresh on available agent %q",
-		s.ID, current, next)
 }
 
 // runAgent runs one turn of the session's coding agent (or the test override)
@@ -338,13 +205,6 @@ func (m *Manager) updateBestEffort(id, what string, fn func(*session.Session)) {
 		log.Printf("session %s: %s: %v", id, what, err)
 	}
 }
-
-// AvailableAgentNames returns the agent names discovered on this host.
-// DefaultAgentName returns the default. Both back the GET /api/agents
-// endpoint, which deliberately omits undiscovered agents: they can't take
-// sessions, so clients have no use for them.
-func (m *Manager) AvailableAgentNames() []string { return m.agents.Available() }
-func (m *Manager) DefaultAgentName() string      { return m.agents.Default() }
 
 // emit delivers an event to the global notifier and, if the session has its
 // own webhook, to that too.
@@ -441,29 +301,6 @@ func (m *Manager) validateRequest(webhookURL, agentName string) error {
 	return nil
 }
 
-// usableAgentOrAuto keeps a requested agent name only when it names an agent
-// that can actually run here. Anything else falls back to automatic selection.
-// It serves the requests that arrive as text on the hosting provider — a review
-// trigger comment, an issue directive — where there is nobody to report a
-// validation error to, and refusing the work outright over a typo or a CLI
-// missing from this host is worse than picking an agent. Requests made through
-// the API get validateRequest instead, which rejects them. source names the
-// request in the log line that records the fallback.
-func (m *Manager) usableAgentOrAuto(requested, source string) string {
-	if requested == "" {
-		return ""
-	}
-	if _, err := m.agents.Get(requested); err != nil {
-		log.Printf("%s requested unknown agent %q; selecting an available agent", source, requested)
-		return ""
-	}
-	if !m.agents.IsAvailable(requested) {
-		log.Printf("%s requested agent %q, which is not installed on this host; selecting an available agent", source, requested)
-		return ""
-	}
-	return requested
-}
-
 // sessionSpec is what every way of creating a session has to say: which mode it
 // runs in, where the work lives, and how the agent and notifications were
 // requested. agent is the requested name, not the resolved one — newSession
@@ -524,156 +361,6 @@ func IsUpstream(err error) bool {
 	return errors.As(err, &u)
 }
 
-// launch runs task(id) in a goroutine when a concurrency slot is free for the
-// session's agent, the agent is not paused for a usage limit, and the session
-// isn't already launched. Otherwise it does nothing: the session stays pending
-// and the poll loop relaunches it once a slot frees or the pause lifts. A
-// non-nil ready filter can veto the launch based on the loaded session. When
-// gated is false the agent gate is bypassed — only the inflight dedup applies —
-// for tasks that don't consume coding-agent quota or concurrency.
-func (m *Manager) launch(id string, gated bool, ready func(session.Session) bool, task func(string)) {
-	s, ok, err := m.store.Get(id)
-	if err != nil || !ok {
-		return
-	}
-	if ready != nil && !ready(s) {
-		return
-	}
-	var g *gate
-	if gated {
-		g = m.sessionGate(s)
-	}
-	m.inflightMu.Lock()
-	if m.inflight[id] {
-		m.inflightMu.Unlock()
-		return
-	}
-	if g != nil && !g.acquire() {
-		m.inflightMu.Unlock()
-		return
-	}
-	m.inflight[id] = true
-	m.inflightMu.Unlock()
-	go func() {
-		defer func() {
-			if g != nil {
-				g.release()
-			}
-			m.inflightMu.Lock()
-			delete(m.inflight, id)
-			relaunchFresh := m.relaunchFresh[id]
-			delete(m.relaunchFresh, id)
-			m.inflightMu.Unlock()
-			if relaunchFresh {
-				m.startFreshSession(id)
-			}
-		}()
-		task(id)
-	}()
-}
-
-// startFreshSession starts the initial action for a just-reassigned session.
-// It is called only after the previous launch released its inflight marker and
-// old agent gate, so the replacement agent can acquire its own slot at once.
-func (m *Manager) startFreshSession(id string) {
-	s, ok, err := m.store.Get(id)
-	if err != nil || !ok || s.Status != session.StatusWorking {
-		return
-	}
-	if start := m.starter(nextSessionAction(s)); start != nil {
-		start(id)
-	}
-}
-
-// failTask counts one failed attempt at a session's task. Until the configured
-// MaxConsecutiveErrors threshold is reached, the session is left pending and
-// the poll loop relaunches it. At the threshold it flips to error and emits an
-// event. This mirrors how the poll loop retries
-// watched-PR work and how usage-limit pauses resume, so a transient agent
-// error (e.g. the CLI exiting 1) gets another shot rather than killing the
-// session outright. kind names the task in logs; eventTitle heads the
-// notification when the session gives up.
-func (m *Manager) failTask(ctx context.Context, id, kind, eventTitle string, err error) {
-	gaveUp := false
-	updated, _ := m.updateUnlessTerminal(id, func(s *session.Session) {
-		s.ConsecutiveErrors++
-		if s.ConsecutiveErrors >= m.cfg.MaxConsecutiveErrors {
-			s.Status = session.StatusError
-			s.Error = gitops.RedactToken(err.Error())
-			gaveUp = true
-		}
-	})
-	if !updated {
-		return
-	}
-	if !gaveUp {
-		log.Printf("session %s: %s failed, will retry: %v", id, kind, err)
-		return
-	}
-	log.Printf("session %s: %s failed, giving up after %d attempts: %v",
-		id, kind, m.cfg.MaxConsecutiveErrors, err)
-	if cur, ok, _ := m.store.Get(id); ok {
-		m.emit(ctx, cur, session.EventError, eventTitle, gitops.RedactToken(err.Error()))
-	}
-}
-
-// push refreshes the remote URL (in case the provider token rotated) and pushes.
-func (m *Manager) push(prov hosting.Provider, s session.Session) error {
-	if err := gitops.SetRemote(s.Workspace, prov.CloneURL(s.Owner, s.Repo)); err != nil {
-		return err
-	}
-	return gitops.Push(s.Workspace, s.Branch)
-}
-
-// stripRemoteToken swaps the workspace's tokenized remote for the plain clone
-// URL before an agent turn. The agent runs unsandboxed on untrusted input (PR
-// comments, issue bodies), so the token must not sit in .git/config where a
-// prompt-injected instruction could read it. The full branch history is
-// already local, and push re-embeds the token when it's needed.
-func stripRemoteToken(prov hosting.Provider, s session.Session) error {
-	return gitops.SetRemote(s.Workspace, prov.PlainCloneURL(s.Owner, s.Repo))
-}
-
-// clearWorkspace removes any leftover clone and ensures the workspaces parent
-// directory exists, so the next clone starts fresh (which also makes restart
-// recovery idempotent).
-func clearWorkspace(s session.Session) error {
-	if err := os.RemoveAll(s.Workspace); err != nil {
-		return err
-	}
-	return os.MkdirAll(filepath.Dir(s.Workspace), 0o755)
-}
-
-// freshWorkspace resets the session's workspace to a fresh clone of branch
-// ("" = the provider's default branch).
-func freshWorkspace(prov hosting.Provider, s session.Session, branch string) error {
-	if err := clearWorkspace(s); err != nil {
-		return err
-	}
-	return gitops.Clone(prov.CloneURL(s.Owner, s.Repo), s.Workspace, branch)
-}
-
-// commitIfDirty stages and commits any uncommitted workspace changes, then
-// returns how many commits HEAD is ahead of baseRef. Shared by the initial
-// implement path, issue turns, and PR work units. AheadCount errors are
-// returned (not swallowed): callers must not push/reply/advance cursors when
-// they cannot tell whether local commits need publishing. For work units that
-// previously ignored AheadCount failures, this is an intentional behavior
-// alignment with the initial/issue paths — a persistent failure retries until
-// MaxConsecutiveErrors rather than limping with an unpushed commit.
-func commitIfDirty(workdir, message, baseRef string) (ahead int, err error) {
-	changed, err := gitops.HasChanges(workdir)
-	if err != nil {
-		return 0, err
-	}
-	if changed {
-		if err := gitops.CommitAll(workdir, message); err != nil {
-			return 0, err
-		}
-	}
-	return gitops.AheadCount(workdir, baseRef)
-}
-
 // feedbackFromAllowedUsers partitions PR feedback by its author allowlist.
 // GitHub logins are case-insensitive. A nil allowlist preserves the historical
 // behavior of accepting every user; a configured but empty allowlist accepts
@@ -690,15 +377,6 @@ func feedbackFromAllowedUsers(all []session.Feedback, allowedUsers map[string]st
 		}
 	}
 	return allowed, ignored
-}
-
-// releaseWorkspace deletes the clone; it is recreated on demand for the next
-// work unit. Agent conversation storage is keyed to the workspace path (not
-// its contents), so resuming still works after re-cloning.
-func (m *Manager) releaseWorkspace(s session.Session) {
-	if err := os.RemoveAll(s.Workspace); err != nil {
-		log.Printf("session %s: failed to remove workspace: %v", s.ID, err)
-	}
 }
 
 func isDuplicateClaim(err error) bool {
@@ -746,71 +424,6 @@ func (m *Manager) finishWith(s session.Session, status session.Status, cleanupBr
 			fmt.Sprintf("Closed: %s/%s #%d", s.Owner, s.Repo, sessionRef(s)), "The session was closed.")
 	}
 	return true
-}
-
-const branchCleanupMaxAttempts = 3
-
-// retryBranchCleanup removes codey's remote feature branch and clears the
-// durable pending bit. Failures are counted persistently and retried only up
-// to branchCleanupMaxAttempts; housekeeping never reopens or fails the
-// already-terminal session.
-func (m *Manager) retryBranchCleanup(ctx context.Context, prov hosting.Provider, s session.Session) {
-	if s.Branch == "" {
-		if err := m.clearBranchCleanup(s); err != nil {
-			log.Printf("session %s: record empty branch cleanup, will retry: %v", s.ID, err)
-		}
-		return
-	}
-	if err := prov.DeleteBranch(ctx, s.Owner, s.Repo, s.Branch); err != nil {
-		m.recordBranchCleanupFailure(s, err)
-		return
-	}
-	if err := m.clearBranchCleanup(s); err != nil {
-		log.Printf("session %s: record branch cleanup, will retry: %v", s.ID, err)
-		return
-	}
-	log.Printf("session %s: deleted branch %s/%s %q", s.ID, s.Owner, s.Repo, s.Branch)
-}
-
-func (m *Manager) clearBranchCleanup(s session.Session) error {
-	return m.store.Update(s.ID, func(x *session.Session) {
-		if x.Branch == s.Branch {
-			x.BranchCleanupPending = false
-			x.BranchCleanupAttempts = 0
-		}
-	})
-}
-
-func (m *Manager) recordBranchCleanupFailure(s session.Session, cleanupErr error) {
-	attempts := 0
-	pending := true
-	updated := false
-	err := m.store.Update(s.ID, func(x *session.Session) {
-		if !x.BranchCleanupPending || x.Branch != s.Branch {
-			return
-		}
-		x.BranchCleanupAttempts++
-		attempts = x.BranchCleanupAttempts
-		if attempts >= branchCleanupMaxAttempts {
-			x.BranchCleanupPending = false
-			pending = false
-		}
-		updated = true
-	})
-	if err != nil {
-		log.Printf("session %s: record failed branch cleanup attempt: %v", s.ID, err)
-		return
-	}
-	if !updated {
-		return
-	}
-	if !pending {
-		log.Printf("session %s: delete branch %s/%s %q failed after %d attempts; giving up: %v",
-			s.ID, s.Owner, s.Repo, s.Branch, attempts, cleanupErr)
-		return
-	}
-	log.Printf("session %s: delete branch %s/%s %q attempt %d/%d failed, will retry: %v",
-		s.ID, s.Owner, s.Repo, s.Branch, attempts, branchCleanupMaxAttempts, cleanupErr)
 }
 
 // Rerun revives a session that gave up (status error), clearing the error and

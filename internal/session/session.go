@@ -100,20 +100,34 @@ const (
 // CompletedOutput is saved before local finalization so restart recovery does
 // not invoke the agent a second time.
 type PendingAgentRun struct {
-	Kind                   string    `json:"kind"`
-	AgentSessionID         string    `json:"agent_session_id"`
-	PreviousAgentSessionID string    `json:"previous_agent_session_id,omitempty"`
-	OriginalPrompt         string    `json:"original_prompt"`
-	WatchDriven            bool      `json:"watch_driven,omitempty"`
-	LastCheckedAt          time.Time `json:"last_checked_at,omitzero"`
-	HeadSHA                string    `json:"head_sha,omitempty"`
-	Summary                string    `json:"summary,omitempty"`
-	Completed              bool      `json:"completed,omitempty"`
-	CompletedOutput        string    `json:"completed_output,omitempty"`
-	// NotStarted marks a checkpoint written before its turn ever ran, so the
-	// first launch sends OriginalPrompt itself rather than a continuation of
-	// it. It is cleared once the agent has been sent the prompt; a checkpoint
-	// taken from an interrupted run (every other kind) never sets it.
+	Kind string `json:"kind"`
+	// AgentSessionID is the conversation to resume; PreviousAgentSessionID is
+	// the session's conversation from before the turn, restored if the
+	// checkpoint is abandoned, and compared against AgentSessionID to decide
+	// whether the resumed conversation ever saw OriginalPrompt.
+	AgentSessionID         string `json:"agent_session_id"`
+	PreviousAgentSessionID string `json:"previous_agent_session_id,omitempty"`
+	OriginalPrompt         string `json:"original_prompt"`
+	// WatchDriven marks a turn the poll loop started for PR or issue activity,
+	// whose finalization failures are retried by rediscovery rather than
+	// counted.
+	WatchDriven bool `json:"watch_driven,omitempty"`
+	// Completed and CompletedOutput record a resumed agent that finished, so a
+	// crash during finalization does not run it a second time.
+	Completed       bool   `json:"completed,omitempty"`
+	CompletedOutput string `json:"completed_output,omitempty"`
+
+	// Feedback and issue turns: the cursor state the completed turn advances
+	// the session to, and (PR feedback) the remote head it was based on and
+	// the summary its notification carries.
+	LastCheckedAt time.Time `json:"last_checked_at,omitzero"`
+	HeadSHA       string    `json:"head_sha,omitempty"` // review turns: the PR head under review
+	Summary       string    `json:"summary,omitempty"`
+
+	// Rebase turns only. NotStarted marks a checkpoint written before its
+	// turn ever ran, so the first launch sends OriginalPrompt itself rather
+	// than a continuation of it; it is cleared once the agent has been sent
+	// the prompt. A checkpoint taken from an interrupted run never sets it.
 	NotStarted bool `json:"not_started,omitempty"`
 }
 
