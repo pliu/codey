@@ -91,7 +91,8 @@ const (
 	// ever runs (see NotStarted), so that it runs through the same gated,
 	// pausable, recoverable path as every other agent turn instead of inline
 	// in the delivery that needed it.
-	PendingAgentRebase = "rebase"
+	PendingAgentRebase     = "rebase"
+	PendingAgentBaseRebase = "base_rebase"
 )
 
 // PendingAgentRun checkpoints an interrupted or completed agent turn. The
@@ -123,8 +124,17 @@ type PendingAgentRun struct {
 	LastCheckedAt time.Time `json:"last_checked_at,omitzero"`
 	HeadSHA       string    `json:"head_sha,omitempty"` // review turns: the PR head under review
 	Summary       string    `json:"summary,omitempty"`
+	// LeaseSHA pins a rewritten feedback branch's push to the remote head
+	// observed before rebasing, independent of subsequent fetches.
+	LeaseSHA string `json:"lease_sha,omitempty"`
+	// Base-rebase conflict turns retain the feedback to run after the server
+	// finishes rebasing. The nested turn has no Feedback of its own.
+	Feedback      *PendingAgentRun `json:"feedback,omitempty"`
+	RebaseBranch  string           `json:"rebase_branch,omitempty"`
+	RebaseHeadSHA string           `json:"rebase_head_sha,omitempty"`
+	ConflictTurns int              `json:"conflict_turns,omitempty"`
 
-	// Rebase turns only. NotStarted marks a checkpoint written before its
+	// NotStarted marks a checkpoint written before its
 	// turn ever ran, so the first launch sends OriginalPrompt itself rather
 	// than a continuation of it; it is cleared once the agent has been sent
 	// the prompt. A checkpoint taken from an interrupted run never sets it.
@@ -164,8 +174,12 @@ type PendingDelivery struct {
 	// branch that moved under its push, and ConflictTurns how many agent turns
 	// the current rebase has spent resolving conflicts. Both are persisted so
 	// the bounds on them hold across attempts and restarts.
-	RebaseRounds  int `json:"rebase_rounds,omitempty"`
-	ConflictTurns int `json:"conflict_turns,omitempty"`
+	RebaseRounds  int    `json:"rebase_rounds,omitempty"`
+	ConflictTurns int    `json:"conflict_turns,omitempty"`
+	LeaseSHA      string `json:"lease_sha,omitempty"`
+	// MergeHeadSHA checkpoints integration of a concurrent push after a lease
+	// rejection. It is cleared only after that exact commit is incorporated.
+	MergeHeadSHA string `json:"merge_head_sha,omitempty"`
 }
 
 // AgentRun is the durable diagnostic record for one invocation of a coding

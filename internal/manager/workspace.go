@@ -20,6 +20,9 @@ func (m *Manager) push(ctx context.Context, prov hosting.Provider, s session.Ses
 	if err := gitops.SetRemote(ctx, s.Workspace, prov.CloneURL(s.Owner, s.Repo)); err != nil {
 		return err
 	}
+	if s.PendingDelivery != nil && s.PendingDelivery.LeaseSHA != "" {
+		return gitops.PushWithLease(ctx, s.Workspace, s.Branch, s.PendingDelivery.LeaseSHA)
+	}
 	return gitops.Push(ctx, s.Workspace, s.Branch)
 }
 

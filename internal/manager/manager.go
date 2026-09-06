@@ -458,6 +458,13 @@ func (m *Manager) Rerun(id string) error {
 	updated, err := m.resume(s, func(x *session.Session) {
 		x.ConsecutiveErrors = 0
 		x.Error = ""
+		if pending := x.PendingAgentRun; pending != nil && pending.Kind == session.PendingAgentBaseRebase && pending.ConflictTurns >= maxConflictTurns {
+			// An explicit rerun grants a fresh conflict-resolution budget.
+			// Replaying completed finalization would immediately exhaust it again.
+			pending.ConflictTurns = 1
+			pending.Completed, pending.CompletedOutput = false, ""
+			pending.NotStarted = true
+		}
 	})
 	if err != nil {
 		return err

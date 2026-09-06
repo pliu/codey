@@ -56,15 +56,31 @@ func (m *Manager) deliverPending(ctx context.Context, prov hosting.Provider, s s
 		return nil
 	}
 	if pending.Push {
-		err := m.pushWithRetry(ctx, prov, s)
+		var err error
+		if pending.MergeHeadSHA != "" {
+			// Recover an integration checkpoint before any push, including a
+			// crash between starting a merge and scheduling its conflict turn.
+			err = m.integrateLeaseHead(ctx, s, pending)
+		}
+		if err == nil {
+			err = m.pushWithRetry(ctx, prov, s)
+		}
+		if errors.Is(err, errRebaseAwaitingAgent) {
+			return nil
+		}
 		prReply := pending.Kind == session.PendingComment && s.PRNumber != 0
-		if err != nil && prReply && gitops.IsNonFastForward(err) {
+		var integrationFailure *rebaseFailure
+		if err != nil && prReply && !errors.As(err, &integrationFailure) && gitops.IsNonFastForward(err) {
 			// Someone pushed to the branch meanwhile: rebase onto their commits
 			// and push again. A rebase that conflicts is handed to the agent as
 			// a pending run of its own; the delivery is then neither done nor
 			// failed, and nothing here may touch the workspace or the pending
 			// state, so it reports success and completeRebaseTurn finishes it.
-			err = m.rebaseAndRepush(ctx, prov, s, pending, err)
+			if pending.LeaseSHA != "" {
+				err = m.mergeAndRepush(ctx, prov, s, pending, err)
+			} else {
+				err = m.rebaseAndRepush(ctx, prov, s, pending, err)
+			}
 			if errors.Is(err, errRebaseAwaitingAgent) {
 				return nil
 			}

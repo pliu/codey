@@ -320,6 +320,15 @@ func (m *Manager) runWorkUnit(ctx context.Context, prov hosting.Provider, s sess
 		HeadSHA:        headSHA,
 		Summary:        replySummary(promptFeedback, newCommits),
 	}
+	deferred, err := m.rebaseFeedback(ctx, s, &continuation)
+	if err != nil {
+		m.revertWatchTurn(s)
+		return err
+	}
+	if deferred {
+		return nil
+	}
+	prompt = continuation.OriginalPrompt
 	res, _, err := m.runCheckpointableAgentTurn(ctx, prov, s, "feedback", prompt, s.AgentSessionID, continuation)
 	if err == nil {
 		err = m.completeFeedbackTurn(ctx, prov, s, res, continuation)
@@ -354,7 +363,8 @@ func (m *Manager) completeFeedbackTurn(ctx context.Context, prov hosting.Provide
 	if err != nil {
 		return err
 	}
-	if ahead > 0 {
+	push := ahead > 0 || continuation.LeaseSHA != ""
+	if push {
 		newLastHead, err = gitops.HeadSHA(ctx, s.Workspace)
 		if err != nil {
 			return err
@@ -365,7 +375,8 @@ func (m *Manager) completeFeedbackTurn(ctx context.Context, prov hosting.Provide
 		Kind: session.PendingComment, Body: m.agentReplyBody(s, res.Result),
 		LastCheckedAt: continuation.LastCheckedAt, LastHeadSHA: newLastHead,
 		BaseHeadSHA: continuation.HeadSHA,
-		Summary:     continuation.Summary, Push: ahead > 0,
+		Summary:     continuation.Summary, Push: push,
+		LeaseSHA: continuation.LeaseSHA,
 	}
 	if err := m.savePendingDelivery(s.ID, res.SessionID, pending); err != nil {
 		return err

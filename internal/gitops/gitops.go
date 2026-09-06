@@ -226,7 +226,7 @@ func CommitAll(ctx context.Context, dir, message string) error {
 
 // Fetch updates the workspace's view of origin.
 func Fetch(ctx context.Context, dir string) error {
-	_, err := run(ctx, dir, "fetch", "origin")
+	_, err := run(ctx, dir, "fetch", "--prune", "origin")
 	return err
 }
 
@@ -331,6 +331,61 @@ func HeadSHA(ctx context.Context, dir string) (string, error) {
 	return run(ctx, dir, "rev-parse", "HEAD")
 }
 
+func RefSHA(ctx context.Context, dir, ref string) (string, error) {
+	return run(ctx, dir, "rev-parse", "--verify", ref+"^{commit}")
+}
+
+// DefaultBranch reads the default advertised by origin when freshly cloned.
+func DefaultBranch(ctx context.Context, dir string) (string, error) {
+	ref, err := run(ctx, dir, "symbolic-ref", "refs/remotes/origin/HEAD")
+	return strings.TrimPrefix(ref, "refs/remotes/origin/"), err
+}
+
+func IsAncestor(ctx context.Context, dir, ancestor, descendant string) (bool, error) {
+	base, err := run(ctx, dir, "merge-base", ancestor, descendant)
+	if err != nil {
+		return false, err
+	}
+	sha, err := RefSHA(ctx, dir, ancestor)
+	return base == sha, err
+}
+
+// Merge preserves the ancestry of concurrent commits when the local branch
+// has already been rebased onto the default branch.
+func Merge(ctx context.Context, dir, ref string) (bool, error) {
+	_, err := run(ctx, dir, identityArgs("merge", "--no-edit", ref)...)
+	if err != nil && MergeInProgress(ctx, dir) {
+		return true, nil
+	}
+	return false, err
+}
+
+// ConnectRebasedHistory records that the old, leased PR head has already been
+// incorporated by the rebase. Its old tree must not be merged back over the
+// rewritten tree. This gives the subsequent merge of new remote commits the
+// correct base and avoids spurious add/add conflicts for rebased files.
+func ConnectRebasedHistory(ctx context.Context, dir, oldHead string) error {
+	_, err := run(ctx, dir, identityArgs("merge", "-s", "ours", "--no-edit", oldHead)...)
+	return err
+}
+
+func MergeInProgress(ctx context.Context, dir string) bool {
+	return RefExists(ctx, dir, "MERGE_HEAD")
+}
+
+func ContinueMerge(ctx context.Context, dir string) error {
+	if _, err := run(ctx, dir, "add", "-A"); err != nil {
+		return err
+	}
+	_, err := run(ctx, dir, identityArgs("commit", "--no-edit")...)
+	return err
+}
+
+func AbortMerge(ctx context.Context, dir string) error {
+	_, err := run(ctx, dir, "merge", "--abort")
+	return err
+}
+
 // AheadCount returns the number of commits HEAD is ahead of the given ref.
 func AheadCount(ctx context.Context, dir, ref string) (int, error) {
 	out, err := run(ctx, dir, "rev-list", "--count", ref+"..HEAD")
@@ -349,5 +404,13 @@ func SetRemote(ctx context.Context, dir, url string) error {
 
 func Push(ctx context.Context, dir, branch string) error {
 	_, err := run(ctx, dir, "push", "-u", "origin", branch)
+	return err
+}
+
+// PushWithLease never derives its expectation from mutable remote-tracking
+// refs: even an agent's fetch must not authorize overwriting another push.
+func PushWithLease(ctx context.Context, dir, branch, expected string) error {
+	_, err := run(ctx, dir, "push", "-u", "--force-with-lease=refs/heads/"+branch+":"+expected,
+		"origin", "HEAD:refs/heads/"+branch)
 	return err
 }

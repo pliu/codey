@@ -130,7 +130,7 @@ func (m *Manager) runPendingAgentTask(ctx context.Context, s session.Session) {
 
 	if err := m.completeAgentContinuation(ctx, prov, s, pending, res); err != nil {
 		policy := countFailures
-		if pending.WatchDriven {
+		if pending.WatchDriven && pending.Kind != session.PendingAgentBaseRebase {
 			policy = retryFinalizationFailures
 		}
 		m.handleTaskError(ctx, s, policy, "continuation finalization", "Agent continuation failed", err)
@@ -149,6 +149,8 @@ func (m *Manager) completeAgentContinuation(ctx context.Context, prov hosting.Pr
 		return m.completeFeedbackTurn(ctx, prov, s, res, pending)
 	case session.PendingAgentRebase:
 		return m.completeRebaseTurn(ctx, prov, s, res)
+	case session.PendingAgentBaseRebase:
+		return m.completeBaseRebaseTurn(ctx, s, pending, res)
 	case session.PendingAgentReview:
 		// Re-check even though runPendingAgentTask guarded before the agent ran:
 		// the PR may have closed or gained commits during the (long) agent turn.

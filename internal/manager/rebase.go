@@ -143,6 +143,11 @@ func (m *Manager) fetch(ctx context.Context, prov hosting.Provider, s session.Se
 // workspace if it was left mid-rebase, and returns the failure the delivery
 // gives up with.
 func (m *Manager) giveUpRebase(ctx context.Context, s session.Session, rejection, reason string) error {
+	if gitops.MergeInProgress(ctx, s.Workspace) {
+		if err := gitops.AbortMerge(ctx, s.Workspace); err != nil {
+			log.Printf("session %s: abort merge: %v", s.ID, err)
+		}
+	}
 	if gitops.RebaseInProgress(ctx, s.Workspace) {
 		if err := gitops.AbortRebase(ctx, s.Workspace); err != nil {
 			log.Printf("session %s: abort rebase: %v", s.ID, err)
@@ -182,12 +187,16 @@ func (m *Manager) scheduleConflictTurn(ctx context.Context, s session.Session, p
 	}
 	pending.ConflictTurns++
 	again := pending.ConflictTurns > 1
+	prompt := rebaseConflictPrompt(s, files, again)
+	if pending.MergeHeadSHA != "" {
+		prompt = leaseConflictPrompt(s, files, again)
+	}
 	err = m.saveRebaseState(s.ID, pending, func(x *session.Session) {
 		x.PendingAgentRun = &session.PendingAgentRun{
 			Kind:                   session.PendingAgentRebase,
 			AgentSessionID:         x.AgentSessionID,
 			PreviousAgentSessionID: x.AgentSessionID,
-			OriginalPrompt:         rebaseConflictPrompt(*x, files, again),
+			OriginalPrompt:         prompt,
 			WatchDriven:            true,
 			NotStarted:             true,
 		}
@@ -215,8 +224,12 @@ func (m *Manager) completeRebaseTurn(ctx context.Context, prov hosting.Provider,
 	giveUp := func(reason string) error {
 		return m.handleNonRetryablePushError(ctx, s, *pd, m.giveUpRebase(ctx, s, nonFastForwardRejection, reason))
 	}
-	pd.Body = withRebaseNote(pd.Body, res.Result)
-	if gitops.RebaseInProgress(ctx, s.Workspace) {
+	if pd.MergeHeadSHA != "" {
+		pd.Body = withIntegrationNote(pd.Body, res.Result)
+	} else {
+		pd.Body = withRebaseNote(pd.Body, res.Result)
+	}
+	if gitops.RebaseInProgress(ctx, s.Workspace) || gitops.MergeInProgress(ctx, s.Workspace) {
 		stillConflicted, err := m.continueRebase(ctx, s)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -258,6 +271,9 @@ func (m *Manager) continueRebase(ctx context.Context, s session.Session) (stillC
 		log.Printf("session %s: agent left conflict markers in %s", s.ID, strings.Join(unresolved, ", "))
 		return true, nil
 	}
+	if gitops.MergeInProgress(ctx, s.Workspace) {
+		return false, gitops.ContinueMerge(ctx, s.Workspace)
+	}
 	stillConflicted, err = gitops.ContinueRebase(ctx, s.Workspace)
 	if err != nil {
 		return false, fmt.Errorf("continue rebase: %s", gitops.RedactToken(err.Error()))
@@ -275,6 +291,17 @@ func (m *Manager) continueRebase(ctx context.Context, s session.Session) (stillC
 // from before the base head was recorded falls back to the rebased head,
 // forgoing that review.
 func (m *Manager) finishRebase(ctx context.Context, s session.Session, pending *session.PendingDelivery) error {
+	if pending.MergeHeadSHA != "" {
+		incorporated, err := gitops.IsAncestor(ctx, s.Workspace, pending.MergeHeadSHA, "HEAD")
+		if err != nil {
+			return err
+		}
+		if !incorporated {
+			return fmt.Errorf("concurrent remote commit %s has not been incorporated", pending.MergeHeadSHA)
+		}
+		pending.LeaseSHA = pending.MergeHeadSHA
+		pending.MergeHeadSHA = ""
+	}
 	cursor := pending.BaseHeadSHA
 	if cursor == "" {
 		head, err := gitops.HeadSHA(ctx, s.Workspace)
@@ -302,6 +329,8 @@ func (m *Manager) saveRebaseState(id string, pending *session.PendingDelivery, e
 		x.PendingDelivery.LastHeadSHA = pending.LastHeadSHA
 		x.PendingDelivery.RebaseRounds = pending.RebaseRounds
 		x.PendingDelivery.ConflictTurns = pending.ConflictTurns
+		x.PendingDelivery.LeaseSHA = pending.LeaseSHA
+		x.PendingDelivery.MergeHeadSHA = pending.MergeHeadSHA
 		if extra != nil {
 			extra(x)
 		}
@@ -324,9 +353,13 @@ const rebaseNoteHeading = "**Rebased** onto commits pushed to this branch in the
 // footer agentReplyBody added, so the stamp stays at the end where the
 // filters expect it. The heading is written once; further notes join it.
 func withRebaseNote(body, note string) string {
+	return withResolutionNote(body, note, rebaseNoteHeading)
+}
+
+func withResolutionNote(body, note, heading string) string {
 	note = strings.TrimSpace(note)
-	addition := rebaseNoteHeading
-	if strings.Contains(body, rebaseNoteHeading) {
+	addition := heading
+	if strings.Contains(body, heading) {
 		if note == "" {
 			return body
 		}
