@@ -140,7 +140,7 @@ Configuration (env vars):
 | `CLAUDE_MODEL` | *(claude default)* | Optional model override for Claude Code |
 | `CODEX_MODEL` | *(codex default)* | Optional model override for Codex |
 | `GROK_MODEL` | *(grok default)* | Optional model override for Grok |
-| `OPENCODE_MODEL` | *(opencode default)* | Optional model override for opencode, as `provider/model` (e.g. `anthropic/claude-sonnet-4`) |
+| `OPENCODE_MODEL` | *(opencode default)* | Optional model override for opencode, as `provider/model` (e.g. `anthropic/claude-opus-5-5`) |
 | `AGY_MODEL` | *(agy default)* | Optional model override for agy, as a slug from `agy models` (e.g. `gemini-3.8-flash-medium`) |
 | `ISSUE_LABEL` | `codey` | Label that makes codey pick up an issue (empty disables issue watching) |
 | `PR_REVIEW_TRIGGER` | `/codey review` | Top-level PR comment command that triggers a one-shot codey review; append a configured agent name to select it (explicitly empty disables review triggers) |

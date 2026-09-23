@@ -11,7 +11,7 @@ import (
 
 // OpenCode drives the opencode CLI (`opencode run`).
 type OpenCode struct {
-	// Model is an optional model override (provider/model, e.g. "anthropic/claude-sonnet-4");
+	// Model is an optional model override (provider/model, e.g. "anthropic/claude-opus-5-5");
 	// opencode's default is used if empty.
 	Model string
 }

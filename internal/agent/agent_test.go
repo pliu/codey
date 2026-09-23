@@ -426,6 +426,8 @@ func TestCodexTokenPrices(t *testing.T) {
 	// one.
 	want := map[string]codexTokenPrice{
 		"gpt-6-astra":   {InputPerM: 10, CachedInputPerM: 1, OutputPerM: 50},
+		"gpt-6-sol":     {InputPerM: 2, CachedInputPerM: 0.2, OutputPerM: 10},
+		"gpt-6-luna":    {InputPerM: 0.1, CachedInputPerM: 0.01, OutputPerM: 0.5},
 		"gpt-5.6-sol":   {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
 		"gpt-5.6-terra": {InputPerM: 2, CachedInputPerM: 0.2, OutputPerM: 12},
 		"gpt-5.6-luna":  {InputPerM: 0.2, CachedInputPerM: 0.02, OutputPerM: 1.2},
