@@ -62,6 +62,7 @@ const codexDefaultModel = "gpt-6-astra"
 // jump back when it lapses.
 var codexTokenPrices = map[string]codexTokenPrice{
 	"gpt-6-astra":   {InputPerM: 10, CachedInputPerM: 1, OutputPerM: 50},
+	"gpt-6.1-sol":   {InputPerM: 2, CachedInputPerM: 0.1, OutputPerM: 10},
 	"gpt-6-sol":     {InputPerM: 2, CachedInputPerM: 0.2, OutputPerM: 10},
 	"gpt-6-luna":    {InputPerM: 0.1, CachedInputPerM: 0.01, OutputPerM: 0.5},
 	"gpt-5.6-sol":   {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
