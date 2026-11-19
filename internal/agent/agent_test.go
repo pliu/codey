@@ -425,8 +425,11 @@ func TestCodexTokenPrices(t *testing.T) {
 	// and a model on a promotional rate (gpt-5.6-sol) is held at its standard
 	// one.
 	want := map[string]codexTokenPrice{
-		"gpt-6-astra":   {InputPerM: 10, CachedInputPerM: 1, OutputPerM: 50},
+		"gpt-6.2-astra": {InputPerM: 8, CachedInputPerM: 0.4, OutputPerM: 40},
+		"gpt-6.2-sol":   {InputPerM: 2, CachedInputPerM: 0.1, OutputPerM: 10},
 		"gpt-6.1-sol":   {InputPerM: 2, CachedInputPerM: 0.1, OutputPerM: 10},
+		"gpt-6.1-terra": {InputPerM: 1, CachedInputPerM: 0.05, OutputPerM: 5},
+		"gpt-6-astra":   {InputPerM: 10, CachedInputPerM: 1, OutputPerM: 50},
 		"gpt-6-sol":     {InputPerM: 2, CachedInputPerM: 0.2, OutputPerM: 10},
 		"gpt-6-luna":    {InputPerM: 0.1, CachedInputPerM: 0.01, OutputPerM: 0.5},
 		"gpt-5.6-sol":   {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
@@ -462,19 +465,31 @@ func TestCodexTokenPrices(t *testing.T) {
 }
 
 func TestCodexPricesDisplayNameModel(t *testing.T) {
-	// The CLI names the model on turn.started; a display name ("GPT-6-Astra")
-	// case-folds onto its slug rather than falling through as unknown.
-	_, _, cost, _, errMsg := parseCodexOutput([]byte(`
+	// The CLI names the model on turn.started; display names ("GPT-6-Astra",
+	// "GPT-6.1 Terra") fold onto their slugs rather than falling through as
+	// unknown.
+	for _, tt := range []struct {
+		model string
+		want  float64
+	}{
+		// (600*10 + 400*1 + 200*50) / 1M = 0.0164.
+		{"GPT-6-Astra", 0.0164},
+		// (600*1 + 400*0.05 + 200*5) / 1M = 0.00162.
+		{"GPT-6.1 Terra", 0.00162},
+		// (600*2 + 400*0.1 + 200*10) / 1M = 0.00324.
+		{"GPT-6.2-Sol", 0.00324},
+	} {
+		_, _, cost, _, errMsg := parseCodexOutput([]byte(`
 {"type":"thread.started","thread_id":"th-1"}
-{"type":"turn.started","model":"GPT-6-Astra"}
+{"type":"turn.started","model":"`+tt.model+`"}
 {"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200}}
 `), "", codexUsage{})
-	if errMsg != "" {
-		t.Fatalf("unexpected error: %s", errMsg)
-	}
-	// (600*10 + 400*1 + 200*50) / 1M = 0.0164.
-	if math.Abs(cost-0.0164) > 1e-9 {
-		t.Fatalf("cost = %.8f, want 0.0164", cost)
+		if errMsg != "" {
+			t.Fatalf("%s: unexpected error: %s", tt.model, errMsg)
+		}
+		if math.Abs(cost-tt.want) > 1e-9 {
+			t.Fatalf("%s: cost = %.8f, want %.8f", tt.model, cost, tt.want)
+		}
 	}
 }
 
@@ -609,20 +624,20 @@ printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","rea
 }
 
 // TestOpenCodeFreeTierPricedFromTokens covers the reason steps are priced from
-// their tokens at all: the free Muse Spark tier stamps every step cost 0, so
-// the reported figure would value a whole run at nothing.
+// their tokens at all: the free DeepSeek-V4.1-Flash tier stamps every step
+// cost 0, so the reported figure would value a whole run at nothing.
 func TestOpenCodeFreeTierPricedFromTokens(t *testing.T) {
 	stubBin(t, "opencode", `
 printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","reason":"tool-calls","cost":0,"tokens":{"total":1100,"input":1000,"output":100,"reasoning":0,"cache":{"read":0,"write":0}}}}\n'
 printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"total":7910,"input":7613,"output":11,"reasoning":45,"cache":{"read":241,"write":0}}}}\n'`)
-	res, err := OpenCode{Model: "opencode/muse-spark-1.3-contributor-free"}.Run(context.Background(), t.TempDir(), "do it", "", "")
+	res, err := OpenCode{Model: "opencode/deepseek-v4.1-flash-free"}.Run(context.Background(), t.TempDir(), "do it", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// At list rates: (1000*1.25 + 100*4.25)/1M = 0.001675, plus
-	// (7613*1.25 + 241*0.15 + 56*4.25)/1M = 0.0097904.
-	if !closeEnough(res.CostUSD, 0.0114654) {
-		t.Fatalf("cost = %.8f, want 0.0114654 (both steps at list rates)", res.CostUSD)
+	// At standard (peak) list rates: (1000*0.3 + 100*1.2)/1M = 0.00042, plus
+	// (7613*0.3 + 241*0.006 + 56*1.2)/1M = 0.002352546.
+	if !closeEnough(res.CostUSD, 0.002772546) {
+		t.Fatalf("cost = %.9f, want 0.002772546 (both steps at list rates)", res.CostUSD)
 	}
 }
 
@@ -633,12 +648,12 @@ printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","rea
 func TestOpenCodeBillsReasoningTokensAsOutput(t *testing.T) {
 	stubBin(t, "opencode", `
 printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"total":1000,"input":0,"output":0,"reasoning":1000,"cache":{"read":0,"write":0}}}}\n'`)
-	res, err := OpenCode{Model: "muse-spark-1.3"}.Run(context.Background(), t.TempDir(), "do it", "", "")
+	res, err := OpenCode{Model: "deepseek-v4.1-flash"}.Run(context.Background(), t.TempDir(), "do it", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !closeEnough(res.CostUSD, 0.00425) {
-		t.Fatalf("cost = %.8f, want 0.00425 (1000 reasoning tokens at the output rate)", res.CostUSD)
+	if !closeEnough(res.CostUSD, 0.0012) {
+		t.Fatalf("cost = %.8f, want 0.0012 (1000 reasoning tokens at the output rate)", res.CostUSD)
 	}
 }
 
@@ -657,14 +672,46 @@ printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","rea
 	}
 }
 
+func TestOpenCodeTokenPrices(t *testing.T) {
+	// Standard list prices per 1M tokens. DeepSeek-V4.1-Flash uses its peak
+	// (non-discounted) API rate rather than the half-price off-peak discount.
+	want := map[string]opencodeTokenPrice{
+		"deepseek-v4.1-flash-free": {InputPerM: 0.3, CacheReadPerM: 0.006, OutputPerM: 1.2},
+		"deepseek-v4.1-flash":      {InputPerM: 0.3, CacheReadPerM: 0.006, OutputPerM: 1.2},
+	}
+	if len(opencodeTokenPrices) != len(want) {
+		t.Fatalf("price table has %d entries, want %d", len(opencodeTokenPrices), len(want))
+	}
+	for model, wantPrice := range want {
+		if got := opencodeTokenPrices[model]; got != wantPrice {
+			t.Errorf("%s price = %+v, want %+v", model, got, wantPrice)
+		}
+	}
+}
+
+func TestOpenCodeDefaultModelPricedFromTokens(t *testing.T) {
+	// An unpinned opencode run uses the host default (deepseek-v4.1-flash-free)
+	// at its standard (peak, non-discounted) list rates.
+	stubBin(t, "opencode", `
+printf '{"type":"step_finish","sessionID":"s1","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"total":1600,"input":1000,"output":100,"reasoning":200,"cache":{"read":300,"write":0}}}}\n'`)
+	res, err := (OpenCode{}).Run(context.Background(), t.TempDir(), "do it", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// (1000*0.3 + 300*0.006 + 300*1.2) / 1M = 0.0006618.
+	if !closeEnough(res.CostUSD, 0.0006618) {
+		t.Fatalf("cost = %.8f, want 0.0006618", res.CostUSD)
+	}
+}
+
 func TestNormalizeOpenCodeModel(t *testing.T) {
 	// opencode records the model with its provider prefix and its tier suffix;
 	// an unset model is whatever this host's opencode is configured for.
 	for in, want := range map[string]string{
-		"": "muse-spark-1.3-contributor-free",
-		"opencode/muse-spark-1.3-contributor-free": "muse-spark-1.3-contributor-free",
-		"muse-spark-1.3":              "muse-spark-1.3",
-		" Anthropic/Claude-Sonnet-4 ": "claude-sonnet-4",
+		"":                                  "deepseek-v4.1-flash-free",
+		"opencode/deepseek-v4.1-flash-free": "deepseek-v4.1-flash-free",
+		"deepseek-v4.1-flash":               "deepseek-v4.1-flash",
+		" Anthropic/Claude-Sonnet-4 ":       "claude-sonnet-4",
 	} {
 		if got := normalizeOpenCodeModel(in); got != want {
 			t.Errorf("normalizeOpenCodeModel(%q) = %q, want %q", in, got, want)
@@ -771,13 +818,18 @@ func TestAgyPricesReportedUsage(t *testing.T) {
 }
 
 func TestAgyTokenPrices(t *testing.T) {
-	// Published Gemini API list prices per 1M tokens. Flash is held at its
-	// standard rate, not the introductory one running through 2026-12-31.
+	// Published Gemini API list prices per 1M tokens. Models on introductory
+	// rates (Gemini 4 Argon/Carbon through 2026-11-30 and Gemini 3.8/3.7/3.6
+	// Flash through 2026-12-31) are held at their standard list rates.
 	want := map[string]agyTokenPrice{
-		"gemini-3.8-flash": {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
-		"gemini-3.7-flash": {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
-		"gemini-3.6-flash": {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
-		"gemini-3.1-pro":   {InputPerM: 2, CacheReadPerM: 0.2, OutputPerM: 12},
+		"gemini-4-argon":    {InputPerM: 4, CacheReadPerM: 0.2, OutputPerM: 20},
+		"gemini-4-carbon":   {InputPerM: 4, CacheReadPerM: 0.2, OutputPerM: 20},
+		"gemini-4-neon":     {InputPerM: 3, CacheReadPerM: 0.15, OutputPerM: 15},
+		"gemini-4-hydrogen": {InputPerM: 1.5, CacheReadPerM: 0.075, OutputPerM: 7.5},
+		"gemini-3.8-flash":  {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
+		"gemini-3.7-flash":  {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
+		"gemini-3.6-flash":  {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
+		"gemini-3.1-pro":    {InputPerM: 2, CacheReadPerM: 0.2, OutputPerM: 12},
 	}
 	if len(agyTokenPrices) != len(want) {
 		t.Fatalf("price table has %d entries, want %d", len(agyTokenPrices), len(want))
@@ -792,6 +844,10 @@ func TestAgyTokenPrices(t *testing.T) {
 func TestNormalizeAgyModel(t *testing.T) {
 	for model, want := range map[string]string{
 		// Every effort variant pays the same rate as its base model.
+		"gemini-4-neon-xhigh":     "gemini-4-neon",
+		"gemini-4-neon-high":      "gemini-4-neon",
+		"gemini-4-argon-medium":   "gemini-4-argon",
+		"gemini-4-hydrogen-xhigh": "gemini-4-hydrogen",
 		"gemini-3.8-flash-high":   "gemini-3.8-flash",
 		"gemini-3.8-flash-medium": "gemini-3.8-flash",
 		"gemini-3.8-flash-low":    "gemini-3.8-flash",
@@ -799,10 +855,11 @@ func TestNormalizeAgyModel(t *testing.T) {
 		"GEMINI-3.8-FLASH-LOW":    "gemini-3.8-flash",
 		"  gemini-3.6-flash-low ": "gemini-3.6-flash",
 		// A run that pins no model is priced at the host's agy default.
-		"": "gemini-3.8-flash",
+		"": "gemini-4-neon",
 		// Only an effort suffix is stripped; nothing else is trimmed away.
-		"claude-opus-4-6-thinking": "claude-opus-4-6-thinking",
-		"gpt-oss-120b-medium":      "gpt-oss-120b",
+		"claude-opus-4-6-thinking":     "claude-opus-4-6-thinking",
+		"gpt-oss-120b-medium":          "gpt-oss-120b",
+		"gemini-pro-orchestrator-neon": "gemini-pro-orchestrator-neon",
 	} {
 		if got := normalizeAgyModel(model); got != want {
 			t.Errorf("normalizeAgyModel(%q) = %q, want %q", model, got, want)

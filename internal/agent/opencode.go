@@ -91,18 +91,17 @@ type opencodeTokenPrice struct {
 
 // opencodeDefaultModel prices runs that pin no model, which then use whatever
 // this host's opencode is configured for.
-const opencodeDefaultModel = "muse-spark-1.3-contributor-free"
+const opencodeDefaultModel = "deepseek-v4.1-flash-free"
 
 // Published per-1M-token list prices, keyed by model id without its provider
 // prefix. opencode reports each step's own cost, but a free tier reports it as
-// zero, so priced steps that carry token counts are valued here instead. Every
-// Muse Spark 1.3 tier is deliberately priced at the standard (non-contributor)
-// rate: the contributor and free tiers are the same model bought on different
-// terms, and list rates keep a run's cost comparable with the other agents'.
+// zero, so priced steps that carry token counts are valued here instead.
+// DeepSeek-V4.1-Flash is priced at its standard (peak) API rate rather than
+// the half-price off-peak discount, so list rates keep a run's cost comparable
+// with the other agents'.
 var opencodeTokenPrices = map[string]opencodeTokenPrice{
-	"muse-spark-1.3-contributor-free": {InputPerM: 1.25, CacheReadPerM: 0.15, OutputPerM: 4.25},
-	"muse-spark-1.3-contributor":      {InputPerM: 1.25, CacheReadPerM: 0.15, OutputPerM: 4.25},
-	"muse-spark-1.3":                  {InputPerM: 1.25, CacheReadPerM: 0.15, OutputPerM: 4.25},
+	"deepseek-v4.1-flash-free": {InputPerM: 0.3, CacheReadPerM: 0.006, OutputPerM: 1.2},
+	"deepseek-v4.1-flash":      {InputPerM: 0.3, CacheReadPerM: 0.006, OutputPerM: 1.2},
 }
 
 // opencodeUsageCostUSD prices one step at list rates. Reasoning tokens bill at
@@ -115,7 +114,7 @@ func opencodeUsageCostUSD(u *opencodeTokenUsage, price opencodeTokenPrice) float
 }
 
 // normalizeOpenCodeModel reduces a provider/model id to a price-table key by
-// dropping the provider prefix ("opencode/muse-spark-1.3-contributor-free").
+// dropping the provider prefix ("opencode/deepseek-v4.1-flash-free").
 // An unset model is the host's own default.
 func normalizeOpenCodeModel(model string) string {
 	model = strings.ToLower(strings.TrimSpace(model))

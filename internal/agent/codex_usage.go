@@ -47,7 +47,7 @@ type codexTokenPrice struct {
 // codexDefaultModel prices a stream that never names a model. Runs that pin no
 // --model take the model from ~/.codex/config.toml, which on this host is the
 // CLI's first-listed preset.
-const codexDefaultModel = "gpt-6-astra"
+const codexDefaultModel = "gpt-6.2-sol"
 
 // Standard OpenAI API text-token prices per 1M tokens, short-context band.
 // Codex's JSONL output reports usage, not dollars, so keep this table aligned
@@ -61,8 +61,11 @@ const codexDefaultModel = "gpt-6-astra"
 // here anyway, so a run's recorded cost doesn't fall when a promotion lands and
 // jump back when it lapses.
 var codexTokenPrices = map[string]codexTokenPrice{
-	"gpt-6-astra":   {InputPerM: 10, CachedInputPerM: 1, OutputPerM: 50},
+	"gpt-6.2-astra": {InputPerM: 8, CachedInputPerM: 0.4, OutputPerM: 40},
+	"gpt-6.2-sol":   {InputPerM: 2, CachedInputPerM: 0.1, OutputPerM: 10},
 	"gpt-6.1-sol":   {InputPerM: 2, CachedInputPerM: 0.1, OutputPerM: 10},
+	"gpt-6.1-terra": {InputPerM: 1, CachedInputPerM: 0.05, OutputPerM: 5},
+	"gpt-6-astra":   {InputPerM: 10, CachedInputPerM: 1, OutputPerM: 50},
 	"gpt-6-sol":     {InputPerM: 2, CachedInputPerM: 0.2, OutputPerM: 10},
 	"gpt-6-luna":    {InputPerM: 0.1, CachedInputPerM: 0.01, OutputPerM: 0.5},
 	"gpt-5.6-sol":   {InputPerM: 5, CachedInputPerM: 0.5, OutputPerM: 30},
@@ -111,16 +114,28 @@ func codexUsageCostUSD(u codexUsage, model string) float64 {
 }
 
 // normalizeCodexModel maps a reported or configured model id to a price-table
-// key: the CLI's display names ("GPT-6-Astra") case-fold onto their slugs, and
-// a trailing date snapshot or -latest is stripped.
+// key: the CLI's display names ("GPT-6.2-Sol", "GPT-6.1 Terra") fold onto their
+// slugs, and a trailing date snapshot or -latest is stripped.
 func normalizeCodexModel(model string) string {
 	model = strings.ToLower(strings.TrimSpace(model))
 	if model == "" {
 		return model
 	}
-	if base, _, ok := strings.Cut(model, " "); ok {
-		model = base
+	if strings.Contains(model, " ") {
+		if hyphenated := stripCodexModelSuffixes(strings.ReplaceAll(model, " ", "-")); hasCodexTokenPrice(hyphenated) {
+			return hyphenated
+		}
+		model, _, _ = strings.Cut(model, " ")
 	}
+	return stripCodexModelSuffixes(model)
+}
+
+func hasCodexTokenPrice(model string) bool {
+	_, ok := codexTokenPrices[model]
+	return ok
+}
+
+func stripCodexModelSuffixes(model string) string {
 	model = strings.TrimSuffix(model, "-latest")
 	for {
 		i := strings.LastIndex(model, "-")

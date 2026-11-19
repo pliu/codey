@@ -73,36 +73,42 @@ type agyTokenPrice struct {
 // this host's agy is configured for — the CLI's first-listed preset. The
 // envelope never names the model that ran, so an unpinned run cannot be priced
 // against anything better than this assumption.
-const agyDefaultModel = "gemini-3.8-flash-high"
+const agyDefaultModel = "gemini-4-neon-high"
 
 // Published Gemini API list prices per 1M tokens, keyed by model slug without
 // its reasoning-effort suffix. agy's envelope reports token usage, not dollars,
 // so keep this table aligned with the pricing docs.
 //
-// These are standard list rates, never introductory ones: Flash currently bills
-// at half these figures under an introductory rate running through 2026-12-31,
-// and is priced at its standard rate here anyway, so a run's recorded cost
-// doesn't jump on 2027-01-01 when that rate lapses.
+// These are standard list rates, never introductory ones: Gemini 4 Argon and
+// Carbon bill at half these figures under an introductory rate through
+// 2026-11-30, and Gemini 3.8/3.7/3.6 Flash bill at half through 2026-12-31.
+// All are priced at their standard rates here anyway, so a run's recorded cost
+// doesn't jump when an introductory rate lapses.
 //
 // Gemini 3.1 Pro bills 2x input and 1.5x output above 200k prompt tokens. The
 // envelope reports a run's totals across all of its turns rather than any one
 // request's prompt size, so that band cannot be detected here and long-context
 // runs price low — the same blind spot as Codex's long-context band.
 //
-// The models agy serves from other providers (Claude, GPT-OSS) are left out on
-// purpose: Antigravity meters those on its own subscription terms and publishes
-// no list rate for them, so they price at 0 like any unknown model.
+// The orchestrator presets (gemini-pro-orchestrator-*) and the models agy
+// serves from other providers (Claude, GPT-OSS) are left out on purpose:
+// Antigravity publishes no standalone per-token list rate for them, so they
+// price at 0 like any unknown model.
 var agyTokenPrices = map[string]agyTokenPrice{
-	"gemini-3.8-flash": {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
-	"gemini-3.7-flash": {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
-	"gemini-3.6-flash": {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
-	"gemini-3.1-pro":   {InputPerM: 2, CacheReadPerM: 0.2, OutputPerM: 12},
+	"gemini-4-argon":    {InputPerM: 4, CacheReadPerM: 0.2, OutputPerM: 20},
+	"gemini-4-carbon":   {InputPerM: 4, CacheReadPerM: 0.2, OutputPerM: 20},
+	"gemini-4-neon":     {InputPerM: 3, CacheReadPerM: 0.15, OutputPerM: 15},
+	"gemini-4-hydrogen": {InputPerM: 1.5, CacheReadPerM: 0.075, OutputPerM: 7.5},
+	"gemini-3.8-flash":  {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
+	"gemini-3.7-flash":  {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
+	"gemini-3.6-flash":  {InputPerM: 1.5, CacheReadPerM: 0.15, OutputPerM: 7.5},
+	"gemini-3.1-pro":    {InputPerM: 2, CacheReadPerM: 0.2, OutputPerM: 12},
 }
 
 // agyEffortSuffixes are the reasoning-effort variants agy appends to a model
-// slug ("gemini-3.8-flash-high"). Effort changes how many tokens a run spends,
+// slug ("gemini-4-neon-xhigh"). Effort changes how many tokens a run spends,
 // not the rate those tokens pay, so every variant folds onto one price key.
-var agyEffortSuffixes = []string{"-high", "-medium", "-low"}
+var agyEffortSuffixes = []string{"-xhigh", "-high", "-medium", "-low"}
 
 // normalizeAgyModel maps a configured model slug to a price-table key by
 // dropping its effort suffix. An unset model is the host's own default.
